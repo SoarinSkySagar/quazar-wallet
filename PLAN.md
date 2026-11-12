@@ -1,0 +1,176 @@
+# Quazar plan
+
+Post-quantum Ethereum hardware wallet on the Baochip-1x (Dabao board), for the
+OpenSilicon Dabao hackathon. Accounts are EIP-8141 smart accounts; the device signs
+frame-tx sig hashes with SPHINCS- C12, and the account's VERIFY frame checks the
+signature on chain and APPROVEs.
+
+## Hackathon judging
+
+| Criterion | How Quazar meets it |
+|---|---|
+| Works | Live demo on the board: seed → deploy account → clear-signed transfer → dApp tx → multisig |
+| New | Post-quantum signer on open silicon; first public use of the Baochip SHA3 (Keccak-f[1600]) engine |
+| Open | Everything in this repo, reproducible devnet, test vectors |
+| Uses the silicon | Keccak engine, TRNG, one-way counters (PIN tries, signature budget), key storage, glitch sensors, BIO cores, Xous/MMU |
+
+## Architecture
+
+```
+dApp ──EIP-1193 / WalletConnect──▶ companion app (laptop)
+                                      │ builds the frame tx
+                                      ▼ USB serial
+                                   Dabao (Xous app)
+                                      │ parses the tx, computes the sig hash itself,
+                                      │ shows a short code, waits for the PROG button,
+                                      │ signs with C12 (hardware Keccak), counts signatures
+                                      ▼
+                                   companion app inserts the 6,512 B signature, broadcasts
+                                      ▼
+                                   chain: VERIFY frame → account → C12 verifier → APPROVE
+```
+
+| Component | Path (planned) | Language |
+|---|---|---|
+| C12 signer/verifier | `crates/c12` (done) | Rust, `no_std` |
+| Frame-tx codec + sig hash | `crates/frame-tx` | Rust, `no_std` (device and companion share it) |
+| Device protocol | `crates/protocol` | Rust, `no_std` |
+| Device firmware | `firmware/` (Xous app for `dabao`) | Rust |
+| Keccak hardware driver | `firmware/` or `crates/bao1x-keccak` | Rust |
+| Account contracts | `contracts/` | Solidity (Foundry) |
+| Companion app | `companion/` | TBD (Rust CLI first, then desktop UI + dApp provider) |
+
+## Fixed decisions
+
+- **Scheme: SPHINCS- C12** (plain SPHINCS+, keccak256 truncated to 16 B, n16 h20 d5 h'4 a7
+  k20 w8 l45). 6,512 B signature, 36,618 keccak calls per signing pass.
+- **Verify gas (measured on the devnet):** a full QuazarAccount VERIFY frame costs
+  ≈ 75.7k + 134.5 × (verify keccak calls): 200k–218k in practice, ~225k at the worst of 5,000
+  sampled signatures. Our own verifier (`contracts/src/C12.sol`) averages ~202k alone, 19%
+  under the lfglabs one. Fits the proposed 300k `MAX_VERIFY_GAS` (EIPs #12644); the signer's
+  gas guard re-signs anything over ~284k. Today's ethrex default is 100k: run the devnet with
+  `EL_EXTRA_PARAMS="--mempool.max-verify-gas=300000"` or `--alt-mempool`.
+- **Keys:** BIP-39 24-word seed → `HMAC-SHA512("quazar/c12/v1", seed)` → per (account,
+  generation) C12 seeds. Rotation = next generation + `rotateKey` on chain.
+- **What gets signed:** transactions sign the EIP-8141 sig hash; messages sign
+  `keccak256(0x19 0x51 | chainId | account | EIP-191/712 hash)`, which the account's ERC-1271
+  check rebuilds. The signer never signs a bare host-chosen 32-byte value.
+- **Signing on device:** hardened `sign()` = two passes compared + verify-after-sign
+  (~74k keccak calls), against the "grafting trees" fault attack.
+- **Approval happens on the device**, never only in the companion app.
+- **Signature budget:** 128-bit security to ~2^14 signatures per key. Count every signature
+  in a one-way counter; warn early; rotate keys on chain.
+- Hash family is keccak256 (cheap in the EVM: ~104 gas/hash vs ~256 for the SHA-256
+  precompile), even though Baochip's own ready-made PQ path is SHA-2.
+
+## Milestones
+
+Each milestone ends with something demoable. Board-only steps are marked (board).
+
+### M0 Signer core ✅
+- [x] `quazar-c12`: keygen, sign (hardened + single pass), verify
+- [x] Byte-for-byte equal to the reference C12 signer (8 vectors)
+- [x] Signatures accepted by the on-chain C12 verifier
+- [x] Fault-injection, tamper, keccak edge-case tests; builds for `riscv32imac-unknown-none-elf`
+
+### M1 On-chain account (devnet, no hardware) ✅
+- [x] Our own C12 Solidity verifier (`C12.sol`, written from the spec), 40 Rust vectors,
+      tamper/fuzz tests; ~202k gas average
+- [x] `QuazarAccount` (Yul, `verbatim` for the 8141 opcodes): VERIFY → C12 verify over
+      `TXPARAM(SIG_HASH)` → APPROVE(allowed scope); `rotateKey` only from itself; ERC-1271
+      over the domain-separated message digest; receives ETH
+- [x] `QuazarFactory`: CREATE2, address known before deployment
+- [x] Devnet end to end (`tools/m1-e2e.mjs`): transfers, tampered / wrong-key rejected,
+      rotation (old key rejected after), ERC-1271; VERIFY frame 200k–218k gas
+- [x] Gas guard in the signer (`quazar-signer`): re-sign with the next counter over the limit
+- Devnet quirk: ethrex bogota-devnet-2 evicts a frame tx sent in the same slot its sender was
+  created/funded; send a block later (the e2e script waits and re-sends)
+
+### M1.5 Wallet signer policy (`quazar-signer`) ✅
+- [x] BIP-39 seed (official vector), per-account/generation key derivation with Quazar labels
+- [x] Per-key signature budget (2^14), counter persisted before a signature is released,
+      rotation warning at 75%
+- [x] Domain-separated signing API: `sign_frame_tx`, `sign_personal_message`, `sign_typed_data`
+- [x] Intermediate WOTS+/FORS secrets wiped in `quazar-c12`
+- [ ] Device `CounterStore` on one-way counters / keystore (M4)
+
+### M2 Frame-tx codec and host signer
+- [ ] Replace `FrameTxSigHash::from_host_unverified` with a sig hash the device computes from
+      the decoded tx (ends blind signing)
+- [ ] `crates/frame-tx`: RLP encode/decode of type 0x06, sig hash (with the empty-signature
+      elision), receipts helpers; vectors from `pq-wallet/tools/send-frame-tx.mjs`
+- [ ] Host CLI (software key): build → sign with `quazar-c12` → send to the devnet;
+      transfer, batch, sponsored, contract deploy
+- [ ] End-to-end test against the devnet in CI-style script
+
+### M3 Device protocol + emulated device
+- [ ] `crates/protocol`: framed messages over USB serial (GetPublicKey, GetAddress,
+      SignFrameTx, SignMessage, GetCounter, ...), versioned, length-checked
+- [ ] Emulated device on the host (same protocol, software Keccak) so the companion app
+      can be built before the board
+- [ ] Device-side tx parsing + "what you sign" summary + short confirmation code
+- [ ] Approval UI trait in firmware: `show(screen)` + `wait_decision() -> Approve | Reject`, so the
+      display/button backend can be swapped without touching signing code
+- [ ] **Temporary** `virtual-ui` backend (until a real screen is bought): the device sends its
+      screen content over USB and the companion app draws it in a "Quazar device" window with two
+      buttons, Approve and Reject. Feature-flagged off by default; when on, the device reports
+      `dev mode` (companion shows a permanent "DEV MODE — not secure" banner, distinct LED
+      pattern) and is for devnet test keys only. PROG still approves in this mode.
+
+### M4 Firmware on the Dabao (board)
+- [ ] Xous app skeleton for `dabao` (`cargo xtask dabao <app>` in xous-core), serial console
+- [ ] Keccak engine driver (combohash func 6 = raw Keccak-f[1600], 200 B state in/out);
+      first validate with a Verilator sim of `hashcore_sha3.sv` (Docker), then on the board
+      against keccak256 KATs; benchmark vs software keccak on the VexRiscv
+- [ ] TRNG seed generation, key storage, one-way counters (PIN tries, signatures)
+- [ ] PROG-button confirmation; signing time on hardware
+- [ ] Real display: small SPI/I2C OLED (SSD1306-class) on Dabao GPIO; replaces the `virtual-ui`
+      backend (which then stays dev-only)
+- [ ] Two physical buttons on free GPIO pins: **Approve** and **Reject** (the on-board RESET
+      button reboots the chip, so it cannot be Reject; PROG stays as a fallback Approve)
+
+Approval rules (same for virtual and physical buttons):
+- Approve: hold ~1 s (avoids accidental presses), then sign.
+- Reject: single press; the device answers `Rejected`, nothing is signed.
+- Timeout (e.g. 60 s with no press) = Reject.
+- Only one request is pending at a time; a new request while one is shown is refused.
+- [ ] BIO cores for parallel hashing (stretch)
+
+### M5 Companion app
+- [ ] Accounts, balances, history, address book, network config (devnet chain 3151908)
+- [ ] Build txs: send ETH/ERC-20, deploy contract, batch, sponsored
+- [ ] dApp connection: injected EIP-1193 provider and/or WalletConnect → frame txs
+
+### M6 Normal-wallet features
+- [ ] BIP-39 24-word seed (TRNG), restore, optional passphrase; derive C12 key i per account
+      (replace the reference HMAC labels with Quazar labels before real keys exist)
+- [ ] PIN with on-chip retry counter and wipe
+- [ ] Address verification on device
+- [ ] Message signing: EIP-191 / EIP-712, verified on chain via ERC-1271 `isValidSignature`
+- [ ] Key rotation flow and signature-budget warnings
+- [ ] Device genuineness check (attestation key signs an app challenge)
+- [ ] Signed firmware updates (Baochip boot already verifies SLH-DSA-signed images)
+
+### M7 Multisig
+- [ ] On-chain-approval multisig (Safe `approveHash` style): each owner's Quazar account sends
+      `approve(txHash)` (one C12 verify, fits 300k); execution checks stored approvals
+- [ ] Device shows "approve tx X for multisig Y (M of N, k approved)"
+- [ ] Optional: all-signatures-in-VERIFY variant for the ERC-8421 alt mempool (1M staked
+      budget, ~3 C12 signatures)
+
+### Later
+- Social recovery / guardians, spending limits, allow-lists
+- Classic secp256k1 account on the same device (needs PKE secp256k1 support; unchecked)
+- Display-capable hardware (baosec) for full on-device tx display
+
+## Open questions / risks
+
+- Keccak engine untested on silicon; estimated ~12k HCLK cycles (~70 µs) per permutation from
+  reading the RTL (not simulated). Hardware may not beat software Keccak on the CPU.
+- 300k cap is a proposal; mainnet defaults may differ per client. Alt mempool is the fallback.
+- C12 and its reference are unaudited research; C12 is not a NIST parameter set.
+- No screen on the Dabao yet: until an OLED is fitted, the `virtual-ui` dev backend draws the
+  device screen and buttons on the laptop, which is not a trust boundary (laptop malware could
+  fake it). Demo/development only; the security story needs the real display + physical button.
+- Device signature counting must survive power loss and never reuse a budget slot after restore
+  (restoring a seed on a new device resets its counter).

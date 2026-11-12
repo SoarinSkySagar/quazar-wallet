@@ -1,0 +1,41 @@
+# ---- Rust (workspace crates and, later, the Xous app / firmware builds) ----
+target/
+**/*.rs.bk
+
+# ---- Foundry (contracts/) ----
+contracts/out/
+contracts/cache/
+contracts/broadcast/
+
+# ---- Node tools (tools/) ----
+node_modules/
+npm-debug.log*
+
+# ---- Python (vector generators, device clients) ----
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# ---- Secrets and local state: never commit ----
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*seed*.bin
+funded.json
+
+# ---- Firmware images (rebuild with `cargo xtask dabao …` in xous-core) ----
+*.uf2
+
+# ---- Editors and OS ----
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# ---- Logs ----
+*.log

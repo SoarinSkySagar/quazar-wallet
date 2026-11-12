@@ -1,0 +1,15 @@
+[package]
+name = "quazar-c12-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Host CLI around quazar-c12: public keys, signatures, verify cost (for tools and tests)"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "quazar-c12"
+path = "src/main.rs"
+
+[dependencies]
+quazar-c12 = { path = "../c12" }
+quazar-signer = { path = "../signer" }
+hex = "0.4"
