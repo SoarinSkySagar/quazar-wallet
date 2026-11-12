@@ -1,0 +1,75 @@
+#!/usr/bin/env node
+// Deploy the Quazar contracts to the running devnet and point the companion at it.
+//
+//   node tools/deploy.mjs [--funded devnet/funded.json] [--force]
+//
+// Reads the devnet's endpoints and funded deployer key from funded.json (written by
+// `devnet/devnet.sh up`), keeps every contract already deployed at the address in
+// companion/packages/core/src/devnet.json (so accounts keep their addresses), deploys the rest
+// (C12Verifier, QuazarFactory with the account init code, QuazarMultisigFactory), and writes
+// the endpoints and addresses back to devnet.json. --force deploys everything again.
+// Needs `forge build` (contracts/out) and Foundry's `cast`.
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const argv = process.argv.slice(2);
+const opt = (name, dflt) => {
+  const i = argv.indexOf(`--${name}`);
+  return i >= 0 ? argv[i + 1] : dflt;
+};
+const FORCE = argv.includes("--force");
+const FUNDED = opt("funded", join(ROOT, "devnet/funded.json"));
+const CONFIG = join(ROOT, "companion/packages/core/src/devnet.json");
+
+if (!existsSync(FUNDED)) throw new Error(`${FUNDED} not found: start the devnet first (make devnet)`);
+const funded = JSON.parse(readFileSync(FUNDED, "utf8"));
+const RPC = funded.rpcUrl;
+const KEY = funded.accounts[0].privateKey;
+const config = JSON.parse(readFileSync(CONFIG, "utf8"));
+
+const cast = (...a) => execFileSync("cast", a, { encoding: "utf8" }).trim();
+const artifact = (p) => {
+  const f = join(ROOT, "contracts/out", p);
+  if (!existsSync(f)) throw new Error(`${f} missing: run forge build (make contracts)`);
+  return JSON.parse(readFileSync(f, "utf8")).bytecode.object;
+};
+const live = (addr) => !FORCE && /^0x[0-9a-fA-F]{40}$/.test(addr ?? "") && cast("code", "--rpc-url", RPC, addr) !== "0x";
+function deploy(label, initcode) {
+  const out = JSON.parse(cast("send", "--rpc-url", RPC, "--private-key", KEY, "--json", "--create", initcode));
+  if (out.status !== "0x1") throw new Error(`deploying ${label} failed`);
+  console.log(`  deployed ${label.padEnd(22)} ${out.contractAddress}`);
+  return out.contractAddress;
+}
+const keep = (label, addr) => (console.log(`  kept     ${label.padEnd(22)} ${addr}`), addr);
+
+console.log(`devnet ${RPC} (chain ${cast("chain-id", "--rpc-url", RPC)})`);
+const c = { ...config.contracts };
+c.c12Verifier = live(c.c12Verifier) ? keep("C12Verifier", c.c12Verifier) : deploy("C12Verifier", artifact("C12.sol/C12Verifier.json"));
+// a factory is only reused if it was built for this verifier and the current account code
+const accountInit = artifact("QuazarAccount.yul/QuazarAccount.json");
+const factoryOk =
+  live(c.accountFactory) &&
+  cast("call", "--rpc-url", RPC, c.accountFactory, "verifier()(address)").toLowerCase() === c.c12Verifier.toLowerCase() &&
+  cast("call", "--rpc-url", RPC, c.accountFactory, "initCodeHash()(bytes32)") === cast("keccak", accountInit);
+c.accountFactory = factoryOk
+  ? keep("QuazarFactory", c.accountFactory)
+  : deploy(
+      "QuazarFactory",
+      artifact("QuazarFactory.sol/QuazarFactory.json") + cast("abi-encode", "constructor(address,bytes)", c.c12Verifier, accountInit).slice(2),
+    );
+c.multisigFactory = live(c.multisigFactory)
+  ? keep("QuazarMultisigFactory", c.multisigFactory)
+  : deploy("QuazarMultisigFactory", artifact("QuazarMultisig.sol/QuazarMultisigFactory.json"));
+
+const next = {
+  chainId: Number(cast("chain-id", "--rpc-url", RPC)),
+  rpcUrl: RPC,
+  explorerUrl: funded.explorerUrl ?? config.explorerUrl,
+  contracts: c,
+  devnetFaucetKey: KEY,
+};
+writeFileSync(CONFIG, JSON.stringify(next, null, 2) + "\n");
+console.log(`wrote ${CONFIG.replace(ROOT + "/", "")}: rebuild the companion (make web / make extension)`);

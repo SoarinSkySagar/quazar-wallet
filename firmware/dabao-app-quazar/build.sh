@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build the Quazar dabao app, for the emulator and/or the device, then the dabao image.
-# Expects xous-core next to quazar (../../../xous-core) with the Xous toolchain installed
-# (`cargo xtask install-toolkit` in xous-core).
+# Uses the xous-core submodule (quazar/xous-core; `make setup` fetches it) and the Xous
+# toolchain (`make toolchain`, i.e. `cargo xtask install-toolkit` in xous-core).
 #   ./build.sh emu      host binary, then run:   (cd $XOUS && cargo xtask dabao-emu $APP_HOST)
 #   ./build.sh device   riscv binary + loader.uf2 / xous.uf2 / apps.uf2 (xous-core target dir)
 #   ./build.sh          both
@@ -11,7 +11,7 @@
 #                             approval UI and refuses to sign.
 set -e
 cd "$(dirname "$0")"
-XOUS=$(cd ../../../xous-core && pwd)
+XOUS=$(cd ../../xous-core 2>/dev/null && pwd) || { echo "xous-core submodule missing: run 'make setup' (or git submodule update --init xous-core)" >&2; exit 1; }
 what=all
 vdisplay=true
 for arg in "$@"; do

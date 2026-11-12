@@ -1,4 +1,6 @@
 import type { Address, Hex } from "viem";
+// Written by `make deploy` (tools/deploy.mjs) for the devnet that is running.
+import devnet from "./devnet.json";
 
 /** Everything the wallet needs to know about the chain and the local device bridge. */
 export interface QuazarConfig {
@@ -20,17 +22,17 @@ export interface QuazarConfig {
 }
 
 export const DEFAULT_CONFIG: QuazarConfig = {
-  chainId: 3151908,
+  chainId: devnet.chainId,
   chainName: "Hegota devnet",
-  rpcUrl: "http://127.0.0.1:32771",
-  explorerUrl: "http://127.0.0.1:32779",
+  rpcUrl: devnet.rpcUrl,
+  explorerUrl: devnet.explorerUrl,
   bridgeUrl: "http://127.0.0.1:7630",
   contracts: {
-    c12Verifier: "0xb4b46bdaa835f8e4b4d8e208b6559cd267851051",
-    accountFactory: "0xe19dddcaf5dcb2ec0fe52229e3133b99396f22e2",
-    multisigFactory: "0x0643d39d47cf0ea95dbea69bf11a7f8c4bc34968",
+    c12Verifier: devnet.contracts.c12Verifier as Address,
+    accountFactory: devnet.contracts.accountFactory as Address,
+    multisigFactory: devnet.contracts.multisigFactory as Address,
   },
   // public ethereum-package devnet key (funded account #0)
-  devnetFaucetKey: "0xbcdf20249abf0ed6d944c0288fad489e33f66b3960d9e6229c1cd214ed3bbe31",
+  devnetFaucetKey: devnet.devnetFaucetKey as Hex,
   engine: 2,
 };

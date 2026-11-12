@@ -6,11 +6,15 @@ goals, architecture and milestones; tick milestone boxes there as work lands.
 ## Repos and boundaries
 
 - This repo (`~/work/baochip/quazar`) holds all wallet project code.
-- `~/work/baochip/pq-wallet` is the **devnet only** (devnet.sh, send-frame-tx.mjs, Dora and
-  Skandha submodules). Do not commit there and do not add project code there.
-- `~/work/baochip/xous-core` (also upstream betrusted-io/xous-core): Xous OS, `dabao` build
-  target (`cargo xtask dabao <app>`), Baochip drivers (`libs/bao1x-api/src/sce/combohash.rs`),
-  Baochip PQ boot (`bao1x-boot/PQ.md`, `slh-dsa-bao1x`).
+- `devnet/` is a submodule: SoarinSkySagar/hegota-devnet (devnet.sh, send-frame-tx.mjs, Dora
+  and Skandha submodules). It is the **devnet only**: never commit inside it or add project
+  code there; only bump the pinned commit here when asked. (`~/work/baochip/pq-wallet` is the
+  same repo, checked out on its own.)
+- `xous-core/` is a submodule: btchip/xous-core, branch `devcon8-workshop` (upstream
+  betrusted-io/xous-core): Xous OS, `dabao` build target (`cargo xtask dabao <app>`), Baochip
+  drivers (`libs/bao1x-api/src/sce/combohash.rs`), Baochip PQ boot (`bao1x-boot/PQ.md`,
+  `slh-dsa-bao1x`). The firmware's path dependencies point into it (`../../xous-core`).
+- `make help` lists the one-line commands (Makefile at the root); prefer them in docs.
 - Chip RTL: github.com/baochip/baochip-1x (`rtl/modules/crypto_hash/rtl/hashcore_sha3.sv`,
   `rtl/modules/crypto_top/rtl/combohasha.sv`).
 - C12 reference: github.com/lfglabs-dev/SPHINCS- (`legacy/src/SPHINCs-C12Asm.sol`,
@@ -32,10 +36,10 @@ SPHINCS_MINUS_DIR=/path/to/SPHINCS- python3 tools/gen_c12_vectors.py \
     > crates/c12/tests/vectors/c12-reference.json   # needs pycryptodome
 ```
 
-Devnet (from `~/work/baochip/pq-wallet`): `./devnet.sh up` (default chain, frame txs from
-genesis, chain ID 3151908, RPC/explorer URLs via `./devnet.sh info`, funded accounts in
-`funded.json`). For C12 accounts raise the verify cap:
-`EL_EXTRA_PARAMS="--mempool.max-verify-gas=300000" ./devnet.sh up`, or use `--alt-mempool`.
+Devnet: `make devnet` (runs `devnet/devnet.sh up` with `--mempool.max-verify-gas=300000`, then
+`make deploy`: tools/deploy.mjs deploys missing contracts and writes the RPC/explorer URLs and
+addresses to `companion/packages/core/src/devnet.json`). Chain ID 3151908, endpoints via
+`make devnet-info`, funded accounts in `devnet/funded.json`. `make devnet` restarts = wipes it.
 
 ## C12 facts (do not change without updating vectors and the verifier)
 

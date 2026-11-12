@@ -7,6 +7,41 @@ and the account contract's VERIFY frame checks it on chain and APPROVEs.
 See [PLAN.md](PLAN.md) for the architecture, decisions and milestones, and
 [CLAUDE.md](CLAUDE.md) for working notes (repos, commands, C12 facts, rules).
 
+## Quick start
+
+Everything runs through `make` (`make help` lists every command). Needs git, Rust (rustup),
+Node 20+, Python 3, Foundry, Docker and Kurtosis; `make doctor` checks them.
+
+```bash
+git clone --recursive https://github.com/SoarinSkySagar/quazar-wallet && cd quazar-wallet
+make setup        # submodules (xous-core, devnet), npm, Python venv, Xous toolchain
+make devnet       # Hegota devnet + Dora explorer, contracts deployed, companion configured
+make flash        # build the firmware, flash the Dabao (hold PROG while plugging it in)
+make wallet       # bridge + device window + wallet website (http://localhost:5173): pair here
+```
+
+No board? `make wallet-emu` runs the same on the Xous emulator (`make sim` without the
+website). Ctrl+C stops everything a command started. The Chrome extension: `make extension`,
+then load `companion/apps/extension/dist` unpacked (it needs a bridge: `make bridge` or
+`make sim`).
+
+Tests: `make test` (unit tests, no devnet), `make test-emu` (the whole wallet on a fresh
+emulator: send, reject, messages + ERC-1271, sponsorship, key switch, multisig; the script
+answers the device screens and refuses to run against a real board), `make e2e` (contracts
+with software keys), `make screens` (every device screen as a PNG, no device needed).
+
+| Command | What |
+|---|---|
+| `make devnet` / `devnet-down` / `devnet-info` / `devnet-logs` | the chain ([`devnet/`](devnet), SoarinSkySagar/hegota-devnet) |
+| `make deploy` | deploy missing contracts to the running devnet, write `companion/packages/core/src/devnet.json` |
+| `make firmware` / `firmware-emu` / `firmware-device` | build the Xous app ([`xous-core/`](xous-core) submodule, btchip/xous-core `devcon8-workshop`) |
+| `make flash` / `boot` | flash the Dabao and start it / start a board waiting in the bootloader |
+| `make wallet` / `wallet-emu` | bridge + device window + website, for the board / on the emulator |
+| `make emu` / `sim` / `emu-reset` | emulator alone / emulator + bridge + window / forget the emulator's seed |
+| `make bridge` / `bridge-emu` / `info` | device window + bridge (:7620 tools, :7630 browsers) / device info |
+| `make web` / `extension` / `companion` | wallet website alone / Chrome extension / typecheck + build both |
+| `make test` / `test-emu` / `e2e` / `screens` | unit tests / wallet end to end on the emulator / contracts end to end / screen PNGs |
+
 ## Layout
 
 | Path | What |

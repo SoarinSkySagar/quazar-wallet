@@ -52,3 +52,9 @@ Thumbs.db
 
 # ---- Logs ----
 *.log
+
+# ---- make screens output ----
+screens/
+
+# ---- tool caches ----
+tools/.cache/

@@ -448,6 +448,8 @@ def main():
     ap.add_argument("--emu-port", type=int, default=7610)
     ap.add_argument("--listen", type=int, default=7620, help="bridge port for other tools (raw frames)")
     ap.add_argument("--http", type=int, default=7630, help="HTTP JSON API for the browser extension / web app")
+    ap.add_argument("--headless", action="store_true",
+                    help="no window: only the bridge (for scripted tests; approve through DISPLAY_INPUT)")
     a = ap.parse_args()
 
     dev = Device(a.emu_port if a.emu else None)
@@ -457,6 +459,10 @@ def main():
     threading.Thread(target=serve_http, args=(dev, a.http, screen), daemon=True).start()
     print(f"Quazar virtual display: device {'emulator :' + str(a.emu_port) if a.emu else 'USB HID'}; "
           f"tools connect to 127.0.0.1:{a.listen}, browsers to http://127.0.0.1:{a.http}/rpc")
+    if a.headless:
+        print("headless: no window; screens are still served on DISPLAY_POLL", flush=True)
+        while True:
+            time.sleep(3600)
     run_window(dev, screen, status, f"Quazar device ({'emulator' if a.emu else 'Dabao'})")
 
 

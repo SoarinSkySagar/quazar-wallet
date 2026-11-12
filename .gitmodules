@@ -1,3 +1,13 @@
 [submodule "contracts/lib/forge-std"]
 	path = contracts/lib/forge-std
 	url = https://github.com/foundry-rs/forge-std
+[submodule "xous-core"]
+	path = xous-core
+	url = https://github.com/btchip/xous-core
+	branch = devcon8-workshop
+	ignore = dirty
+[submodule "devnet"]
+	path = devnet
+	url = https://github.com/SoarinSkySagar/hegota-devnet
+	branch = main
+	ignore = dirty
