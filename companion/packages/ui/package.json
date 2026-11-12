@@ -1,1 +1,1 @@
-{ "name": "@quazar/ui", "private": true, "type": "module", "main": "src/index.tsx" }
+{"name":"@quazar/ui","private":true,"type":"module","main":"src/index.tsx","devDependencies":{"@fontsource/barlow":"^5.3.0","@fontsource/ibm-plex-mono":"^5.3.0"}}

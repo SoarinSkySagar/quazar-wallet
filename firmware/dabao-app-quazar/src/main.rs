@@ -13,6 +13,9 @@
 mod biokeccak;
 #[cfg(target_os = "xous")]
 mod hwkeccak;
+mod keypolicy;
+#[cfg(all(target_os = "xous", feature = "board-dabao"))]
+mod prog;
 mod frametx;
 mod protocol;
 mod screen;
@@ -21,6 +24,7 @@ mod transport;
 mod ui;
 
 use protocol::{Status, MSG_TYPE};
+use screen::{Row, Tone};
 use quazar_c12::{params::SIG_LEN, Permutation, SoftKeccak};
 use quazar_signer::{mnemonic_from_entropy, Error, FrameTxSigHash, KeyPath, Policy, Seed, Signer};
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
@@ -187,14 +191,14 @@ impl App {
         &mut self,
         path: KeyPath,
         engine: u8,
-        screen: Vec<String>,
+        screen: screen::Approval,
         what: SignWhat,
     ) -> Result<(quazar_signer::Signed, u32), Vec<u8>> {
         // use the requested Keccak hardware when present, otherwise the CPU (e.g. emulator)
         let engine = if self.check_engine(engine).is_ok() { engine } else { 0 };
         JOB.store(8, Ordering::Relaxed);
-        log::info!("waiting for approval: {}", screen.first().map(String::as_str).unwrap_or(""));
-        let decision = ui::ui().ask(screen, ui::APPROVAL_TIMEOUT);
+        log::info!("waiting for approval: {}", screen.heading);
+        let decision = ui::ui().ask(screen::Screen::Approval(screen), ui::APPROVAL_TIMEOUT);
         JOB.store(2, Ordering::Relaxed);
         match decision {
             ui::Decision::Approve => log::info!("approved on the device"),
@@ -229,12 +233,14 @@ impl App {
         k.parallel = false;
         match r {
             Ok(s) => {
-                ui::ui().show_result(vec![
-                    "SIGNED".into(),
-                    if ms < 1000 { format!("in {ms} ms on the chip") } else { format!("in {:.1} s on the chip", ms as f32 / 1000.0) },
-                    format!("{} signatures left", s.remaining),
-                    "SPHINCS- C12".into(),
-                ]);
+                ui::ui().show_result(
+                    Tone::Good,
+                    "SIGNED",
+                    vec![
+                        if ms < 1000 { format!("{ms} ms on the chip") } else { format!("{:.1} s on the chip", ms as f32 / 1000.0) },
+                        format!("{} signatures left", s.remaining),
+                    ],
+                );
                 self.refresh_idle(path);
                 log::info!(
                     "signed in {ms} ms ({} keccak): counter {}, verify hashes {}",
@@ -245,7 +251,7 @@ impl App {
                 Ok((s, ms))
             }
             Err(Error::BudgetExhausted) => {
-                ui::ui().show_result(vec!["NO BUDGET".into(), "rotate to a new key".into()]);
+                ui::ui().show_result(Tone::Bad, "NO BUDGET", vec!["Rotate to a new key".into()]);
                 Err(protocol::error(Status::BudgetExhausted, "signature budget exhausted"))
             }
             Err(Error::Store(e)) => {
@@ -253,7 +259,7 @@ impl App {
                 Err(protocol::error(Status::StoreFailed, &format!("signature counter: {e:?} (key not signed)")))
             }
             Err(e) => {
-                ui::ui().show_result(vec!["FAILED".into(), format!("{e:?}")]);
+                ui::ui().show_result(Tone::Bad, "FAILED", vec![format!("{e:?}")]);
                 log::warn!("signing failed: {e:?}");
                 Err(protocol::error(Status::SigningFailed, "signing failed"))
             }
@@ -267,16 +273,21 @@ impl App {
         };
         let hash: [u8; 32] = payload[8..40].try_into().unwrap();
         let engine = payload.get(40).copied().unwrap_or(0);
+        if let Some(refusal) = self.check_reserve(path) {
+            return refusal;
+        }
         let left = self.signer.status(path).map(|st| st.remaining).unwrap_or(0);
         let code = format!("{:02X}{:02X}-{:02X}{:02X}", hash[0], hash[1], hash[2], hash[3]);
-        let screen = vec![
-            "SIGN HASH (TEST)?".to_string(),
-            format!("code {code}"),
-            format!("hash {}..{}", hex(&hash[..4]), hex(&hash[28..])),
-            format!("acct {} gen {}", path.account, path.generation),
-            format!("{left} signatures left"),
-            "blind: host-chosen hash".to_string(),
-        ];
+        let screen = screen::Approval {
+            tag: "TEST",
+            heading: "Sign a test hash",
+            big: Some((code, "")),
+            rows: vec![
+                Row::Warn("Blind: host-chosen hash".into()),
+                Row::Hex("Hash", hash.to_vec()),
+                Row::Kv("Signatures left", left.to_string()),
+            ],
+        };
         match self.approve_and_sign(path, engine, screen, SignWhat::Tx(FrameTxSigHash::from_host_unverified(hash))) {
             Ok((s, ms)) => {
                 let mut out = Vec::with_capacity(12 + SIG_LEN);
@@ -309,34 +320,74 @@ impl App {
         let hash = quazar_c12::hash::keccak256(&mut SoftKeccak, preimage);
         let calls: Vec<&frametx::Frame> =
             tx.frames.iter().filter(|f| f.mode != frametx::MODE_VERIFY).collect();
+        let total: u128 = calls.iter().map(|f| f.value).sum();
         let first = calls.first();
-        let title = match first {
-            Some(f) if calls.len() == 1 && f.data_len == 0 && f.value > 0 => format!("SEND {} ETH?", frametx::eth(f.value)),
-            Some(f) if calls.len() == 1 && f.target.is_none() => "DEPLOY CONTRACT?".to_string(),
-            _ => "SIGN TRANSACTION?".to_string(),
+        let remaining = match self.signer.status(path) {
+            Ok(s) => s.remaining,
+            Err(_) => return protocol::error(Status::StoreFailed, "signature counter"),
         };
-        let mut screen = vec![title];
-        match first {
-            Some(f) => {
-                screen.push(match f.target {
-                    Some(t) => format!("to {}", frametx::short_addr(&t)),
-                    None => "to: new contract".into(),
-                });
-                screen.push(match f.selector {
-                    Some(sel) => format!("call {} {}", hex(&sel), frametx::eth(f.value)),
-                    None if f.data_len > 0 => format!("data {} B {} ETH", f.data_len, frametx::eth(f.value)),
-                    None => format!("value {} ETH", frametx::eth(f.value)),
-                });
+        // key rotation: only to this account's own next key on this device
+        let rotation = keypolicy::rotation_target(&tx, &calls);
+        if let Some((seed, root)) = rotation {
+            if path.generation + 1 >= storage::MAX_GENERATIONS {
+                return protocol::error(Status::BadRequest, "this is the account's last key: there is no next key to switch to");
             }
-            None => screen.push("no calls (approve only)".into()),
+            let next = self.signer.public_key(KeyPath::new(path.account, path.generation + 1));
+            if next.seed_word() != seed || next.root_word() != root {
+                return protocol::error(Status::BadRequest, "rotateKey to a key that is not this account's next key on this device: refused");
+            }
         }
-        screen.push(if calls.len() > 1 {
-            format!("+{} more frames", calls.len() - 1)
+        if !keypolicy::reserve_allows(remaining, path.generation, storage::MAX_GENERATIONS, rotation.is_some(), &calls) {
+            return self.reserve_refusal(remaining);
+        }
+        let (tag, heading) = match first {
+            Some(f) if calls.len() == 1 && f.data_len == 0 => ("SEND", "Send"),
+            Some(f) if calls.len() == 1 && f.target.is_none() => ("DEPLOY", "Deploy a contract"),
+            Some(_) if calls.len() == 1 => ("CALL", "Contract call"),
+            Some(_) => ("BATCH", "Batch of calls"),
+            None => ("TX", "Approve only"),
+        };
+        let mut rows = Vec::new();
+        if let Some(f) = first {
+            match f.target {
+                Some(t) => rows.push(Row::Addr("To", t)),
+                None => rows.push(Row::Kv("Code", format!("{} bytes", f.data_len))),
+            }
+            if f.target.is_some() {
+                if let Some(sel) = f.selector {
+                    rows.push(Row::Kv("Function", format!("0x{}", hex(&sel))));
+                } else if f.data_len > 0 {
+                    rows.push(Row::Kv("Data", format!("{} bytes", f.data_len)));
+                }
+            }
+        }
+        if calls.len() > 1 {
+            rows.push(Row::Warn(format!("{} calls in total", calls.len())));
+        }
+        // which of the seed's accounts signs (the companion names them Account 1..8)
+        rows.push(Row::Kv("From", format!("Account {}", path.account + 1)));
+        rows.push(Row::Kv("Max network fee", format!("{} ETH", frametx::eth(tx.max_fee))));
+        rows.push(Row::Kv("Chain / nonce", format!("{} / {}", tx.chain_id, tx.nonce_seq)));
+        let screen = screen::Approval { tag, heading, big: Some((frametx::eth(total), "ETH")), rows };
+        let screen = if rotation.is_some() {
+            let gens = storage::MAX_GENERATIONS;
+            screen::Approval {
+                tag: "ROTATE",
+                heading: "Switch to the next key",
+                big: None,
+                rows: vec![
+                    Row::Kv("Account", format!("Account {}", path.account + 1)),
+                    Row::Kv("Current key", format!("Key {} of {gens}", path.generation + 1)),
+                    Row::Kv("Signatures left", remaining.to_string()),
+                    Row::Kv("New key", format!("Key {} of {gens}", path.generation + 2)),
+                    Row::Kv("Checked", "key from this device".into()),
+                    Row::Kv("Max network fee", format!("{} ETH", frametx::eth(tx.max_fee))),
+                    Row::Kv("Chain / nonce", format!("{} / {}", tx.chain_id, tx.nonce_seq)),
+                ],
+            }
         } else {
-            format!("from {}", frametx::short_addr(&tx.sender))
-        });
-        screen.push(format!("max fee {} ETH", frametx::eth(tx.max_fee)));
-        screen.push(format!("chain {} nonce {}", tx.chain_id, tx.nonce_seq));
+            screen
+        };
         match self.approve_and_sign(path, engine, screen, SignWhat::Tx(FrameTxSigHash::from_host_unverified(hash))) {
             Ok((s, ms)) => {
                 let mut out = Vec::with_capacity(44 + SIG_LEN);
@@ -357,46 +408,35 @@ impl App {
         let (Some(path), true) = (Self::path(payload), payload.len() >= 8 + 1 + 8 + 20 + 1) else {
             return protocol::error(Status::BadRequest, "expected account u32, generation u32, engine u8, chain u64, account 20, kind u8, data");
         };
+        if let Some(refusal) = self.check_reserve(path) {
+            return refusal;
+        }
         let engine = payload[8];
         let chain_id = u64::from_be_bytes(payload[9..17].try_into().unwrap());
         let account: [u8; 20] = payload[17..37].try_into().unwrap();
         let kind = payload[37];
         let data = &payload[38..];
-        let who = format!("for {}", frametx::short_addr(&account));
+        let who = Row::Kv("From", format!("Account {}", path.account + 1));
+        let addr = Row::Kv("Address", frametx::short_addr(&account));
+        let chain = Row::Kv("Chain", chain_id.to_string());
         let (screen, what) = match kind {
             0 => {
-                let mut screen = vec!["SIGN MESSAGE?".to_string()];
-                match core::str::from_utf8(data) {
-                    Ok(t) if t.chars().all(|c| !c.is_control() || c == '\n') => {
-                        let flat: String = t.replace('\n', " ");
-                        let chars: Vec<char> = flat.chars().collect();
-                        for chunk in chars.chunks(ui::COLS).take(3) {
-                            screen.push(chunk.iter().collect());
-                        }
-                        if chars.len() > 3 * ui::COLS {
-                            screen.push(format!("... ({} chars)", chars.len()));
-                        }
-                    }
-                    _ => screen.push(format!("hex {} ({} B)", hex(&data[..data.len().min(8)]), data.len())),
-                }
-                while screen.len() < 5 {
-                    screen.push(String::new());
-                }
-                screen.truncate(5);
-                screen.push(who);
+                let body = match core::str::from_utf8(data) {
+                    Ok(t) if t.chars().all(|c| !c.is_control() || c == '\n') => Row::Text(t.replace('\n', " ")),
+                    _ => Row::Hex("Raw bytes", data[..data.len().min(32)].to_vec()),
+                };
+                let screen = screen::Approval { tag: "MESSAGE", heading: "Sign a message", big: None, rows: vec![body, who, addr, chain] };
                 (screen, SignWhat::Personal { chain_id, account, message: data.to_vec() })
             }
             1 if data.len() == 64 => {
                 let domain: [u8; 32] = data[..32].try_into().unwrap();
                 let structh: [u8; 32] = data[32..].try_into().unwrap();
-                let screen = vec![
-                    "SIGN TYPED DATA?".to_string(),
-                    format!("domain {}..", hex(&domain[..6])),
-                    format!("struct {}..", hex(&structh[..6])),
-                    format!("chain {chain_id}"),
-                    "EIP-712 (hashes only)".to_string(),
-                    who,
-                ];
+                let screen = screen::Approval {
+                    tag: "TYPED DATA",
+                    heading: "Sign typed data (EIP-712)",
+                    big: None,
+                    rows: vec![Row::Hex("Domain hash", domain.to_vec()), Row::Hex("Message hash", structh.to_vec()), who, addr, chain],
+                };
                 (screen, SignWhat::Typed { chain_id, account, domain, structh })
             }
             _ => return protocol::error(Status::BadRequest, "kind 0 (personal) or 1 (typed: domain 32 + struct 32)"),
@@ -412,6 +452,24 @@ impl App {
             }
             Err(reply) => reply,
         }
+    }
+
+    /// The reserve: refuse anything but a key rotation in a key's last signatures.
+    fn check_reserve(&mut self, path: KeyPath) -> Option<Vec<u8>> {
+        let remaining = self.signer.status(path).ok()?.remaining;
+        (remaining <= keypolicy::RESERVE).then(|| self.reserve_refusal(remaining))
+    }
+
+    fn reserve_refusal(&mut self, remaining: u32) -> Vec<u8> {
+        ui::ui().show_result(
+            Tone::Warn,
+            "KEY LOW",
+            vec![format!("{remaining} signatures left"), "Kept for switching keys".into()],
+        );
+        protocol::error(
+            Status::BudgetExhausted,
+            &format!("only {remaining} signatures left on this key: they are kept for switching to the next key"),
+        )
     }
 
     fn get_status(&mut self, payload: &[u8]) -> Vec<u8> {
@@ -433,17 +491,15 @@ impl App {
 
 impl App {
     fn refresh_idle(&mut self, path: KeyPath) {
-        let left = self.signer.status(path).map(|st| st.remaining).unwrap_or(0);
-        ui::ui().set_idle(vec![
-            "QUAZAR            ready".into(),
-            "post-quantum wallet".into(),
-            String::new(),
-            format!("account {}  key gen {}", path.account, path.generation),
-            format!("{left} signatures left"),
-            "SPHINCS- C12 on Baochip".into(),
-            String::new(),
-            if ui::Ui::enabled() { "dev: virtual display".into() } else { "no display".into() },
-        ]);
+        let st = self.signer.status(path).ok();
+        let left = st.as_ref().map(|st| st.remaining).unwrap_or(0);
+        let used = st.as_ref().map(|st| st.used).unwrap_or(0);
+        ui::ui().set_idle(screen::Screen::Idle {
+            account: path.account,
+            generation: path.generation,
+            left: left as u32,
+            budget: (left + used) as u32,
+        });
     }
 
     fn info(&mut self) -> Vec<u8> {
@@ -704,13 +760,19 @@ fn main() -> ! {
             }
         })
         .expect("worker thread");
+    // PROG approves an approval screen too (Dabao only; the display buttons work as before)
+    #[cfg(all(target_os = "xous", feature = "board-dabao"))]
+    if ui::Ui::enabled() {
+        prog::spawn();
+    }
     // the boot key derivation counts as a pending job until its reply is collected
     transport::serve(Dispatcher { to_worker, from_worker, busy: true, boot_job: true, started: Instant::now() })
 }
 
-/// seq u32, screen id u32, kind u8, seconds left u8, vdisplay u8, has_frame u8, [frame 1024]
+/// seq u32, screen id u32, kind u8, seconds left u8, vdisplay u8, has_frame u8, then with a
+/// frame: width u16, height u16, rows y0 u16, y1 u16, palette 16 x RGB, RLE pixels of y0..y1
 fn encode_snapshot(s: ui::Snapshot) -> Vec<u8> {
-    let mut p = Vec::with_capacity(12 + screen::FRAME_LEN);
+    let mut p = Vec::with_capacity(12 + s.frame.as_ref().map_or(0, Vec::len));
     p.extend_from_slice(&s.seq.to_be_bytes());
     p.extend_from_slice(&s.id.to_be_bytes());
     p.push(s.kind);
@@ -719,7 +781,7 @@ fn encode_snapshot(s: ui::Snapshot) -> Vec<u8> {
     match s.frame {
         Some(f) => {
             p.push(1);
-            p.extend_from_slice(&f.0);
+            p.extend_from_slice(&f);
         }
         None => p.push(0),
     }

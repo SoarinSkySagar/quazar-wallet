@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Quazar virtual display: the hardware-wallet screen and its Approve / Reject buttons in a
-window on the laptop, for firmware built with `--vdisplay` (the default until a real OLED).
+window on the laptop, for firmware built with `--vdisplay` (the default until a real panel).
 
-The screen is rendered **on the chip** into a 128x64 1-bit framebuffer (SSD1306 layout); this
-window only turns those bits into pixels. The real OLED will get the same bytes.
+The screen is rendered **on the chip** into a 240x240 colour framebuffer (16-colour palette,
+ST7789-class panel). The chip sends the rows that changed, run-length encoded, with the
+palette; this window only maps indices to colours. The real panel gets the same frame.
 
 It is also the bridge to the device: it owns the USB HID connection (or the emulator's TCP
 socket) and lets other tools talk to the device through it on 127.0.0.1:7620, so the window
@@ -27,9 +28,7 @@ PENDING, BUSY = 7, 8
 STATUS_TEXT = {1: "bad request", 2: "unknown command", 3: "signature budget exhausted", 4: "signing failed",
                5: "counter store failed", 6: "no hardware engine", 9: "rejected", 10: "no approval UI"}
 SIG_LEN = 6512
-OLED_W, OLED_H = 128, 64   # the SSD1306-class panel; the chip renders every pixel
-SCALE = 4
-FRAME_LEN = OLED_W * OLED_H // 8
+SCALE = 2                  # 240x240 panel shown at 2x
 POLL_S = 0.1
 
 
@@ -143,12 +142,45 @@ def serve_clients(dev, port, status):
         threading.Thread(target=client, args=(conn,), daemon=True).start()
 
 
+def decode_rle(enc, n):
+    """byte = color << 4 | (run - 1) for runs 1..15; low nibble 15 = run of 16 + next byte."""
+    out = bytearray(n)
+    pos = i = 0
+    while i < len(enc) and pos < n:
+        b = enc[i]
+        c, r = b >> 4, b & 15
+        if r == 15:
+            i += 1
+            r = 16 + enc[i]
+        else:
+            r += 1
+        out[pos:pos + r] = bytes([c]) * r
+        pos += r
+        i += 1
+    return bytes(out)
+
+
 def apply_snapshot(screen, p):
-    """seq u32, id u32, kind u8, left u8, vdisplay u8, has_frame u8, [frame 1024]"""
+    """seq u32, id u32, kind u8, left u8, vdisplay u8, has_frame u8, then with a frame:
+    width u16, height u16, rows y0 u16, y1 u16, palette 16 x RGB, RLE indices of rows y0..y1"""
     seq, sid, kind, left, vdisp, has = struct.unpack(">IIBBBB", p[:12])
     upd = dict(seq=seq, id=sid, kind=kind, left=left, vdisplay=bool(vdisp), connected=True)
-    if has and len(p) >= 12 + FRAME_LEN:
-        upd["frame"] = bytes(p[12:12 + FRAME_LEN])
+    if has and len(p) >= 12 + 8 + 48:
+        w, h, y0, y1 = struct.unpack(">HHHH", p[12:20])
+        palette = [tuple(p[20 + 3 * k:23 + 3 * k]) for k in range(16)]
+        old = screen.get("frame")
+        if y0 == 0 and y1 == h:
+            px = bytearray(decode_rle(p[68:], w * h))
+        elif old is not None and len(old["px"]) == w * h:
+            px = bytearray(old["px"])
+            px[y0 * w:y1 * w] = decode_rle(p[68:], (y1 - y0) * w)
+        else:
+            px = None  # a partial update without a base frame: ask for a full one
+        if px is not None:
+            upd["frame"] = {"w": w, "h": h, "px": bytes(px), "palette": palette}
+        else:
+            screen.pop("frame", None)
+            upd.pop("seq")
     screen.update(upd)
 
 
@@ -171,19 +203,10 @@ def poll_screen(dev, screen, status):
 
 
 def frame_to_surface(pygame, frame):
-    """SSD1306 page layout -> 128x64 surface (white pixels on black)."""
-    px = bytearray(OLED_W * OLED_H * 3)
-    for page in range(OLED_H // 8):
-        row = page * OLED_W
-        for x in range(OLED_W):
-            b = frame[row + x]
-            if not b:
-                continue
-            for k in range(8):
-                if b >> k & 1:
-                    i = ((page * 8 + k) * OLED_W + x) * 3
-                    px[i:i + 3] = b"\xeb\xf0\xff"
-    return pygame.image.frombuffer(bytes(px), (OLED_W, OLED_H), "RGB")
+    """Palette indices -> an 8-bit surface with the chip's palette."""
+    surf = pygame.image.frombuffer(frame["px"], (frame["w"], frame["h"]), "P")
+    surf.set_palette(frame["palette"])
+    return surf
 
 
 # ---------------------------------------------------------------- HTTP API for browsers
@@ -194,6 +217,17 @@ class DeviceError(Exception):
         self.status = status
 
 
+def poll_result(dev):
+    """CMD_RESULT, riding out a short USB drop (pressing PROG on the Dabao can disconnect USB
+    for a moment): the job keeps running on the chip and its reply waits there."""
+    for attempt in range(25):
+        try:
+            return dev.call(CMD_RESULT)
+        except Exception:
+            time.sleep(0.4)  # Device reopens the link on the next call
+    return dev.call(CMD_RESULT)
+
+
 def call_job(dev, cmd, payload=b""):
     """Run a device command to completion, following PENDING / BUSY."""
     st, p = dev.call(cmd, payload)
@@ -201,11 +235,11 @@ def call_job(dev, cmd, payload=b""):
     while st in (PENDING, BUSY) and time.time() < deadline:
         time.sleep(0.4)
         if st == BUSY:  # another job is running: wait for it, then send ours
-            st2, _ = dev.call(CMD_RESULT)
+            st2, _ = poll_result(dev)
             if st2 not in (PENDING, BUSY):
                 st, p = dev.call(cmd, payload)
             continue
-        st, p = dev.call(CMD_RESULT)
+        st, p = poll_result(dev)
     if st != 0:
         raise DeviceError(st, f"{STATUS_TEXT.get(st, 'error ' + str(st))}: {p.decode(errors='replace')}")
     return p
@@ -307,20 +341,20 @@ def run_window(dev, screen, status, title):
     import pygame
 
     pygame.init()
-    W, H = 640, 500
+    PW = PH = 240 * SCALE
+    W, H = PW + 80, PH + 220
     win = pygame.display.set_mode((W, H))
     pygame.display.set_caption(title)
     clock = pygame.time.Clock()
 
-    ui = pygame.font.SysFont("dejavusans,sans", 18, bold=True)
-    cache = {"frame": None, "surf": None}
+    label = pygame.font.SysFont("dejavusansmono,monospace", 18, bold=True)
     small = pygame.font.SysFont("dejavusans,sans", 13)
+    cache = {"frame": None, "surf": None}
 
-    SCALE_PX = SCALE
-    ox, oy = (W - OLED_W * SCALE_PX) // 2, 70
-    btn_w, btn_h = 220, 64
-    reject_rect = pygame.Rect(W // 2 - btn_w - 20, oy + OLED_H * SCALE_PX + 40, btn_w, btn_h)
-    approve_rect = pygame.Rect(W // 2 + 20, oy + OLED_H * SCALE_PX + 40, btn_w, btn_h)
+    ox, oy = (W - PW) // 2, 40
+    btn_w, btn_h, btn_y = (PW - 24) // 2, 64, oy + PH + 34
+    reject_rect = pygame.Rect(ox, btn_y, btn_w, btn_h)
+    approve_rect = pygame.Rect(ox + PW - btn_w, btn_y, btn_w, btn_h)
     flash = {"text": "", "until": 0}
 
     def press(approve):
@@ -352,48 +386,48 @@ def run_window(dev, screen, status, title):
                     press(False)
 
         approval = screen.get("kind") == 1
-        # device body
-        win.fill((24, 26, 30))
-        body = pygame.Rect(20, 20, W - 40, H - 60)
-        pygame.draw.rect(win, (52, 56, 64), body, border_radius=28)
-        pygame.draw.rect(win, (80, 86, 98), body, width=2, border_radius=28)
-        win.blit(ui.render("QUAZAR", True, (200, 205, 215)), (40, 32))
-        win.blit(small.render("screen rendered on the Baochip", True, (140, 146, 158)), (W - 290, 36))
-        dot = (60, 200, 90) if screen.get("connected") else (200, 60, 60)
-        pygame.draw.circle(win, dot, (W - 50, 44), 6)
+        # device body: a dark enclosure around the panel
+        win.fill((14, 15, 18))
+        body = pygame.Rect(16, 16, W - 32, H - 70)
+        pygame.draw.rect(win, (32, 34, 40), body, border_radius=26)
+        pygame.draw.rect(win, (54, 58, 66), body, width=2, border_radius=26)
 
-        # OLED: the chip's framebuffer, pixel for pixel
-        bezel = pygame.Rect(ox - 10, oy - 10, OLED_W * SCALE_PX + 20, OLED_H * SCALE_PX + 20)
-        pygame.draw.rect(win, (8, 8, 10), bezel, border_radius=8)
+        # the panel: the chip's framebuffer, pixel for pixel
+        pygame.draw.rect(win, (0, 0, 0), (ox - 8, oy - 8, PW + 16, PH + 16), border_radius=6)
         fr = screen.get("frame") if screen.get("connected") else None
         if fr is not None:
             if fr is not cache["frame"]:
-                cache.update(frame=fr, surf=pygame.transform.scale(frame_to_surface(pygame, fr),
-                                                                   (OLED_W * SCALE_PX, OLED_H * SCALE_PX)))
+                cache.update(frame=fr, surf=pygame.transform.scale(frame_to_surface(pygame, fr), (PW, PH)))
             win.blit(cache["surf"], (ox, oy))
         else:
-            win.fill((0, 0, 0), (ox, oy, OLED_W * SCALE_PX, OLED_H * SCALE_PX))
-            t = ui.render("no device", True, (120, 120, 130))
-            win.blit(t, t.get_rect(center=(W // 2, oy + OLED_H * SCALE_PX // 2)))
+            t = label.render("no device", True, (110, 114, 124))
+            win.blit(t, t.get_rect(center=(W // 2, oy + PH // 2)))
 
-        # buttons
+        # the two hardware buttons
         mouse = pygame.mouse.get_pos()
-        for rect, label, col in ((reject_rect, "REJECT", (200, 64, 64)), (approve_rect, "APPROVE", (52, 168, 90))):
-            c = col if approval else (90, 94, 102)
-            if approval and rect.collidepoint(mouse):
-                c = tuple(min(255, v + 30) for v in c)
-            pygame.draw.rect(win, c, rect, border_radius=14)
-            t = ui.render(label, True, (255, 255, 255))
+        for rect, text, col in ((reject_rect, "REJECT", (255, 74, 74)), (approve_rect, "APPROVE", (46, 224, 122))):
+            live = approval
+            base = col if live else (70, 74, 82)
+            fill = tuple(v // 4 for v in base) if not (live and rect.collidepoint(mouse)) else tuple(v // 3 for v in base)
+            pygame.draw.rect(win, fill, rect, border_radius=12)
+            pygame.draw.rect(win, base, rect, width=2, border_radius=12)
+            t = label.render(text, True, base)
             win.blit(t, t.get_rect(center=rect.center))
+        keys = small.render("Left / Esc", True, (110, 114, 124))
+        win.blit(keys, keys.get_rect(midtop=(reject_rect.centerx, reject_rect.bottom + 6)))
+        keys = small.render("Right / Enter", True, (110, 114, 124))
+        win.blit(keys, keys.get_rect(midtop=(approve_rect.centerx, approve_rect.bottom + 6)))
+        dot = (46, 224, 122) if screen.get("connected") else (255, 74, 74)
+        pygame.draw.circle(win, dot, (W - 40, 30), 5)
 
         # footer
         msg = flash["text"] if time.time() < flash["until"] else status.get("error", "")
-        foot = "DEV MODE - virtual display: pixels from the chip, buttons via the laptop (not secure)"
-        win.blit(small.render(foot, True, (230, 170, 80)), (30, H - 34))
+        foot = "Dev mode: pixels come from the chip, buttons from this laptop. Not secure."
+        win.blit(small.render(foot, True, (255, 179, 31)), (24, H - 44))
         if msg:
-            win.blit(small.render(msg[:80], True, (230, 230, 230)), (30, H - 54))
-        if screen.get("connected") and not screen.get("vdisplay", True):
-            win.blit(small.render("firmware built without --vdisplay", True, (230, 90, 90)), (30, H - 74))
+            win.blit(small.render(msg[:90], True, (230, 230, 230)), (24, H - 26))
+        elif screen.get("connected") and not screen.get("vdisplay", True):
+            win.blit(small.render("firmware built without --vdisplay", True, (255, 74, 74)), (24, H - 26))
         pygame.display.flip()
         clock.tick(30)
 

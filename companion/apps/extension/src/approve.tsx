@@ -1,8 +1,7 @@
 // Approval window for a dApp request: the user confirms here, then on the Dabao screen.
 import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { QuazarWallet } from "@quazar/core";
-import { ApprovalView, loadConfig, recordActivity, short, type DappRequest } from "@quazar/ui";
+import { ApprovalView, deviceStore, recordActivity, selectedAddress, short, walletFor, type DappRequest } from "@quazar/ui";
 import type { Address, Hex } from "viem";
 import { broadcast, chromeStore, connectedSites, setConnectedSites } from "./store";
 
@@ -24,12 +23,11 @@ function App() {
   if (req === null) return <div style={{ padding: 16 }}>This request is no longer pending.</div>;
 
   const approve = async (progress: (t: string) => void) => {
-    const wallet = new QuazarWallet(await loadConfig(chromeStore));
+    const wallet = await walletFor(chromeStore);
     switch (req.method) {
       case "eth_requestAccounts": {
         progress("Reading the account from the device...");
-        const addr = await wallet.accountAddress();
-        await chromeStore.set("address", addr);
+        const addr = await selectedAddress(chromeStore);
         await setConnectedSites([...new Set([...(await connectedSites()), req.origin])]);
         await resolve([addr]);
         await broadcast("accountsChanged", [addr], req.origin);
@@ -42,7 +40,7 @@ function App() {
           [{ to: t.to as Address, value: BigInt(t.value ?? 0), data: (t.data ?? t.input ?? "0x") as Hex }],
           progress,
         );
-        await recordActivity(chromeStore, tx, `dApp tx to ${short(t.to, 4)}`, req.origin);
+        await recordActivity(await deviceStore(chromeStore), tx, `dApp tx to ${short(t.to, 4)}`, req.origin);
         await resolve(tx.hash);
         break;
       }

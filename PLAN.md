@@ -127,12 +127,18 @@ Each milestone ends with something demoable. Board-only steps are marked (board)
 - [x] Keccak engine driver (combohash func 6), validated on the board, benchmarked (81 µs vs
       70 µs software per permutation; the win is overlap with the CPU)
 - [x] TRNG seed on first boot in keystore slots 300/301; per-key hardware one-way counters
-      (200 + account*8 + generation), incremented before each signature; budget 8,192/key
+      (200 + account*4 + generation; 8 accounts x 4 generations), incremented before each signature; budget 8,192/key
       (counter lines endure ~10k increments)
 - [ ] Seed backup/restore (needs a screen to show the 24 words) and PIN retry counter
-- [ ] PROG-button confirmation; signing time on hardware
-- [ ] Real display: small SPI/I2C OLED (SSD1306-class) on Dabao GPIO; replaces the `virtual-ui`
-      backend (which then stays dev-only)
+- [x] PROG button approves an approval screen (Dabao, `prog.rs`); signing time on hardware
+- [x] Accounts 1..8 from one seed (companion switcher) and key rotation: `rotateKey` to the
+      next generation, verified on the device against its own next key; last 16 signatures of
+      each key reserved for rotation (`keypolicy.rs`); companion warns from 75% used
+- [x] Screen design for the target panel, rendered on the chip (240x240, 16-colour palette,
+      seven-segment amounts, coloured results; vdisplay gets RLE row updates)
+- [ ] Real display: **1.54" 240x240 ST7789 IPS over SPI2** (PC0 clk, PC1 data, PC2 DC, PC3 CS,
+      PB4 reset, PB5 backlight, 3V3); ST7789 driver on the bao1x SPIM (as `sh1107.rs`); replaces
+      the `vdisplay` backend (which then stays dev-only)
 - [ ] Two physical buttons on free GPIO pins: **Approve** and **Reject** (the on-board RESET
       button reboots the chip, so it cannot be Reject; PROG stays as a fallback Approve)
 
@@ -180,7 +186,7 @@ Approval rules (same for virtual and physical buttons):
   reading the RTL (not simulated). Hardware may not beat software Keccak on the CPU.
 - 300k cap is a proposal; mainnet defaults may differ per client. Alt mempool is the fallback.
 - C12 and its reference are unaudited research; C12 is not a NIST parameter set.
-- No screen on the Dabao yet: until an OLED is fitted, the `virtual-ui` dev backend draws the
+- No screen on the Dabao yet: until the ST7789 is fitted, the `virtual-ui` dev backend draws the
   device screen and buttons on the laptop, which is not a trust boundary (laptop malware could
   fake it). Demo/development only; the security story needs the real display + physical button.
 - Device signature counting must survive power loss and never reuse a budget slot after restore

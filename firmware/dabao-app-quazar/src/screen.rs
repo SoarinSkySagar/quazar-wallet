@@ -1,35 +1,112 @@
 //! On-chip rendering of the device screen.
 //!
-//! The screen is a 128x64 1-bit framebuffer in the **SSD1306 GDDRAM layout**: 8 pages of 128
-//! bytes, byte `page * 128 + x` holding pixels (x, page*8 .. page*8+7), LSB at the top.
-//! Everything shown to the user is drawn here, on the Baochip, with `embedded-graphics`:
+//! The screen is a **240x240 colour panel** (ST7789-class TFT) drawn with a 16-colour palette:
+//! one palette index per pixel, rendered here on the Baochip with `embedded-graphics`.
 //!
-//! * now (`vdisplay`): the 1,024 framebuffer bytes go over USB and the laptop window only
-//!   turns bits into pixels;
-//! * later (real OLED): the same bytes go to the SSD1306 over I2C/SPI unchanged.
+//! * now (`vdisplay`): the chip run-length encodes the rows that changed and sends them over
+//!   USB; the laptop window only maps indices to the palette colours and shows the pixels;
+//! * later (real panel): the same frame goes to the TFT, each index expanded to RGB565.
+//!
+//! Numbers (amounts, the signature budget, test codes) use seven-segment digits like a digital
+//! clock, drawn as polygons so they stay sharp at any size; text uses the X11 bitmap fonts.
 
 use embedded_graphics::{
     mono_font::{
-        ascii::{FONT_10X20, FONT_5X8},
-        MonoTextStyle,
+        ascii::{FONT_6X10, FONT_7X13, FONT_8X13, FONT_9X18_BOLD},
+        MonoFont, MonoTextStyle,
     },
-    pixelcolor::BinaryColor,
+    pixelcolor::raw::RawU8,
     prelude::*,
-    primitives::{PrimitiveStyle, Rectangle},
+    primitives::{CornerRadii, PrimitiveStyle, Rectangle, RoundedRectangle, Triangle},
     text::{Alignment, Baseline, Text, TextStyleBuilder},
 };
 
-pub const WIDTH: u32 = 128;
-pub const HEIGHT: u32 = 64;
-pub const FRAME_LEN: usize = (WIDTH * HEIGHT / 8) as usize;
+pub const WIDTH: u32 = 240;
+pub const HEIGHT: u32 = 240;
+pub const FRAME_LEN: usize = (WIDTH * HEIGHT) as usize;
 
-/// 128x64 monochrome framebuffer, SSD1306 page layout.
-#[derive(Clone)]
-pub struct Frame(pub [u8; FRAME_LEN]);
+/// A palette index.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Pal(pub u8);
+
+impl PixelColor for Pal {
+    type Raw = RawU8;
+}
+
+pub const BG: Pal = Pal(0);
+pub const WHITE: Pal = Pal(1);
+pub const INK: Pal = Pal(2);
+pub const MUTED: Pal = Pal(3);
+pub const LINE: Pal = Pal(4);
+pub const GHOST: Pal = Pal(5);
+pub const GREEN: Pal = Pal(6);
+pub const RED: Pal = Pal(7);
+pub const AMBER: Pal = Pal(8);
+pub const GREEN_D: Pal = Pal(9);
+pub const RED_D: Pal = Pal(10);
+pub const AMBER_D: Pal = Pal(11);
+pub const ADDR2: Pal = Pal(12);
+
+/// RGB for each palette index (sent with every frame update, so the window needs no copy).
+pub const PALETTE: [[u8; 3]; 16] = [
+    [0x00, 0x00, 0x00], // BG
+    [0xFF, 0xFF, 0xFF], // WHITE navbar
+    [0xEC, 0xEE, 0xF1], // INK
+    [0x86, 0x8C, 0x96], // MUTED labels
+    [0x2B, 0x2F, 0x36], // LINE dividers, empty bar
+    [0x16, 0x19, 0x1D], // GHOST unlit segments
+    [0x2E, 0xE0, 0x7A], // GREEN approve
+    [0xFF, 0x4A, 0x4A], // RED reject
+    [0xFF, 0xB3, 0x1F], // AMBER warning
+    [0x0A, 0x33, 0x1C], // GREEN_D
+    [0x45, 0x10, 0x12], // RED_D
+    [0x42, 0x30, 0x05], // AMBER_D
+    [0xB8, 0xC6, 0xFF], // ADDR2 alternate address groups
+    [0x00, 0x00, 0x00],
+    [0x00, 0x00, 0x00],
+    [0x00, 0x00, 0x00],
+];
+
+/// 240x240 framebuffer, one palette index per pixel, row-major.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Frame(pub Vec<u8>);
 
 impl Frame {
     pub fn new() -> Self {
-        Frame([0; FRAME_LEN])
+        Frame(vec![BG.0; FRAME_LEN])
+    }
+
+    /// The rows `y0..y1` run-length encoded: one byte `color << 4 | (run - 1)` for runs of
+    /// 1..=15; a low nibble of 15 means a long run whose length is `16 + next byte`.
+    pub fn encode_rows(&self, y0: usize, y1: usize) -> Vec<u8> {
+        let px = &self.0[y0 * WIDTH as usize..y1 * WIDTH as usize];
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < px.len() {
+            let c = px[i];
+            let mut n = 1;
+            while i + n < px.len() && px[i + n] == c && n < 16 + 255 {
+                n += 1;
+            }
+            if n < 16 {
+                out.push(c << 4 | (n as u8 - 1));
+            } else {
+                out.push(c << 4 | 15);
+                out.push((n - 16) as u8);
+            }
+            i += n;
+        }
+        out
+    }
+
+    /// First and last+1 rows that differ from `old` (`None` if identical).
+    pub fn changed_rows(&self, old: &Frame) -> Option<(usize, usize)> {
+        let w = WIDTH as usize;
+        let rows = HEIGHT as usize;
+        let differs = |y: usize| self.0[y * w..(y + 1) * w] != old.0[y * w..(y + 1) * w];
+        let y0 = (0..rows).find(|&y| differs(y))?;
+        let y1 = (y0..rows).rev().find(|&y| differs(y)).unwrap() + 1;
+        Some((y0, y1))
     }
 }
 
@@ -40,96 +117,584 @@ impl OriginDimensions for Frame {
 }
 
 impl DrawTarget for Frame {
-    type Color = BinaryColor;
+    type Color = Pal;
     type Error = core::convert::Infallible;
 
-    fn draw_iter<I: IntoIterator<Item = Pixel<BinaryColor>>>(&mut self, pixels: I) -> Result<(), Self::Error> {
+    fn draw_iter<I: IntoIterator<Item = Pixel<Pal>>>(&mut self, pixels: I) -> Result<(), Self::Error> {
         for Pixel(p, c) in pixels {
-            if p.x < 0 || p.y < 0 || p.x >= WIDTH as i32 || p.y >= HEIGHT as i32 {
-                continue;
+            if p.x >= 0 && p.y >= 0 && p.x < WIDTH as i32 && p.y < HEIGHT as i32 {
+                self.0[p.y as usize * WIDTH as usize + p.x as usize] = c.0;
             }
-            let (x, y) = (p.x as usize, p.y as usize);
-            let i = (y / 8) * WIDTH as usize + x;
-            let bit = 1u8 << (y % 8);
-            if c.is_on() {
-                self.0[i] |= bit;
-            } else {
-                self.0[i] &= !bit;
+        }
+        Ok(())
+    }
+
+    fn fill_solid(&mut self, area: &Rectangle, color: Pal) -> Result<(), Self::Error> {
+        let a = area.intersection(&self.bounding_box());
+        if let Some(br) = a.bottom_right() {
+            for y in a.top_left.y..=br.y {
+                let row = y as usize * WIDTH as usize;
+                self.0[row + a.top_left.x as usize..=row + br.x as usize].fill(color.0);
             }
         }
         Ok(())
     }
 }
 
-/// What the screen shows (see `ui.rs`). `lines[0]` is the title.
-pub struct View<'a> {
-    pub kind: u8,
-    pub lines: &'a [String],
-    /// Seconds left on an approval screen.
-    pub left: u8,
-    pub timeout: u8,
+/// Draws everything at 2x (for the big result words).
+struct Double<'a>(&'a mut Frame, Point);
+
+impl OriginDimensions for Double<'_> {
+    fn size(&self) -> Size {
+        Size::new(WIDTH / 2, HEIGHT / 2)
+    }
 }
 
-const ROW: i32 = 8;
+impl DrawTarget for Double<'_> {
+    type Color = Pal;
+    type Error = core::convert::Infallible;
 
-fn text(f: &mut Frame, s: &str, x: i32, row: i32, on: bool) {
-    let style = MonoTextStyle::new(&FONT_5X8, if on { BinaryColor::On } else { BinaryColor::Off });
-    Text::with_baseline(s, Point::new(x, row * ROW), style, Baseline::Top).draw(f).ok();
+    fn draw_iter<I: IntoIterator<Item = Pixel<Pal>>>(&mut self, pixels: I) -> Result<(), Self::Error> {
+        for Pixel(p, c) in pixels {
+            let q = Point::new(self.1.x + p.x * 2, self.1.y + p.y * 2);
+            self.0.fill_solid(&Rectangle::new(q, Size::new(2, 2)), c)?;
+        }
+        Ok(())
+    }
 }
 
-fn title_bar(f: &mut Frame, title: &str) {
-    Rectangle::new(Point::new(0, 0), Size::new(WIDTH, 9))
-        .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
-        .draw(f)
-        .ok();
-    text(f, title, 2, 0, false);
+// ------------------------------------------------------------------ what can be shown
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tone {
+    Good,
+    Bad,
+    Warn,
 }
 
-/// Draw `view` into a fresh frame.
-pub fn render(view: &View) -> Frame {
-    let mut f = Frame::new();
-    let lines = view.lines;
-    let title = lines.first().map(String::as_str).unwrap_or("");
-    match view.kind {
-        // approval: title bar, details, countdown bar, button hints
-        1 => {
-            title_bar(&mut f, title);
-            for (i, l) in lines.iter().skip(1).take(5).enumerate() {
-                text(&mut f, l, 2, i as i32 + 1, true);
+/// One block of an approval screen, drawn top to bottom until the space runs out.
+#[derive(Clone, Debug)]
+pub enum Row {
+    /// Label above a full address, in two lines of grouped hex.
+    Addr(&'static str, [u8; 20]),
+    /// Label left, value right, one line.
+    Kv(&'static str, String),
+    /// Wrapped text (a message).
+    Text(String),
+    /// Label above up to 32 bytes of hex, two lines.
+    Hex(&'static str, Vec<u8>),
+    /// Amber warning line.
+    Warn(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct Approval {
+    /// Right side of the navbar ("SEND", "MESSAGE", ...).
+    pub tag: &'static str,
+    /// Small line under the navbar ("Send", "Contract call", ...).
+    pub heading: &'static str,
+    /// Big seven-segment value and its unit ("0.0100", "ETH").
+    pub big: Option<(String, &'static str)>,
+    pub rows: Vec<Row>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Screen {
+    Boot,
+    Idle { account: u32, generation: u32, left: u32, budget: u32 },
+    Approval(Approval),
+    Result { tone: Tone, word: &'static str, lines: Vec<String> },
+}
+
+// ------------------------------------------------------------------ drawing helpers
+
+const M: i32 = 12; // side margin
+const NAV_H: i32 = 26;
+const ACTIONS_Y: i32 = 208; // top of the Reject / Approve hints
+const BAR_Y: i32 = 196; // countdown bar
+
+fn fill(f: &mut Frame, x: i32, y: i32, w: i32, h: i32, c: Pal) {
+    if w > 0 && h > 0 {
+        f.fill_solid(&Rectangle::new(Point::new(x, y), Size::new(w as u32, h as u32)), c).ok();
+    }
+}
+
+fn text_at(f: &mut Frame, s: &str, font: &MonoFont, c: Pal, x: i32, y: i32, align: Alignment) {
+    let style = MonoTextStyle::new(font, c);
+    let ts = TextStyleBuilder::new().alignment(align).baseline(Baseline::Top).build();
+    Text::with_text_style(s, Point::new(x, y), style, ts).draw(f).ok();
+}
+
+fn text_w(s: &str, font: &MonoFont) -> i32 {
+    s.chars().count() as i32 * (font.character_size.width + font.character_spacing) as i32
+}
+
+fn navbar(f: &mut Frame, tag: &str) {
+    fill(f, 0, 0, WIDTH as i32, NAV_H, WHITE);
+    text_at(f, "QUAZAR", &FONT_9X18_BOLD, BG, M - 2, 4, Alignment::Left);
+    text_at(f, tag, &FONT_7X13, BG, WIDTH as i32 - M + 2, 7, Alignment::Right);
+}
+
+fn divider(f: &mut Frame, y: i32) {
+    fill(f, M, y, WIDTH as i32 - 2 * M, 1, LINE);
+}
+
+/// Wrap `s` to lines of at most `cols` characters, breaking at spaces where possible.
+fn wrap(s: &str, cols: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut line = String::new();
+    for word in s.split_whitespace() {
+        let mut word: Vec<char> = word.chars().collect();
+        while word.len() > cols {
+            if !line.is_empty() {
+                out.push(std::mem::take(&mut line));
             }
-            let full = WIDTH as i32 - 4;
-            let w = if view.timeout > 0 { full * view.left as i32 / view.timeout as i32 } else { 0 };
-            Rectangle::new(Point::new(2, 6 * ROW + 2), Size::new(full as u32, 4))
-                .into_styled(PrimitiveStyle::with_stroke(BinaryColor::On, 1))
-                .draw(&mut f)
+            out.push(word.drain(..cols).collect());
+        }
+        let word: String = word.into_iter().collect();
+        let need = line.chars().count() + word.chars().count() + usize::from(!line.is_empty());
+        if need > cols && !line.is_empty() {
+            out.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(&word);
+    }
+    if !line.is_empty() {
+        out.push(line);
+    }
+    out
+}
+
+// ------------------------------------------------------------------ seven-segment digits
+
+/// Segments a..g lit for a character (bit 0 = a ... bit 6 = g).
+fn segments(c: char) -> Option<u8> {
+    Some(match c {
+        '0' | 'O' => 0b0111111,
+        '1' => 0b0000110,
+        '2' => 0b1011011,
+        '3' => 0b1001111,
+        '4' => 0b1100110,
+        '5' | 'S' => 0b1101101,
+        '6' => 0b1111101,
+        '7' => 0b0000111,
+        '8' => 0b1111111,
+        '9' => 0b1101111,
+        'A' | 'a' => 0b1110111,
+        'B' | 'b' => 0b1111100,
+        'C' | 'c' => 0b0111001,
+        'D' | 'd' => 0b1011110,
+        'E' | 'e' => 0b1111001,
+        'F' | 'f' => 0b1110001,
+        '-' => 0b1000000,
+        ' ' => 0,
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct Seg {
+    h: i32, // digit height
+    w: i32, // digit width
+    t: i32, // stroke
+    gap: i32,
+    /// Fixed-width digits (a clock with unlit "8"s behind); otherwise a "1" is narrow, so
+    /// amounts don't read as "0.0 100".
+    fixed: bool,
+}
+
+impl Seg {
+    fn new(h: i32) -> Self {
+        let t = (h / 7).max(3);
+        Seg { h, w: h * 11 / 20, t, gap: (t / 4).max(1), fixed: false }
+    }
+
+    fn fixed(h: i32) -> Self {
+        Seg { fixed: true, ..Seg::new(h) }
+    }
+
+    /// Horizontal advance of a character.
+    fn adv(&self, c: char) -> i32 {
+        match c {
+            '.' | ':' => self.t + self.t * 2 / 3 + 2,
+            '1' if !self.fixed => 2 * self.t + self.t / 2,
+            _ => self.w + self.t,
+        }
+    }
+
+    fn width(&self, s: &str) -> i32 {
+        s.chars().map(|c| self.adv(c)).sum::<i32>() - self.t
+    }
+
+    /// A segment as a hexagon between two points on its centre line.
+    fn bar(&self, f: &mut Frame, x0: i32, y0: i32, x1: i32, y1: i32, c: Pal) {
+        let h = self.t / 2;
+        let style = PrimitiveStyle::with_fill(c);
+        if y0 == y1 {
+            // horizontal
+            let (a, b) = (x0 + self.gap, x1 - self.gap);
+            fill(f, a + h, y0 - h, b - a - 2 * h + 1, self.t, c);
+            Triangle::new(Point::new(a, y0), Point::new(a + h, y0 - h), Point::new(a + h, y0 - h + self.t - 1))
+                .into_styled(style)
+                .draw(f)
                 .ok();
-            Rectangle::new(Point::new(2, 6 * ROW + 2), Size::new(w.max(0) as u32, 4))
-                .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
-                .draw(&mut f)
+            Triangle::new(Point::new(b, y0), Point::new(b - h, y0 - h), Point::new(b - h, y0 - h + self.t - 1))
+                .into_styled(style)
+                .draw(f)
                 .ok();
-            text(&mut f, "<REJECT", 1, 7, true);
-            let style = MonoTextStyle::new(&FONT_5X8, BinaryColor::On);
-            let right = TextStyleBuilder::new().alignment(Alignment::Right).baseline(Baseline::Top).build();
-            Text::with_text_style("APPROVE>", Point::new(WIDTH as i32 - 1, 7 * ROW), style, right)
-                .draw(&mut f)
+        } else {
+            let (a, b) = (y0 + self.gap, y1 - self.gap);
+            fill(f, x0 - h, a + h, self.t, b - a - 2 * h + 1, c);
+            Triangle::new(Point::new(x0, a), Point::new(x0 - h, a + h), Point::new(x0 - h + self.t - 1, a + h))
+                .into_styled(style)
+                .draw(f)
+                .ok();
+            Triangle::new(Point::new(x0, b), Point::new(x0 - h, b - h), Point::new(x0 - h + self.t - 1, b - h))
+                .into_styled(style)
+                .draw(f)
                 .ok();
         }
-        // result: big word, details below
-        2 => {
-            let big = MonoTextStyle::new(&FONT_10X20, BinaryColor::On);
-            let centre = TextStyleBuilder::new().alignment(Alignment::Center).baseline(Baseline::Top).build();
-            Text::with_text_style(title, Point::new(WIDTH as i32 / 2, 6), big, centre).draw(&mut f).ok();
-            for (i, l) in lines.iter().skip(1).take(4).enumerate() {
-                text(&mut f, l, 2, i as i32 + 4, true);
-            }
-        }
-        // idle
-        _ => {
-            title_bar(&mut f, title);
-            for (i, l) in lines.iter().skip(1).take(7).enumerate() {
-                text(&mut f, l, 2, i as i32 + 1, true);
+    }
+
+    fn digit(&self, f: &mut Frame, x: i32, y: i32, bits: u8, on: Pal, off: Pal) {
+        let h = self.t / 2;
+        let (l, r) = (x + h, x + self.w - h);
+        let (top, mid, bot) = (y + h, y + self.h / 2, y + self.h - h);
+        let segs = [
+            (l, top, r, top),
+            (r, top, r, mid),
+            (r, mid, r, bot),
+            (l, bot, r, bot),
+            (l, mid, l, bot),
+            (l, top, l, mid),
+            (l, mid, r, mid),
+        ];
+        for (i, &(x0, y0, x1, y1)) in segs.iter().enumerate() {
+            let c = if bits >> i & 1 == 1 { on } else { off };
+            if c != BG {
+                self.bar(f, x0, y0, x1, y1, c);
             }
         }
     }
+
+    /// Draw `s` with its top-left at (x, y). Unlit segments are drawn in `off` (the faint
+    /// "88:88" of a real LCD); pass BG to skip them.
+    fn draw(&self, f: &mut Frame, s: &str, x: i32, y: i32, on: Pal, off: Pal) {
+        let mut x = x;
+        for c in s.chars() {
+            match c {
+                '.' => fill(f, x, y + self.h - self.t, self.t, self.t, on),
+                ':' => {
+                    fill(f, x, y + self.h * 3 / 10 - self.t / 2, self.t, self.t, on);
+                    fill(f, x, y + self.h * 7 / 10 - self.t / 2, self.t, self.t, on);
+                }
+                // narrow "1": its right-hand segments drawn at the left edge
+                '1' if !self.fixed => self.digit(f, x + self.t + self.t / 4 - self.w, y, segments('1').unwrap(), on, BG),
+                c => self.digit(f, x, y, segments(c).unwrap_or(0), on, off),
+            }
+            x += self.adv(c);
+        }
+    }
+}
+
+/// The largest seven-segment size (from `sizes`) at which `s` fits in `max_w`.
+fn fit_seg(s: &str, max_w: i32, sizes: &[i32]) -> Seg {
+    sizes.iter().map(|&h| Seg::new(h)).find(|g| g.width(s) <= max_w).unwrap_or(Seg::new(*sizes.last().unwrap()))
+}
+
+// ------------------------------------------------------------------ screens
+
+fn idle(f: &mut Frame, account: u32, generation: u32, left: u32, budget: u32) {
+    navbar(f, "READY");
+    text_at(f, "Signatures left on this key", &FONT_6X10, MUTED, M, 38, Alignment::Left);
+    // the stateful-hash budget as a clock-style counter, unlit digits showing the full field
+    let seg = Seg::fixed(52);
+    let n = format!("{left:>4}");
+    let field: String = "8".repeat(n.chars().count());
+    let x = M;
+    seg.draw(f, &field, x, 56, GHOST, GHOST);
+    seg.draw(f, &n, x, 56, INK, BG);
+    let tone = if left * 10 < budget { AMBER } else { GREEN };
+    let full = WIDTH as i32 - 2 * M;
+    fill(f, M, 120, full, 4, LINE);
+    fill(f, M, 120, (full as i64 * left as i64 / budget.max(1) as i64) as i32, 4, tone);
+    text_at(f, &format!("of {budget}"), &FONT_6X10, MUTED, WIDTH as i32 - M, 130, Alignment::Right);
+
+    divider(f, 148);
+    // accounts are numbered from 1, as in the companion app
+    let rows = [("Account", (account + 1).to_string()), ("Key", format!("{} of {}", generation + 1, crate::storage::MAX_GENERATIONS)), ("Scheme", "SPHINCS- C12".into())];
+    for (i, (k, v)) in rows.iter().enumerate() {
+        let y = 156 + i as i32 * 17;
+        text_at(f, k, &FONT_7X13, MUTED, M, y, Alignment::Left);
+        text_at(f, v, &FONT_7X13, INK, WIDTH as i32 - M, y, Alignment::Right);
+    }
+    fill(f, M, 222, 6, 6, GREEN);
+    text_at(f, "Waiting for the Quazar app", &FONT_6X10, MUTED, M + 12, 220, Alignment::Left);
+}
+
+fn boot(f: &mut Frame) {
+    navbar(f, "");
+    text_at(f, "Starting", &FONT_9X18_BOLD, INK, WIDTH as i32 / 2, 100, Alignment::Center);
+    text_at(f, "deriving the signing key", &FONT_6X10, MUTED, WIDTH as i32 / 2, 124, Alignment::Center);
+}
+
+/// Address in two lines of five 4-character groups, alternate groups tinted for reading.
+fn address(f: &mut Frame, a: &[u8; 20], y: i32) {
+    let h: String = a.iter().map(|x| format!("{x:02x}")).collect();
+    let groups: Vec<&str> = (0..10).map(|i| &h[i * 4..i * 4 + 4]).collect();
+    let gw = text_w("0000", &FONT_8X13) + 8;
+    for (i, g) in groups.iter().enumerate() {
+        let (line, col) = (i as i32 / 5, i as i32 % 5);
+        let c = if i % 2 == 0 { INK } else { ADDR2 };
+        text_at(f, g, &FONT_8X13, c, M + 18 + col * gw, y + line * 15, Alignment::Left);
+    }
+    text_at(f, "0x", &FONT_8X13, MUTED, M, y, Alignment::Left);
+}
+
+fn approval(f: &mut Frame, a: &Approval, left: u8, timeout: u8) {
+    navbar(f, a.tag);
+    let need = |row: &Row| match row {
+        Row::Addr(..) => 42,
+        Row::Hex(..) => 36,
+        Row::Text(t) => 15 * wrap(t, 32).len().clamp(1, 5) as i32 + 2,
+        _ => 15,
+    };
+    let limit = BAR_Y - 6;
+    let mut y = NAV_H + 8;
+    text_at(f, a.heading, &FONT_7X13, MUTED, M, y, Alignment::Left);
+    y += 18;
+    if let Some((value, unit)) = &a.big {
+        // the amount gets the height the rows leave, within 18..=44 px
+        let rows_h: i32 = a.rows.iter().map(need).sum();
+        let room = limit - y - 17 - rows_h;
+        let sizes: Vec<i32> = [44, 40, 36, 32, 28, 24, 20, 18].into_iter().filter(|&h| h <= room).collect();
+        let sizes = if sizes.is_empty() { vec![18] } else { sizes };
+        let unit_w = text_w(unit, &FONT_9X18_BOLD);
+        let seg = fit_seg(value, WIDTH as i32 - 2 * M - unit_w - 8, &sizes);
+        seg.draw(f, value, M, y, INK, BG);
+        let ux = M + seg.width(value) + 8;
+        text_at(f, unit, &FONT_9X18_BOLD, MUTED, ux, y + seg.h - 17, Alignment::Left);
+        y += seg.h + 10;
+    }
+    divider(f, y);
+    y += 7;
+    for row in &a.rows {
+        let need = need(row);
+        if y + need > limit {
+            text_at(f, "...", &FONT_7X13, MUTED, M, y.min(limit - 13), Alignment::Left);
+            break;
+        }
+        match row {
+            Row::Addr(label, addr) => {
+                text_at(f, label, &FONT_6X10, MUTED, M, y, Alignment::Left);
+                address(f, addr, y + 13);
+            }
+            Row::Kv(k, v) => {
+                text_at(f, k, &FONT_7X13, MUTED, M, y, Alignment::Left);
+                text_at(f, v, &FONT_7X13, INK, WIDTH as i32 - M, y, Alignment::Right);
+            }
+            Row::Text(t) => {
+                let lines = wrap(t, 32);
+                fill(f, M, y, 2, 15 * lines.len().clamp(1, 5) as i32 - 2, LINE);
+                for (i, l) in lines.iter().take(5).enumerate() {
+                    let l = if i == 4 && lines.len() > 5 { format!("{}...", &l[..l.len().min(26)]) } else { l.clone() };
+                    text_at(f, &l, &FONT_7X13, INK, M + 8, y + i as i32 * 15, Alignment::Left);
+                }
+            }
+            Row::Hex(label, bytes) => {
+                text_at(f, label, &FONT_6X10, MUTED, M, y, Alignment::Left);
+                let h: String = bytes.iter().map(|x| format!("{x:02x}")).collect();
+                for (i, chunk) in h.as_bytes().chunks(32).take(2).enumerate() {
+                    let s = core::str::from_utf8(chunk).unwrap_or("");
+                    text_at(f, s, &FONT_6X10, INK, M, y + 12 + i as i32 * 11, Alignment::Left);
+                }
+            }
+            Row::Warn(t) => {
+                fill(f, M, y + 3, 6, 6, AMBER);
+                text_at(f, t, &FONT_7X13, AMBER, M + 12, y, Alignment::Left);
+            }
+        }
+        y += need;
+    }
+
+    // countdown: shrinking bar, green, then amber, then red
+    let full = WIDTH as i32 - 2 * M - 30;
+    let w = if timeout > 0 { full * left as i32 / timeout as i32 } else { 0 };
+    let tone = match left {
+        0..=9 => RED,
+        10..=19 => AMBER,
+        _ => GREEN,
+    };
+    fill(f, M, BAR_Y, full, 4, LINE);
+    fill(f, M, BAR_Y, w, 4, tone);
+    text_at(f, &format!("{left}s"), &FONT_6X10, tone, WIDTH as i32 - M, BAR_Y - 3, Alignment::Right);
+
+    // the two buttons: Reject left, Approve right
+    let bw = (WIDTH as i32 - 2 * 8 - 8) / 2;
+    for (x, label, fg, bg) in [(8, "< REJECT", RED, RED_D), (8 + bw + 8, "APPROVE >", GREEN, GREEN_D)] {
+        RoundedRectangle::new(
+            Rectangle::new(Point::new(x, ACTIONS_Y), Size::new(bw as u32, 26)),
+            CornerRadii::new(Size::new(6, 6)),
+        )
+        .into_styled(PrimitiveStyle::with_fill(bg))
+        .draw(f)
+        .ok();
+        text_at(f, label, &FONT_9X18_BOLD, fg, x + bw / 2, ACTIONS_Y + 4, Alignment::Center);
+    }
+}
+
+fn result(f: &mut Frame, tone: Tone, word: &str, lines: &[String]) {
+    let (fg, bg) = match tone {
+        Tone::Good => (GREEN, GREEN_D),
+        Tone::Bad => (RED, RED_D),
+        Tone::Warn => (AMBER, AMBER_D),
+    };
+    navbar(f, "");
+    // a full-width band in the result colour, the word at 2x
+    fill(f, 0, 62, WIDTH as i32, 64, bg);
+    fill(f, 0, 62, WIDTH as i32, 3, fg);
+    fill(f, 0, 123, WIDTH as i32, 3, fg);
+    let w2 = text_w(word, &FONT_9X18_BOLD);
+    let mut d = Double(f, Point::new((WIDTH as i32 - 2 * w2) / 2, 76));
+    Text::with_baseline(word, Point::zero(), MonoTextStyle::new(&FONT_9X18_BOLD, fg), Baseline::Top).draw(&mut d).ok();
+    for (i, l) in lines.iter().take(4).enumerate() {
+        let c = if i == 0 { INK } else { MUTED };
+        text_at(f, l, &FONT_7X13, c, WIDTH as i32 / 2, 142 + i as i32 * 18, Alignment::Center);
+    }
+}
+
+/// Draw `screen` into a fresh frame. `left` / `timeout`: approval countdown in seconds.
+pub fn render(screen: &Screen, left: u8, timeout: u8) -> Frame {
+    let mut f = Frame::new();
+    match screen {
+        Screen::Boot => boot(&mut f),
+        Screen::Idle { account, generation, left, budget } => idle(&mut f, *account, *generation, *left, *budget),
+        Screen::Approval(a) => approval(&mut f, a, left, timeout),
+        Screen::Result { tone, word, lines } => result(&mut f, *tone, word, lines),
+    }
     f
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode(enc: &[u8], n: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < enc.len() {
+            let (c, r) = (enc[i] >> 4, enc[i] & 15);
+            let run = if r == 15 {
+                i += 1;
+                16 + enc[i] as usize
+            } else {
+                r as usize + 1
+            };
+            out.extend(std::iter::repeat(c).take(run));
+            i += 1;
+        }
+        assert_eq!(out.len(), n);
+        out
+    }
+
+    #[test]
+    fn rle_round_trip_and_diff() {
+        let a = render(&Screen::Idle { account: 0, generation: 0, left: 8182, budget: 8192 }, 0, 60);
+        let enc = a.encode_rows(0, HEIGHT as usize);
+        assert_eq!(decode(&enc, FRAME_LEN), a.0);
+        assert!(enc.len() < 12_000, "idle frame is {} bytes", enc.len());
+        let ap = Approval { tag: "SEND", heading: "Send", big: Some(("0.0100".into(), "ETH")), rows: vec![] };
+        let b = render(&Screen::Approval(ap.clone()), 59, 60);
+        let c = render(&Screen::Approval(ap), 58, 60);
+        let (y0, y1) = c.changed_rows(&b).unwrap();
+        assert!(y0 >= BAR_Y as usize - 4 && y1 <= BAR_Y as usize + 8, "countdown changes only its rows: {y0}..{y1}");
+    }
+
+    /// `QUAZAR_SCREENS=dir cargo test dump_screens` writes every screen as a PPM for review.
+    #[test]
+    fn dump_screens() {
+        let Ok(dir) = std::env::var("QUAZAR_SCREENS") else { return };
+        let to: [u8; 20] = [0x9c, 0x2e, 0x41, 0x7f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xb0, 0xb5];
+        let send = Approval {
+            tag: "SEND",
+            heading: "Send",
+            big: Some(("0.0100".into(), "ETH")),
+            rows: vec![
+                Row::Addr("To", to),
+                Row::Kv("From", "Account 2".into()),
+                Row::Kv("Max network fee", "0.0175 ETH".into()),
+                Row::Kv("Chain / nonce", "3151908 / 6".into()),
+            ],
+        };
+        let call = Approval {
+            tag: "CALL",
+            heading: "Contract call",
+            big: Some(("0.0000".into(), "ETH")),
+            rows: vec![
+                Row::Addr("To", to),
+                Row::Kv("Function", "0xa9059cbb".into()),
+                Row::Kv("From", "Account 2".into()),
+                Row::Kv("Max network fee", "0.0175 ETH".into()),
+                Row::Kv("Chain / nonce", "3151908 / 7".into()),
+            ],
+        };
+        let msg = Approval {
+            tag: "MESSAGE",
+            heading: "Sign a message",
+            big: None,
+            rows: vec![
+                Row::Text("Sign in to app.example.org. Nonce 8f2a91c3. This request will not trigger a transaction.".into()),
+                Row::Kv("From", "Account 2".into()),
+                Row::Kv("Address", "0x421c48..b32c23".into()),
+                Row::Kv("Chain", "3151908".into()),
+            ],
+        };
+        let typed = Approval {
+            tag: "TYPED DATA",
+            heading: "Sign typed data (EIP-712)",
+            big: None,
+            rows: vec![
+                Row::Hex("Domain hash", (0..32).collect()),
+                Row::Hex("Message hash", (100..132).collect()),
+                Row::Kv("From", "Account 2".into()),
+                Row::Kv("Address", "0x421c48..b32c23".into()),
+                Row::Kv("Chain", "3151908".into()),
+            ],
+        };
+        let test = Approval {
+            tag: "TEST",
+            heading: "Sign a test hash",
+            big: Some(("AB12-CD34".into(), "")),
+            rows: vec![Row::Warn("Blind: host-chosen hash".into()), Row::Hex("Hash", (0..32).collect()), Row::Kv("Signatures left", "8182".into())],
+        };
+        let shots = [
+            ("1-idle", Screen::Idle { account: 0, generation: 0, left: 8182, budget: 8192 }, 0),
+            ("2-send", Screen::Approval(send), 47),
+            ("3-call", Screen::Approval(call), 15),
+            ("4-message", Screen::Approval(msg), 8),
+            ("5-typed", Screen::Approval(typed), 52),
+            ("6-test", Screen::Approval(test), 33),
+            ("7-approved", Screen::Result { tone: Tone::Good, word: "APPROVED", lines: vec!["Signing on the chip".into(), "SPHINCS- C12".into()] }, 0),
+            ("8-signed", Screen::Result { tone: Tone::Good, word: "SIGNED", lines: vec!["4.2 s on the chip".into(), "8181 signatures left".into()] }, 0),
+            ("9-rejected", Screen::Result { tone: Tone::Bad, word: "REJECTED", lines: vec!["Nothing was signed".into()] }, 0),
+            ("10-timeout", Screen::Result { tone: Tone::Warn, word: "TIMED OUT", lines: vec!["No decision in 60 s".into(), "Nothing was signed".into()] }, 0),
+            ("11-boot", Screen::Boot, 0),
+        ];
+        for (name, sc, left) in shots {
+            let f = render(&sc, left, 60);
+            let mut ppm = format!("P6 {WIDTH} {HEIGHT} 255\n").into_bytes();
+            for &i in &f.0 {
+                ppm.extend_from_slice(&PALETTE[i as usize]);
+            }
+            std::fs::write(format!("{dir}/{name}.ppm"), ppm).unwrap();
+        }
+    }
+
+    #[test]
+    fn wraps() {
+        assert_eq!(wrap("hello world foo", 11), vec!["hello world", "foo"]);
+        assert_eq!(wrap("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
+    }
 }

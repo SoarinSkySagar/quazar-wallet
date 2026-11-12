@@ -2,6 +2,10 @@
 target/
 **/*.rs.bk
 
+# ---- Zig (BIO Keccak build: only keccak/keccak.rs is a real input) ----
+.zig-cache/
+zig-out/
+
 # ---- Foundry (contracts/) ----
 contracts/out/
 contracts/cache/

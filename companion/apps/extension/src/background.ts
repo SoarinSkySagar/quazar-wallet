@@ -3,7 +3,7 @@
 //  * connecting, sending and signing open an approval window (approve.html) where the user
 //    confirms, and the Dabao then shows the request and must be approved on its screen.
 import { QuazarWallet } from "@quazar/core";
-import { loadConfig, type DappRequest } from "@quazar/ui";
+import { loadConfig, selectedAddress, walletFor, type DappRequest } from "@quazar/ui";
 import { chromeStore, connectedSites } from "./store";
 
 const PROXIED = new Set([
@@ -26,16 +26,10 @@ class RpcError {
   constructor(readonly code: number, readonly message: string) {}
 }
 
-async function wallet() {
-  return new QuazarWallet(await loadConfig(chromeStore));
-}
-
+/** The account the user selected in the popup (every account comes from the device's seed). */
 async function myAddress(): Promise<string> {
-  const cached = await chromeStore.get<string>("address");
-  if (cached) return cached;
-  const a = await (await wallet()).accountAddress();
-  await chromeStore.set("address", a);
-  return a;
+  // the last device the popup or an approval saw: no device round trip for every eth_accounts
+  return selectedAddress(chromeStore, false);
 }
 
 function openApproval(req: DappRequest): Promise<any> {

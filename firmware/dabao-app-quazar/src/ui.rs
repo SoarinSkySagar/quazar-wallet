@@ -1,24 +1,22 @@
 //! Device screen and approval.
 //!
-//! The device decides every screen and **renders it itself** into a 128x64 framebuffer
-//! (`screen.rs`, SSD1306 layout, `embedded-graphics`). Signing asks for a decision with
+//! The device decides every screen and **renders it itself** into a 240x240 colour framebuffer
+//! (`screen.rs`, 16-colour palette, `embedded-graphics`). Signing asks for a decision with
 //! [`Ui::ask`]: the request blocks until the user approves, rejects, or the timeout passes
 //! (= reject).
 //!
 //! Backends:
 //! * `vdisplay` (cargo feature, default on for now): the **virtual display**. The rendered
-//!   framebuffer is read over USB by `tools/quazar_display.py`, which only turns its bits into
-//!   pixels in a window and sends the Approve / Reject presses back (`DISPLAY_POLL` /
+//!   framebuffer is read over USB by `tools/quazar_display.py` (only the rows that changed,
+//!   run-length encoded), which only maps palette indices to pixels in a window and sends the Approve / Reject presses back (`DISPLAY_POLL` /
 //!   `DISPLAY_INPUT`). Development stand-in: the laptop could fake the window or the presses.
 //! * none: without a display the device refuses every signing request (never auto-approves).
 //!   A real OLED backend sends the same framebuffer to the panel and reads physical buttons.
 
-use crate::screen::{self, Frame, View};
+use crate::screen::{self, Frame, Screen, Tone};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-pub const COLS: usize = 25;
-pub const ROWS: usize = 8;
 /// How long an approval screen waits before rejecting.
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a result screen (SIGNED, REJECTED, ...) stays before the idle screen returns.
@@ -43,21 +41,28 @@ struct State {
     /// Identifies the current screen; a button press must name it.
     id: u32,
     kind: u8,
-    lines: Vec<String>,
-    idle: Vec<String>,
+    screen: Screen,
+    idle: Screen,
     deadline: Option<Instant>,
     /// Seconds left last time the approval screen was rendered.
     shown_left: u8,
     decision: Option<(u32, bool)>,
     result_until: Option<Instant>,
+    /// The last frame sent to the display and its seq, to send only changed rows next time.
+    sent: Option<(u32, Frame)>,
 }
 
 impl State {
-    fn show(&mut self, kind: u8, lines: Vec<String>) {
+    fn show(&mut self, screen: Screen) {
+        let kind = match screen {
+            Screen::Approval(_) => KIND_APPROVAL,
+            Screen::Result { .. } => KIND_RESULT,
+            _ => KIND_IDLE,
+        };
         self.seq = self.seq.wrapping_add(1);
         self.id = self.id.wrapping_add(1);
         self.kind = kind;
-        self.lines = fit(&lines);
+        self.screen = screen;
         self.result_until = (kind == KIND_RESULT).then(|| Instant::now() + RESULT_TIME);
         if kind != KIND_APPROVAL {
             self.deadline = None;
@@ -72,7 +77,7 @@ impl State {
     fn tick(&mut self) {
         if self.kind == KIND_RESULT && self.result_until.is_some_and(|t| Instant::now() >= t) {
             let idle = self.idle.clone();
-            self.show(KIND_IDLE, idle);
+            self.show(idle);
         }
         if self.kind == KIND_APPROVAL {
             let left = self.left();
@@ -84,12 +89,27 @@ impl State {
     }
 
     fn render(&self) -> Frame {
-        screen::render(&View {
-            kind: self.kind,
-            lines: &self.lines,
-            left: self.shown_left,
-            timeout: APPROVAL_TIMEOUT.as_secs() as u8,
-        })
+        screen::render(&self.screen, self.shown_left, APPROVAL_TIMEOUT.as_secs() as u8)
+    }
+
+    /// Encode the current frame for a display that has frame `since`: only the changed rows
+    /// when `since` is the frame we sent last, else the whole frame.
+    fn update(&mut self, since: Option<u32>) -> Vec<u8> {
+        let frame = self.render();
+        let (y0, y1) = match &self.sent {
+            Some((seq, old)) if since == Some(*seq) => frame.changed_rows(old).unwrap_or((0, 0)),
+            _ => (0, screen::HEIGHT as usize),
+        };
+        let mut p = Vec::with_capacity(64 + 4096);
+        for v in [screen::WIDTH as u16, screen::HEIGHT as u16, y0 as u16, y1 as u16] {
+            p.extend_from_slice(&v.to_be_bytes());
+        }
+        for c in screen::PALETTE {
+            p.extend_from_slice(&c);
+        }
+        p.extend_from_slice(&frame.encode_rows(y0, y1));
+        self.sent = Some((self.seq, frame));
+        p
     }
 }
 
@@ -106,20 +126,16 @@ pub fn ui() -> &'static Ui {
             seq: 1,
             id: 1,
             kind: KIND_IDLE,
-            lines: vec!["QUAZAR".into(), "starting...".into()],
-            idle: vec![],
+            screen: Screen::Boot,
+            idle: Screen::Boot,
             deadline: None,
             shown_left: 0,
             decision: None,
             result_until: None,
+            sent: None,
         }),
         cv: Condvar::new(),
     })
-}
-
-/// Fit text to the screen: at most ROWS lines of COLS characters.
-pub fn fit(lines: &[String]) -> Vec<String> {
-    lines.iter().take(ROWS).map(|l| l.chars().take(COLS).collect()).collect()
 }
 
 /// A DISPLAY_POLL / DISPLAY_INPUT answer.
@@ -128,8 +144,9 @@ pub struct Snapshot {
     pub id: u32,
     pub kind: u8,
     pub left: u8,
-    /// `None` when the caller already has frame `seq`.
-    pub frame: Option<Frame>,
+    /// Frame update (width, height, rows y0..y1, palette, RLE rows); `None` when the caller
+    /// already has frame `seq`.
+    pub frame: Option<Vec<u8>>,
 }
 
 impl Ui {
@@ -138,22 +155,23 @@ impl Ui {
     }
 
     /// Set the screen shown when nothing needs a decision.
-    pub fn set_idle(&self, lines: Vec<String>) {
+    pub fn set_idle(&self, idle: Screen) {
         let mut s = self.state.lock().unwrap();
-        s.idle = fit(&lines);
+        s.idle = idle;
         if s.kind == KIND_IDLE {
             let idle = s.idle.clone();
-            s.show(KIND_IDLE, idle);
+            s.show(idle);
         }
     }
 
-    /// Show a short result screen (`lines[0]` drawn large); idle returns after RESULT_TIME.
-    pub fn show_result(&self, lines: Vec<String>) {
-        self.state.lock().unwrap().show(KIND_RESULT, lines);
+    /// Show a short result screen (`word` large in the tone's colour); idle returns after
+    /// RESULT_TIME.
+    pub fn show_result(&self, tone: Tone, word: &'static str, lines: Vec<String>) {
+        self.state.lock().unwrap().show(Screen::Result { tone, word, lines });
     }
 
     /// Show an approval screen and block until the user decides or `timeout` passes.
-    pub fn ask(&self, lines: Vec<String>, timeout: Duration) -> Decision {
+    pub fn ask(&self, screen: Screen, timeout: Duration) -> Decision {
         if !Self::enabled() {
             return Decision::Unavailable;
         }
@@ -161,7 +179,7 @@ impl Ui {
         s.deadline = Some(Instant::now() + timeout);
         s.shown_left = s.left();
         s.decision = None;
-        s.show(KIND_APPROVAL, lines);
+        s.show(screen);
         let id = s.id;
         let deadline = s.deadline.unwrap();
         loop {
@@ -173,7 +191,11 @@ impl Ui {
             }
             let now = Instant::now();
             if now >= deadline {
-                s.show(KIND_RESULT, vec!["TIMED OUT".into(), "no decision in 60 s".into(), "nothing signed".into()]);
+                s.show(Screen::Result {
+                    tone: Tone::Warn,
+                    word: "TIMED OUT",
+                    lines: vec!["No decision in 60 s".into(), "Nothing was signed".into()],
+                });
                 return Decision::Timeout;
             }
             s = self.cv.wait_timeout(s, deadline - now).unwrap().0;
@@ -184,8 +206,22 @@ impl Ui {
     pub fn poll(&self, since: Option<u32>) -> Snapshot {
         let mut s = self.state.lock().unwrap();
         s.tick();
-        let frame = (since != Some(s.seq)).then(|| s.render());
+        let frame = (since != Some(s.seq)).then(|| s.update(since));
         Snapshot { seq: s.seq, id: s.id, kind: s.kind, left: s.shown_left, frame }
+    }
+
+    /// A hardware Approve (the PROG button): approves the approval screen shown now, exactly
+    /// like DISPLAY_INPUT's Approve. `false` when no approval screen is up.
+    #[cfg_attr(not(all(target_os = "xous", feature = "board-dabao")), allow(dead_code))]
+    pub fn approve_current(&self) -> bool {
+        let id = {
+            let s = self.state.lock().unwrap();
+            if s.kind != KIND_APPROVAL {
+                return false;
+            }
+            s.id
+        };
+        self.input(id, true).is_some()
     }
 
     /// DISPLAY_INPUT: a button press for screen `id`. Switches the screen at once (so the
@@ -195,15 +231,19 @@ impl Ui {
         if s.kind != KIND_APPROVAL || s.id != id {
             return None;
         }
-        let code = s.lines.get(1).cloned().unwrap_or_default();
         s.decision = Some((id, approve));
         if approve {
-            s.show(KIND_RESULT, vec!["APPROVED".into(), code, "signing on the chip...".into()]);
+            s.show(Screen::Result {
+                tone: Tone::Good,
+                word: "APPROVED",
+                lines: vec!["Signing on the chip".into(), "SPHINCS- C12".into()],
+            });
             s.result_until = None; // stays until the signer shows its result
         } else {
-            s.show(KIND_RESULT, vec!["REJECTED".into(), code, "nothing signed".into()]);
+            s.show(Screen::Result { tone: Tone::Bad, word: "REJECTED", lines: vec!["Nothing was signed".into()] });
         }
         self.cv.notify_all();
-        Some(Snapshot { seq: s.seq, id: s.id, kind: s.kind, left: 0, frame: Some(s.render()) })
+        let frame = s.update(None);
+        Some(Snapshot { seq: s.seq, id: s.id, kind: s.kind, left: 0, frame: Some(frame) })
     }
 }

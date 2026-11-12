@@ -6,9 +6,23 @@ TCP in the emulator. Structure follows `ethereum-app/dabao-app-eth-burner`.
 
 **Seed and counters (on the device):** on first boot the app creates 32 bytes of entropy from
 the chip TRNG and stores it in keystore application slots 300/301 (later boots load it). Each key
-has a hardware **one-way counter** (index 200 + account×8 + generation) that is incremented
+has a hardware **one-way counter** (index 200 + account×4 + generation: 8 accounts × 4 key generations) that is incremented
 before every signature, so the budget (8,192 per key) survives reboots and can't be rolled back.
 Each signature permanently advances that counter. The emulator keeps both in a host file.
+
+**Accounts and key rotation:** every account (up to 8) and every key (4 per account) is derived
+on the chip from the one seed. An account's address comes from its first key; the account
+contract's `rotateKey(pkSeed, pkRoot)` switches it to the next key (same address and funds),
+signed by the current key. `src/keypolicy.rs` keeps that safe: the device signs a rotation only
+if the new key is this account's own next key on this device (a host can't move an account onto
+someone else's key), and it keeps each key's last 16 signatures for the switch (on the last key,
+for plain ETH transfers out). Messages and test hashes are refused in that reserve.
+
+**PROG button:** on the Dabao, pressing PROG during an approval screen approves it, exactly like
+Approve on the screen (`src/prog.rs`, polls PC13 through the bao1x HAL server, 60 ms debounce,
+a press held since boot is ignored). It does nothing outside an approval. The schematic notes
+PROG also disconnects USB; the bridge rides out a short drop while a job runs. Not in the
+emulator.
 
 **Approval (virtual display):** every signing request first shows an approval screen and waits
 for **Approve** or **Reject** (60 s timeout = reject); rejected or timed-out requests sign nothing
@@ -18,15 +32,40 @@ bridge to the device: other tools connect through it on 127.0.0.1:7620. It is a 
 stand-in, not a trust boundary: the laptop draws it. Built with `--vdisplay=false` (and no real
 display), the firmware refuses to sign.
 
-**The screen is rendered on the chip** (`src/screen.rs`, `embedded-graphics`) into a 128x64
-1-bit framebuffer in the SSD1306 page layout. The window only turns those 1,024 bytes into
-pixels; a real OLED will receive the same bytes. Polls return the frame only when it changed
-(an unchanged poll is 14 bytes), and a button press returns the chip's new screen in the same
-round trip.
+**The screen is rendered on the chip** (`src/screen.rs`, `embedded-graphics`) into a 240x240
+framebuffer with a 16-colour palette, laid out for the target panel: a **1.54" 240x240 ST7789
+IPS (SPI)**. Amounts and counters use seven-segment digits drawn as polygons; text uses the X11
+bitmap fonts. Screens: home (signatures left on the key), approval (send / contract call /
+deploy / message / typed data / test hash: amount large, full recipient address, fee, chain +
+nonce, a countdown bar that turns amber then red), and results (APPROVED / SIGNED green,
+REJECTED / FAILED red, TIMED OUT amber). The "< REJECT" / "APPROVE >" labels at the bottom sit
+over the two physical buttons (left / right); they are not touch targets.
 
-**Still development:** the screen shows a confirmation code from the sig hash, not the decoded
-transaction (on-device frame-tx decoding is PLAN.md M2), and the seed can't be backed up yet.
-Devnet / test funds only.
+The chip sends the window only the rows that changed, run-length encoded (`byte = colour << 4 |
+run-1`, long runs `colour << 4 | 15, run-16`) with the palette: a full frame is 3-4.5 KB, a
+countdown tick a few hundred bytes, an unchanged poll 14 bytes. A button press returns the
+chip's new screen in the same round trip. The real panel will get the same frame, each index
+expanded to RGB565. Preview every screen without a device:
+`QUAZAR_SCREENS=/some/dir cargo test --release dump_screens` (writes PPMs).
+
+**Planned wiring** (Dabao header, `docs/pinout/pins.csv` in baochip/dabao; the same SPI2 pins
+Baosec uses for its display, `bao1x-hal/src/board/baosec.rs`):
+
+| ST7789 module | Dabao pin | Pad |
+|---|---|---|
+| SCL / SCK | 14 | PC0 (SPI2 CLK) |
+| SDA / MOSI | 12 | PC1 (SPI2 D0) |
+| DC | 11 | PC2 |
+| CS | 10 | PC3 (SPI2 CS0) |
+| RES | 34 | PB4 |
+| BLK | 35 | PB5 |
+| VCC | 36 | 3V3 (MT3406 buck; the panel draws ~20-40 mA) |
+| GND | 38 | GND |
+
+Buttons: Reject and Approve on two free GPIOs (e.g. PB1 / PB2, pins 29 / 31) to GND. No
+ST7789 driver exists in xous-core yet (the SH1107 one shows the SPIM path).
+
+**Still development:** devnet / test funds only; the seed can't be backed up yet.
 
 | Command (`tools/quazar_client.py`) | Does |
 |---|---|

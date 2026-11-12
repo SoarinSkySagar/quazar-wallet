@@ -6,7 +6,7 @@
 //!   entropy) and `SEED_SLOT + 1` (`MAGIC` + SHA-256 check, written last so a half-written
 //!   seed is never used).
 //! * **Signature counters**: one hardware **one-way counter** per key (RRAM, can only be
-//!   incremented, survives power loss). Counter index = `OWC_BASE + account * 8 + generation`.
+//!   incremented, survives power loss). Counter index = `OWC_BASE + account * 4 + generation` (8 accounts x 4 key generations).
 //!   `quazar-signer` increments it before a signature is produced, so a slot is never reused,
 //!   even across reboots or a crash mid-signing. Each counter line endures ~10k increments,
 //!   so the device's per-key budget is `DEVICE_BUDGET` (2^13).
@@ -22,8 +22,8 @@ pub const MAGIC: &[u8; 8] = b"QUAZAR01";
 pub const SEED_SLOT: usize = 300;
 /// First one-way counter for Quazar keys (application counters are 128..=255).
 pub const OWC_BASE: usize = 200;
-pub const MAX_ACCOUNTS: u32 = 4;
-pub const MAX_GENERATIONS: u32 = 8;
+pub const MAX_ACCOUNTS: u32 = 8;
+pub const MAX_GENERATIONS: u32 = 4;
 /// Per-key signature budget on the device: under the ~10k increment endurance of a counter
 /// line and under C12's 2^14 full-security budget.
 pub const DEVICE_BUDGET: u32 = 1 << 13;
@@ -94,7 +94,7 @@ pub fn owc_index(path: KeyPath) -> Option<usize> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CounterError {
-    /// No counter for this key (account >= 4 or generation >= 8).
+    /// No counter for this key (account >= 8 or generation >= 4).
     NoCounter,
     /// The store would have to go backwards or skip: refused.
     NotMonotonic,

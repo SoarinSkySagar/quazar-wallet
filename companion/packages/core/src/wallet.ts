@@ -16,7 +16,7 @@ import {
   type TypedDataDefinition,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { accountFactoryAbi, multisigAbi, multisigFactoryAbi } from "./abis";
+import { accountAbi, accountFactoryAbi, multisigAbi, multisigFactoryAbi } from "./abis";
 import type { QuazarConfig } from "./config";
 import { encodeSigned, MODE, sigHashPreimage, type Frame, type FrameTx } from "./frametx";
 
@@ -39,6 +39,8 @@ export interface SentTx {
   gasUsed: bigint;
   signMs: number;
   deviceCounter: number;
+  /** Which account of the device signed it. */
+  account: number;
 }
 
 export interface DeviceKey {
@@ -73,16 +75,36 @@ export class QuazarError extends Error {
 
 const VERIFY_GAS = 280_000n;
 const STATE_GAS = 600_000n;
+/** Accounts the device can sign for from its one seed (one-way counter slots: 8 accounts x 4
+ *  key generations, firmware storage.rs). */
+export const MAX_ACCOUNTS = 8;
+/** Keys per account (generations); the account contract switches between them (rotateKey). */
+export const MAX_GENERATIONS = 4;
+/** The device keeps each key's last signatures for switching keys (firmware keypolicy.rs). */
+export const KEY_RESERVE = 16;
+
+export interface KeyStatus {
+  /** Which of the account's keys signs now (0..MAX_GENERATIONS). */
+  generation: number;
+  used: number;
+  remaining: number;
+  rotateRecommended: boolean;
+}
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** The Quazar hardware wallet as seen from a browser: the devnet over JSON-RPC, the Dabao
  *  through the local bridge. Every signature is approved on the device screen. */
 export class QuazarWallet {
-  private key?: DeviceKey;
+  private keys = new Map<number, DeviceKey>();
+  private gen?: number;
   private address?: Address;
   private rpcId = 0;
 
-  constructor(readonly cfg: QuazarConfig) {}
+  /** `account`: which account of the device's seed this wallet signs for (0..MAX_ACCOUNTS). */
+  constructor(
+    readonly cfg: QuazarConfig,
+    readonly account = 0,
+  ) {}
 
   // ------------------------------------------------------------ transports
 
@@ -109,7 +131,22 @@ export class QuazarWallet {
       throw new QuazarError("can't reach the Quazar bridge: start tools/quazar_display.py next to the Dabao");
     }
     const j = await r.json();
-    if (j.error) throw new QuazarError(j.error.message, j.error.code);
+    if (j.error) {
+      // device status codes (firmware protocol.rs): say what happened in the user's terms
+      const friendly: Record<number, string> = {
+        9: /no decision/.test(j.error.message)
+          ? "No decision on the device within 60 s, so nothing was signed."
+          : "You rejected this on the device. Nothing was signed.",
+        3: /kept for switching/.test(j.error.message)
+          ? `${j.error.message.replace(/^.*?only/, "Only").replace(/:.*$/, "")}. They're kept for switching to the next key, so switch keys first.`
+          : "This key has no signatures left. Switch to the next key.",
+        10: "The device firmware has no approval screen, so it refuses to sign.",
+      };
+      // otherwise drop the bridge's status prefix ("bad request: ...") and say who refused
+      const text = String(j.error.message).replace(/^[a-z ]+: /, "");
+      const plain = j.error.code > 0 ? `The device refused: ${text}.` : text;
+      throw new QuazarError(friendly[j.error.code] ?? plain, j.error.code);
+    }
     return j.result as T;
   }
 
@@ -125,13 +162,58 @@ export class QuazarWallet {
     return (await this.bridge<{ text: string }>("device.info")).text;
   }
 
-  async deviceStatus(): Promise<{ used: number; remaining: number; rotateRecommended: boolean }> {
-    return this.bridge("device.status", { account: 0, generation: 0 });
+  /** Budget of the key the account uses now. */
+  async deviceStatus(): Promise<KeyStatus> {
+    const generation = await this.generation();
+    const st = await this.bridge<Omit<KeyStatus, "generation">>("device.status", { account: this.account, generation });
+    return { generation, ...st };
   }
 
+  /** The device's public key for generation `generation` of this account. */
+  async deviceKeyAt(generation: number): Promise<DeviceKey> {
+    let k = this.keys.get(generation);
+    if (!k) {
+      k = await this.bridge<DeviceKey>("device.pubkey", { account: this.account, generation });
+      this.keys.set(generation, k);
+    }
+    return k;
+  }
+
+  /** The first key: the account address is derived from it and never changes. */
   async deviceKey(): Promise<DeviceKey> {
-    if (!this.key) this.key = await this.bridge<DeviceKey>("device.pubkey", { account: 0, generation: 0 });
-    return this.key;
+    return this.deviceKeyAt(0);
+  }
+
+  /** Which of this device's keys the account contract holds now (0 until deployed). */
+  async generation(): Promise<number> {
+    if (this.gen !== undefined) return this.gen;
+    const address = await this.accountAddress();
+    if ((await this.rpc<Hex>("eth_getCode", [address, "latest"])) === "0x") return 0;
+    const [seed, root] = await this.call<[Hex, Hex]>(address, accountAbi as Abi, "publicKey");
+    for (let g = 0; g < MAX_GENERATIONS; g++) {
+      const k = await this.deviceKeyAt(g);
+      if (k.pkSeed.toLowerCase() === seed.toLowerCase() && k.pkRoot.toLowerCase() === root.toLowerCase()) {
+        this.gen = g;
+        return g;
+      }
+    }
+    throw new QuazarError("The account's key on chain is not one of this device's keys for this account.");
+  }
+
+  /** Switch the account to its next key (same address and funds), signed by the current key.
+   *  The device checks that the new key is its own next key for this account. */
+  async rotateKey(onStatus?: (s: string) => void): Promise<SentTx> {
+    const g = await this.generation();
+    if (g + 1 >= MAX_GENERATIONS) throw new QuazarError("This is the account's last key; move its funds to another account.");
+    onStatus?.(`Reading key ${g + 2} from the device...`);
+    const next = await this.deviceKeyAt(g + 1);
+    const address = await this.accountAddress();
+    const tx = await this.send(
+      [{ to: address, data: encodeFunctionData({ abi: accountAbi, functionName: "rotateKey", args: [next.pkSeed, next.pkRoot] }) }],
+      onStatus,
+    );
+    if (tx.success) this.gen = g + 1;
+    return tx;
   }
 
   /** The device's QuazarAccount (CREATE2 address: known before deployment). */
@@ -252,8 +334,8 @@ export class QuazarWallet {
     const tx = await this.buildTx(calls);
     onStatus?.("Approve on the Quazar device screen...");
     const signed = await this.bridge<{ signature: Hex; sigHash: Hex; ms: number; counter: number }>("device.signTx", {
-      account: 0,
-      generation: 0,
+      account: this.account,
+      generation: await this.generation(),
       engine: this.cfg.engine,
       preimage: sigHashPreimage(tx),
     });
@@ -274,6 +356,7 @@ export class QuazarWallet {
       gasUsed: BigInt(rc.gasUsed),
       signMs: signed.ms,
       deviceCounter: signed.counter,
+      account: this.account,
     };
   }
 
@@ -306,8 +389,8 @@ export class QuazarWallet {
   async signPersonal(message: Hex | string): Promise<Hex> {
     const data = typeof message === "string" && !message.startsWith("0x") ? stringToHex(message) : (message as Hex);
     const r = await this.bridge<{ signature: Hex }>("device.signMessage", {
-      account: 0,
-      generation: 0,
+      account: this.account,
+      generation: await this.generation(),
       engine: this.cfg.engine,
       chainId: this.cfg.chainId,
       address: await this.accountAddress(),
@@ -321,8 +404,8 @@ export class QuazarWallet {
     const domain = hashDomain({ domain: td.domain ?? {}, types: td.types as any });
     const struct = hashStruct({ data: td.message as any, primaryType: td.primaryType as string, types: td.types as any });
     const r = await this.bridge<{ signature: Hex }>("device.signMessage", {
-      account: 0,
-      generation: 0,
+      account: this.account,
+      generation: await this.generation(),
       engine: this.cfg.engine,
       chainId: this.cfg.chainId,
       address: await this.accountAddress(),

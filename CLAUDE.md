@@ -68,13 +68,20 @@ genesis, chain ID 3151908, RPC/explorer URLs via `./devnet.sh info`, funded acco
   signing refused). Signing waits on an approval screen (60 s timeout). `tools/quazar_display.py
   [--emu]` draws the screen + Approve/Reject and is the bridge to the device on 127.0.0.1:7620;
   the client and `dabao-tx.mjs` go through it by default. The chip renders the screen
-  (`screen.rs`, embedded-graphics, 128x64 SSD1306 page layout, FONT_5X8 = 25 x 8 chars); the
-  window only draws the framebuffer it gets from DISPLAY_POLL / DISPLAY_INPUT.
+  (`screen.rs`, embedded-graphics, 240x240, 16-colour palette, for the target 1.54" ST7789 SPI
+  panel; seven-segment digits for numbers; `Screen` enum: Idle / Approval / Result); the window
+  only maps palette indices to pixels. DISPLAY_POLL / DISPLAY_INPUT carry RLE rows y0..y1 (only
+  changed rows when the window has the last frame) + palette. Preview: `QUAZAR_SCREENS=dir
+  cargo test --release dump_screens`. On-screen REJECT / APPROVE are labels for two physical
+  buttons, not touch targets.
 - Client: `tools/.venv/bin/python tools/quazar_client.py [--hid|--port 7610] info|pubkey|status|
   sign-test|compare|keccak-bench` (venv: `tools/requirements.txt`, pygame + hidapi).
 - On-chip state: seed (TRNG) in keystore app slots 300/301; one-way counter per key at
-  200 + account*8 + generation (each line ~10k increments; budget 8,192/key). Every device
-  signature permanently advances a counter.
+  200 + account*4 + generation, 8 accounts x 4 generations (each line ~10k increments; budget 8,192/key). Every device
+  signature permanently advances a counter. Rotation: account contract `rotateKey` to the next
+  generation, only to this device's own next key; last 16 signatures per key reserved for it
+  (`keypolicy.rs`). The companion finds the current generation by matching the account's
+  on-chain `publicKey()` to the device's keys. PROG approves an approval screen (`prog.rs`).
 - usb-bao1x drops HID reports written before the host read the previous one (5 ms poll):
   replies are paced at 8 ms/report.
 - Keccak backends measured: CPU 70 us, combohash engine 81 us, BIO core 492 us per permutation;
