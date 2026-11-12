@@ -1489,7 +1489,7 @@ export function WalletApp({
           {tab === "send" && <Send key={selected} wallet={wallet} store={store} refresh={refresh} accounts={accounts.list} />}
           {tab === "sponsor" && <Sponsor key={selected} wallet={wallet} store={store} me={acct.address} refresh={refresh} incoming={incoming} />}
           {tab === "activity" && <Activity store={store} cfg={cfg} tick={tick} account={selected} />}
-          {tab === "multisig" && <Multisig wallet={wallet} store={store} me={acct.address} refresh={refresh} />}
+          {tab === "multisig" && <Multisig key={selected} wallet={wallet} store={store} me={acct.address} refresh={refresh} />}
           {tab === "settings" && <KeySection wallet={wallet} store={store} acct={acct} refresh={refresh} />}
           {tab === "settings" && (
             <Settings
