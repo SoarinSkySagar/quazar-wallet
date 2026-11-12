@@ -10,8 +10,23 @@ has a hardware **one-way counter** (index 200 + account×8 + generation) that is
 before every signature, so the budget (8,192 per key) survives reboots and can't be rolled back.
 Each signature permanently advances that counter. The emulator keeps both in a host file.
 
-**Still development:** `sign-test` signs any host hash without approval, and the seed can't be
-backed up (no screen to show the 24 words). Devnet / test funds only.
+**Approval (virtual display):** every signing request first shows an approval screen and waits
+for **Approve** or **Reject** (60 s timeout = reject); rejected or timed-out requests sign nothing
+and use no counter step. Until a real OLED + buttons exist, the screen is drawn on the laptop by
+`tools/quazar_display.py` (firmware built with `--vdisplay`, the default). That window is also the
+bridge to the device: other tools connect through it on 127.0.0.1:7620. It is a development
+stand-in, not a trust boundary: the laptop draws it. Built with `--vdisplay=false` (and no real
+display), the firmware refuses to sign.
+
+**The screen is rendered on the chip** (`src/screen.rs`, `embedded-graphics`) into a 128x64
+1-bit framebuffer in the SSD1306 page layout. The window only turns those 1,024 bytes into
+pixels; a real OLED will receive the same bytes. Polls return the frame only when it changed
+(an unchanged poll is 14 bytes), and a button press returns the chip's new screen in the same
+round trip.
+
+**Still development:** the screen shows a confirmation code from the sig hash, not the decoded
+transaction (on-device frame-tx decoding is PLAN.md M2), and the seed can't be backed up yet.
+Devnet / test funds only.
 
 | Command (`tools/quazar_client.py`) | Does |
 |---|---|
@@ -60,8 +75,10 @@ Paths below assume `~/work/baochip/{quazar,xous-core}`.
 
 ```bash
 cd ~/work/baochip/quazar && cargo build --release -p quazar-c12-cli    # verifier used by the client
-source ~/dabao-venv/bin/activate                                        # has hidapi (for --hid)
+python3 -m venv tools/.venv && tools/.venv/bin/pip install -r tools/requirements.txt   # pygame + hidapi
 ```
+
+Build options: `./build.sh [emu|device|all] [--vdisplay[=true|false]]` (default `--vdisplay=true`).
 
 ### 1. Emulator (no board)
 
@@ -70,15 +87,19 @@ cd ~/work/baochip/quazar/firmware/dabao-app-quazar && ./build.sh emu
 cd ~/work/baochip/xous-core && cargo xtask dabao-emu ~/work/baochip/quazar/firmware/dabao-app-quazar/target/release/quazar
 ```
 
-Wait for `listening on 127.0.0.1:7610`, then in another terminal:
+Wait for `listening on 127.0.0.1:7610`, then open the device window (second terminal):
+
+```bash
+cd ~/work/baochip/quazar && tools/.venv/bin/python tools/quazar_display.py --emu
+```
+
+and use the device through it (third terminal); approve or reject in the window:
 
 ```bash
 cd ~/work/baochip/quazar
-python3 tools/quazar_client.py version
-python3 tools/quazar_client.py pubkey
-python3 tools/quazar_client.py sign-test
-python3 tools/quazar_client.py status
-python3 tools/quazar_client.py bench -n 5
+tools/.venv/bin/python tools/quazar_client.py info
+tools/.venv/bin/python tools/quazar_client.py sign-test     # click APPROVE (or REJECT) in the window
+tools/.venv/bin/python tools/quazar_client.py status
 ```
 
 Stop the emulator with Ctrl-C.
@@ -100,15 +121,25 @@ cp loader.uf2 xous.uf2 apps.uf2 /media/$USER/BAOCHIP/ && sync
 ```
 
 Press PROG to start Xous with Quazar. `lsusb | grep 1d50` should show `1d50:6197 … Dabao HID`.
-Then:
+Open the device window (it owns the USB connection):
+
+```bash
+cd ~/work/baochip/quazar && tools/.venv/bin/python tools/quazar_display.py
+```
+
+Then, in another terminal (approve each signature in the window):
 
 ```bash
 cd ~/work/baochip/quazar
-python3 tools/quazar_client.py --hid version
-python3 tools/quazar_client.py --hid pubkey
-python3 tools/quazar_client.py --hid sign-test        # takes a few seconds on the chip
-python3 tools/quazar_client.py --hid status
-python3 tools/quazar_client.py --hid bench -n 3
+tools/.venv/bin/python tools/quazar_client.py info
+tools/.venv/bin/python tools/quazar_client.py sign-test --hw --parallel   # ~4 s on the chip after APPROVE
+tools/.venv/bin/python tools/quazar_client.py status
+```
+
+A transaction on the devnet, approved on the device screen:
+
+```bash
+node tools/dabao-tx.mjs --rpc http://127.0.0.1:<EL port> --dora http://127.0.0.1:<Dora port>
 ```
 
 The public key must equal the emulator's (same test phrase). Boot logs, including the account

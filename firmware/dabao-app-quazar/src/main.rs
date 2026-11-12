@@ -13,9 +13,12 @@
 mod biokeccak;
 #[cfg(target_os = "xous")]
 mod hwkeccak;
+mod frametx;
 mod protocol;
+mod screen;
 mod storage;
 mod transport;
+mod ui;
 
 use protocol::{Status, MSG_TYPE};
 use quazar_c12::{params::SIG_LEN, Permutation, SoftKeccak};
@@ -138,6 +141,12 @@ impl Permutation for Keccak {
     }
 }
 
+enum SignWhat {
+    Tx(FrameTxSigHash),
+    Personal { chain_id: u64, account: [u8; 20], message: Vec<u8> },
+    Typed { chain_id: u64, account: [u8; 20], domain: [u8; 32], structh: [u8; 32] },
+}
+
 struct App {
     signer: Signer<Keccak, Counters>,
     sig: Box<[u8; SIG_LEN]>,
@@ -162,38 +171,114 @@ impl App {
         protocol::response(Status::Ok, &out)
     }
 
-    fn sign_test(&mut self, payload: &[u8]) -> Vec<u8> {
-        let (Some(path), true) = (Self::path(payload), payload.len() == 40 || payload.len() == 41) else {
-            return protocol::error(Status::BadRequest, "expected account u32, generation u32, hash (32) [, engine u8]");
-        };
-        let hash: [u8; 32] = payload[8..40].try_into().unwrap();
-        let engine = payload.get(40).copied().unwrap_or(0);
-        let use_hw = engine >= 1;
-        let use_bio = engine == 3 || engine == 4;
+    /// Engine byte: 0 software, 1 combohash, 2 combohash + CPU, 3 BIO, 4 BIO + CPU.
+    fn check_engine(&mut self, engine: u8) -> Result<(), Vec<u8>> {
+        let (use_hw, use_bio) = (engine >= 1, engine == 3 || engine == 4);
         let k = self.signer.perm_mut();
         if (use_hw && !use_bio && !k.has_hw()) || (use_bio && !k.has_bio()) {
-            return protocol::error(Status::NoHardware, "requested Keccak hardware not available (emulator?)");
+            return Err(protocol::error(Status::NoHardware, "requested Keccak hardware not available (emulator?)"));
         }
-        k.use_hw = use_hw;
-        k.use_bio = use_bio;
+        Ok(())
+    }
+
+    /// Show `screen`, wait for Approve, then sign `what` with `engine`.
+    /// Returns (signature metadata, signing time in ms); the signature is in `self.sig`.
+    fn approve_and_sign(
+        &mut self,
+        path: KeyPath,
+        engine: u8,
+        screen: Vec<String>,
+        what: SignWhat,
+    ) -> Result<(quazar_signer::Signed, u32), Vec<u8>> {
+        // use the requested Keccak hardware when present, otherwise the CPU (e.g. emulator)
+        let engine = if self.check_engine(engine).is_ok() { engine } else { 0 };
+        JOB.store(8, Ordering::Relaxed);
+        log::info!("waiting for approval: {}", screen.first().map(String::as_str).unwrap_or(""));
+        let decision = ui::ui().ask(screen, ui::APPROVAL_TIMEOUT);
+        JOB.store(2, Ordering::Relaxed);
+        match decision {
+            ui::Decision::Approve => log::info!("approved on the device"),
+            // the screen already shows REJECTED / TIMED OUT
+            ui::Decision::Reject => return Err(protocol::error(Status::Rejected, "rejected on the device")),
+            ui::Decision::Timeout => {
+                return Err(protocol::error(Status::Rejected, "no decision within 60 s: rejected"));
+            }
+            ui::Decision::Unavailable => {
+                return Err(protocol::error(Status::NoApprovalUi, "no display in this build: refusing to sign"));
+            }
+        }
+        let k = self.signer.perm_mut();
+        k.use_hw = engine >= 1;
+        k.use_bio = engine == 3 || engine == 4;
         k.parallel = engine == 2 || engine == 4;
-        // derive (and cache) the key first so the timing covers signing only
-        self.signer.public_key(path);
-        log::info!("signing {:?} ...", path);
+        self.signer.public_key(path); // derive (cached) before timing
         let t = Instant::now();
-        let r = self.signer.sign_frame_tx(path, FrameTxSigHash::from_host_unverified(hash), &mut self.sig);
+        let r = match what {
+            SignWhat::Tx(h) => self.signer.sign_frame_tx(path, h, &mut self.sig),
+            SignWhat::Personal { chain_id, account, message } => {
+                self.signer.sign_personal_message(path, chain_id, account, &message, &mut self.sig)
+            }
+            SignWhat::Typed { chain_id, account, domain, structh } => {
+                self.signer.sign_typed_data(path, chain_id, account, &domain, &structh, &mut self.sig)
+            }
+        };
         let ms = t.elapsed().as_millis() as u32;
-        self.signer.perm_mut().use_hw = false;
-        self.signer.perm_mut().use_bio = false;
-        self.signer.perm_mut().parallel = false;
+        let k = self.signer.perm_mut();
+        k.use_hw = false;
+        k.use_bio = false;
+        k.parallel = false;
         match r {
             Ok(s) => {
+                ui::ui().show_result(vec![
+                    "SIGNED".into(),
+                    if ms < 1000 { format!("in {ms} ms on the chip") } else { format!("in {:.1} s on the chip", ms as f32 / 1000.0) },
+                    format!("{} signatures left", s.remaining),
+                    "SPHINCS- C12".into(),
+                ]);
+                self.refresh_idle(path);
                 log::info!(
                     "signed in {ms} ms ({} keccak): counter {}, verify hashes {}",
                     ["software", "combohash", "combohash+cpu", "bio", "bio+cpu"][engine.min(4) as usize],
                     s.counter,
                     s.verify_hashes
                 );
+                Ok((s, ms))
+            }
+            Err(Error::BudgetExhausted) => {
+                ui::ui().show_result(vec!["NO BUDGET".into(), "rotate to a new key".into()]);
+                Err(protocol::error(Status::BudgetExhausted, "signature budget exhausted"))
+            }
+            Err(Error::Store(e)) => {
+                log::warn!("signature counter: {e:?}");
+                Err(protocol::error(Status::StoreFailed, &format!("signature counter: {e:?} (key not signed)")))
+            }
+            Err(e) => {
+                ui::ui().show_result(vec!["FAILED".into(), format!("{e:?}")]);
+                log::warn!("signing failed: {e:?}");
+                Err(protocol::error(Status::SigningFailed, "signing failed"))
+            }
+        }
+    }
+
+    /// Development command: sign a host-chosen 32-byte value as a frame-tx sig hash.
+    fn sign_test(&mut self, payload: &[u8]) -> Vec<u8> {
+        let (Some(path), true) = (Self::path(payload), payload.len() == 40 || payload.len() == 41) else {
+            return protocol::error(Status::BadRequest, "expected account u32, generation u32, hash (32) [, engine u8]");
+        };
+        let hash: [u8; 32] = payload[8..40].try_into().unwrap();
+        let engine = payload.get(40).copied().unwrap_or(0);
+        let left = self.signer.status(path).map(|st| st.remaining).unwrap_or(0);
+        let code = format!("{:02X}{:02X}-{:02X}{:02X}", hash[0], hash[1], hash[2], hash[3]);
+        let screen = vec![
+            "SIGN HASH (TEST)?".to_string(),
+            format!("code {code}"),
+            format!("hash {}..{}", hex(&hash[..4]), hex(&hash[28..])),
+            format!("acct {} gen {}", path.account, path.generation),
+            format!("{left} signatures left"),
+            "blind: host-chosen hash".to_string(),
+        ];
+        match self.approve_and_sign(path, engine, screen, SignWhat::Tx(FrameTxSigHash::from_host_unverified(hash))) {
+            Ok((s, ms)) => {
                 let mut out = Vec::with_capacity(12 + SIG_LEN);
                 out.extend_from_slice(&s.counter.to_be_bytes());
                 out.extend_from_slice(&s.verify_hashes.to_be_bytes());
@@ -201,15 +286,131 @@ impl App {
                 out.extend_from_slice(&self.sig[..]);
                 protocol::response(Status::Ok, &out)
             }
-            Err(Error::BudgetExhausted) => protocol::error(Status::BudgetExhausted, "signature budget exhausted"),
-            Err(Error::Store(e)) => {
-                log::warn!("signature counter: {e:?}");
-                protocol::error(Status::StoreFailed, &format!("signature counter: {e:?} (key not signed)"))
+            Err(reply) => reply,
+        }
+    }
+
+    /// SIGN_TX: the device hashes and decodes the frame transaction itself, shows it, and
+    /// signs the sig hash it computed.
+    fn sign_tx(&mut self, payload: &[u8]) -> Vec<u8> {
+        let (Some(path), true) = (Self::path(payload), payload.len() > 9) else {
+            return protocol::error(Status::BadRequest, "expected account u32, generation u32, engine u8, unsigned tx");
+        };
+        let engine = payload[8];
+        let preimage = &payload[9..];
+        let tx = match frametx::decode(preimage) {
+            Ok(t) => t,
+            Err(e) => return protocol::error(Status::BadRequest, &format!("can't decode the frame tx: {e:?}")),
+        };
+        // our signature entry: ARBITRARY (0) with the C12 length elided
+        if !tx.signatures.iter().any(|&(scheme, len)| scheme == 0 && len == SIG_LEN as u64) {
+            return protocol::error(Status::BadRequest, "no ARBITRARY signature slot of 6,512 bytes for the C12 signature");
+        }
+        let hash = quazar_c12::hash::keccak256(&mut SoftKeccak, preimage);
+        let calls: Vec<&frametx::Frame> =
+            tx.frames.iter().filter(|f| f.mode != frametx::MODE_VERIFY).collect();
+        let first = calls.first();
+        let title = match first {
+            Some(f) if calls.len() == 1 && f.data_len == 0 && f.value > 0 => format!("SEND {} ETH?", frametx::eth(f.value)),
+            Some(f) if calls.len() == 1 && f.target.is_none() => "DEPLOY CONTRACT?".to_string(),
+            _ => "SIGN TRANSACTION?".to_string(),
+        };
+        let mut screen = vec![title];
+        match first {
+            Some(f) => {
+                screen.push(match f.target {
+                    Some(t) => format!("to {}", frametx::short_addr(&t)),
+                    None => "to: new contract".into(),
+                });
+                screen.push(match f.selector {
+                    Some(sel) => format!("call {} {}", hex(&sel), frametx::eth(f.value)),
+                    None if f.data_len > 0 => format!("data {} B {} ETH", f.data_len, frametx::eth(f.value)),
+                    None => format!("value {} ETH", frametx::eth(f.value)),
+                });
             }
-            Err(e) => {
-                log::warn!("signing failed: {e:?}");
-                protocol::error(Status::SigningFailed, "signing failed")
+            None => screen.push("no calls (approve only)".into()),
+        }
+        screen.push(if calls.len() > 1 {
+            format!("+{} more frames", calls.len() - 1)
+        } else {
+            format!("from {}", frametx::short_addr(&tx.sender))
+        });
+        screen.push(format!("max fee {} ETH", frametx::eth(tx.max_fee)));
+        screen.push(format!("chain {} nonce {}", tx.chain_id, tx.nonce_seq));
+        match self.approve_and_sign(path, engine, screen, SignWhat::Tx(FrameTxSigHash::from_host_unverified(hash))) {
+            Ok((s, ms)) => {
+                let mut out = Vec::with_capacity(44 + SIG_LEN);
+                out.extend_from_slice(&s.counter.to_be_bytes());
+                out.extend_from_slice(&s.verify_hashes.to_be_bytes());
+                out.extend_from_slice(&ms.to_be_bytes());
+                out.extend_from_slice(&hash);
+                out.extend_from_slice(&self.sig[..]);
+                protocol::response(Status::Ok, &out)
             }
+            Err(reply) => reply,
+        }
+    }
+
+    /// SIGN_MESSAGE: personal_sign (kind 0) or EIP-712 (kind 1), for ERC-1271 checks by the
+    /// account at `account` on `chain_id`.
+    fn sign_message(&mut self, payload: &[u8]) -> Vec<u8> {
+        let (Some(path), true) = (Self::path(payload), payload.len() >= 8 + 1 + 8 + 20 + 1) else {
+            return protocol::error(Status::BadRequest, "expected account u32, generation u32, engine u8, chain u64, account 20, kind u8, data");
+        };
+        let engine = payload[8];
+        let chain_id = u64::from_be_bytes(payload[9..17].try_into().unwrap());
+        let account: [u8; 20] = payload[17..37].try_into().unwrap();
+        let kind = payload[37];
+        let data = &payload[38..];
+        let who = format!("for {}", frametx::short_addr(&account));
+        let (screen, what) = match kind {
+            0 => {
+                let mut screen = vec!["SIGN MESSAGE?".to_string()];
+                match core::str::from_utf8(data) {
+                    Ok(t) if t.chars().all(|c| !c.is_control() || c == '\n') => {
+                        let flat: String = t.replace('\n', " ");
+                        let chars: Vec<char> = flat.chars().collect();
+                        for chunk in chars.chunks(ui::COLS).take(3) {
+                            screen.push(chunk.iter().collect());
+                        }
+                        if chars.len() > 3 * ui::COLS {
+                            screen.push(format!("... ({} chars)", chars.len()));
+                        }
+                    }
+                    _ => screen.push(format!("hex {} ({} B)", hex(&data[..data.len().min(8)]), data.len())),
+                }
+                while screen.len() < 5 {
+                    screen.push(String::new());
+                }
+                screen.truncate(5);
+                screen.push(who);
+                (screen, SignWhat::Personal { chain_id, account, message: data.to_vec() })
+            }
+            1 if data.len() == 64 => {
+                let domain: [u8; 32] = data[..32].try_into().unwrap();
+                let structh: [u8; 32] = data[32..].try_into().unwrap();
+                let screen = vec![
+                    "SIGN TYPED DATA?".to_string(),
+                    format!("domain {}..", hex(&domain[..6])),
+                    format!("struct {}..", hex(&structh[..6])),
+                    format!("chain {chain_id}"),
+                    "EIP-712 (hashes only)".to_string(),
+                    who,
+                ];
+                (screen, SignWhat::Typed { chain_id, account, domain, structh })
+            }
+            _ => return protocol::error(Status::BadRequest, "kind 0 (personal) or 1 (typed: domain 32 + struct 32)"),
+        };
+        match self.approve_and_sign(path, engine, screen, what) {
+            Ok((s, ms)) => {
+                let mut out = Vec::with_capacity(40 + SIG_LEN);
+                out.extend_from_slice(&s.counter.to_be_bytes());
+                out.extend_from_slice(&ms.to_be_bytes());
+                out.extend_from_slice(&s.digest);
+                out.extend_from_slice(&self.sig[..]);
+                protocol::response(Status::Ok, &out)
+            }
+            Err(reply) => reply,
         }
     }
 
@@ -231,6 +432,20 @@ impl App {
 }
 
 impl App {
+    fn refresh_idle(&mut self, path: KeyPath) {
+        let left = self.signer.status(path).map(|st| st.remaining).unwrap_or(0);
+        ui::ui().set_idle(vec![
+            "QUAZAR            ready".into(),
+            "post-quantum wallet".into(),
+            String::new(),
+            format!("account {}  key gen {}", path.account, path.generation),
+            format!("{left} signatures left"),
+            "SPHINCS- C12 on Baochip".into(),
+            String::new(),
+            if ui::Ui::enabled() { "dev: virtual display".into() } else { "no display".into() },
+        ]);
+    }
+
     fn info(&mut self) -> Vec<u8> {
         let counters = if cfg!(target_os = "xous") {
             format!("hardware one-way counters {}..={}", storage::OWC_BASE, storage::OWC_BASE + 31)
@@ -238,7 +453,7 @@ impl App {
             "host file (emulator, not one-way)".into()
         };
         let text = format!(
-            "{VERSION}\nseed: {} (TRNG entropy in keystore slots {}..={})\ncounters: {counters}\nbudget: {} signatures per key\ncombohash engine: {}\nBIO keccak worker: {}",
+            "{VERSION}\nseed: {} (TRNG entropy in keystore slots {}..={})\ncounters: {counters}\nbudget: {} signatures per key\ncombohash engine: {}\nBIO keccak worker: {}\napproval: {}",
             match self.origin {
                 storage::SeedOrigin::Created => "created on this boot",
                 storage::SeedOrigin::Loaded => "loaded from the keystore",
@@ -248,6 +463,11 @@ impl App {
             self.signer.policy().budget,
             if self.signer.perm_mut().has_hw() { "available" } else { "not available" },
             if self.signer.perm_mut().has_bio() { "running on a BIO core" } else { "not available" },
+            if ui::Ui::enabled() {
+                "virtual display (vdisplay; dev only, the laptop draws the screen)"
+            } else {
+                "none: signing is refused"
+            },
         );
         protocol::response(Status::Ok, text.as_bytes())
     }
@@ -327,6 +547,8 @@ impl transport::Handler for App {
             protocol::CMD_GET_VERSION => protocol::response(Status::Ok, VERSION.as_bytes()),
             protocol::CMD_GET_PUBLIC_KEY => self.get_public_key(payload),
             protocol::CMD_SIGN_TEST => self.sign_test(payload),
+            protocol::CMD_SIGN_TX => self.sign_tx(payload),
+            protocol::CMD_SIGN_MESSAGE => self.sign_message(payload),
             protocol::CMD_GET_STATUS => self.get_status(payload),
             protocol::CMD_GET_INFO => self.info(),
             protocol::CMD_KECCAK_PROBE => self.keccak_probe(payload),
@@ -339,7 +561,7 @@ impl transport::Handler for App {
 fn job_of(cmd: u8) -> u8 {
     match cmd {
         protocol::CMD_GET_PUBLIC_KEY => 1,
-        protocol::CMD_SIGN_TEST => 2,
+        protocol::CMD_SIGN_TEST | protocol::CMD_SIGN_TX | protocol::CMD_SIGN_MESSAGE => 2,
         protocol::CMD_GET_STATUS => 3,
         protocol::CMD_KECCAK_PROBE => 4,
         protocol::CMD_KECCAK_BENCH => 5,
@@ -387,6 +609,23 @@ impl transport::Handler for Dispatcher {
         // version always answers at once: a liveness check even while a job runs
         if body[1] == protocol::CMD_GET_VERSION {
             return protocol::response(Status::Ok, VERSION.as_bytes());
+        }
+        // the screen is read and the buttons pressed while a job waits for a decision
+        if body[1] == protocol::CMD_DISPLAY_POLL {
+            let p = &body[2..];
+            let since = (p.len() >= 4).then(|| u32::from_be_bytes(p[0..4].try_into().unwrap()));
+            return protocol::response(Status::Ok, &encode_snapshot(ui::ui().poll(since)));
+        }
+        if body[1] == protocol::CMD_DISPLAY_INPUT {
+            let p = &body[2..];
+            if p.len() != 5 || !ui::Ui::enabled() {
+                return protocol::error(Status::BadRequest, "expected screen id u32, decision u8");
+            }
+            let id = u32::from_be_bytes(p[0..4].try_into().unwrap());
+            return match ui::ui().input(id, p[4] == 1) {
+                Some(snap) => protocol::response(Status::Ok, &encode_snapshot(snap)),
+                None => protocol::error(Status::BadRequest, "that screen is no longer shown"),
+            };
         }
         if self.boot_job && self.from_worker.try_recv().is_ok() {
             self.busy = false;
@@ -454,6 +693,7 @@ fn main() -> ! {
                 t.elapsed().as_millis(),
                 PERMS.load(Ordering::Relaxed)
             );
+            app.refresh_idle(KeyPath::new(0, 0));
             worker_tx.send(protocol::response(Status::Ok, b"boot key ready")).ok();
             for body in worker_rx {
                 let reply = transport::Handler::handle(&mut app, &body);
@@ -466,6 +706,24 @@ fn main() -> ! {
         .expect("worker thread");
     // the boot key derivation counts as a pending job until its reply is collected
     transport::serve(Dispatcher { to_worker, from_worker, busy: true, boot_job: true, started: Instant::now() })
+}
+
+/// seq u32, screen id u32, kind u8, seconds left u8, vdisplay u8, has_frame u8, [frame 1024]
+fn encode_snapshot(s: ui::Snapshot) -> Vec<u8> {
+    let mut p = Vec::with_capacity(12 + screen::FRAME_LEN);
+    p.extend_from_slice(&s.seq.to_be_bytes());
+    p.extend_from_slice(&s.id.to_be_bytes());
+    p.push(s.kind);
+    p.push(s.left);
+    p.push(ui::Ui::enabled() as u8);
+    match s.frame {
+        Some(f) => {
+            p.push(1);
+            p.extend_from_slice(&f.0);
+        }
+        None => p.push(0),
+    }
+    p
 }
 
 fn hex(b: &[u8]) -> String {

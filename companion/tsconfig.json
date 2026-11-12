@@ -1,0 +1,16 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "types": ["chrome"],
+    "baseUrl": ".",
+    "paths": { "@quazar/core": ["packages/core/src/index.ts"], "@quazar/ui": ["packages/ui/src/index.tsx"] }
+  },
+  "include": ["packages/*/src", "apps/*/src"]
+}

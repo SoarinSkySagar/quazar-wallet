@@ -14,10 +14,18 @@
 //! | 0x02 | GET_PUBLIC_KEY | account u32, generation u32       | pkSeed (32) or pkRoot (32), as the account contract's bytes32 words |
 //! | 0x03 | SIGN_TEST      | account u32, generation u32, hash (32) | counter u32, verify_hashes u32, sign_ms u32, signature (6,512) |
 //! | 0x04 | GET_STATUS     | account u32, generation u32       | used u32, remaining u32, rotate_recommended u8 |
+//! | 0x06 | SIGN_TX        | account u32, generation u32, engine u8, unsigned frame tx (sig-hash preimage) | counter u32, verify_hashes u32, sign_ms u32, sig_hash (32), signature (6,512) |
+//! | 0x07 | SIGN_MESSAGE   | account u32, generation u32, engine u8, chain u64, account addr (20), kind u8 (0 personal, 1 EIP-712), data | counter u32, sign_ms u32, digest (32), signature (6,512) |
 //! | 0x05 | GET_INFO       | -                                 | UTF-8: seed origin, counter storage, budget, engine |
 //! | 0x10 | KECCAK_PROBE   | opt3 u32, 50 x u32 (LE) segment words | 64 x u32 (LE) HOUT words after one engine run |
 //! | 0x11 | KECCAK_BENCH   | engine u8 (0 software, 1 hardware), count u32 | micros u32, matches_software u8 |
 //!
+//! | 0x30 | DISPLAY_POLL   | [since_seq u32]                   | snapshot (below); the frame only if it changed since `since_seq` |
+//! | 0x31 | DISPLAY_INPUT  | screen id u32, decision u8 (1 approve, 0 reject) | snapshot with the new frame (error if that screen is gone) |
+//!
+//! Snapshot: `seq u32, screen id u32, kind u8 (0 idle, 1 approval, 2 result), seconds left u8,
+//! vdisplay u8, has_frame u8, [frame: 1,024 bytes]`. The frame is the device-rendered 128x64
+//! 1-bit screen in SSD1306 page layout (byte page*128+x = pixels x, page*8..+7, LSB on top).
 //! | 0x20 | RESULT         | -                                 | the pending job's response, or PENDING again |
 //!
 //! SIGN_TEST takes an optional trailing `engine u8`: 0 software Keccak on the CPU, 1 the
@@ -27,7 +35,9 @@
 //! device replies status PENDING (7) with `job u8, keccak_permutations u32, elapsed_ms u32`;
 //! the host then polls RESULT until it gets the real response. A new command while a job
 //! runs is refused with BUSY (8) and the same progress payload. Jobs: 1 public key,
-//! 2 sign, 3 status, 4 keccak probe, 5 keccak bench, 6 boot key derivation.
+//! 2 sign, 3 status, 4 keccak probe, 5 keccak bench, 6 boot key derivation, 8 waiting for
+//! approval on the device. Signing first shows an approval screen (`ui.rs`): REJECTED (9) on
+//! reject or a 60 s timeout, NO_APPROVAL_UI (10) in a build without a display.
 //!
 //! All integers big-endian. SIGN_TEST is a development command: it signs a host-chosen
 //! 32-byte value as a frame-tx sig hash with no approval (approval comes with M3).
@@ -41,9 +51,13 @@ pub const CMD_GET_PUBLIC_KEY: u8 = 0x02;
 pub const CMD_SIGN_TEST: u8 = 0x03;
 pub const CMD_GET_STATUS: u8 = 0x04;
 pub const CMD_GET_INFO: u8 = 0x05;
+pub const CMD_SIGN_TX: u8 = 0x06;
+pub const CMD_SIGN_MESSAGE: u8 = 0x07;
 pub const CMD_KECCAK_PROBE: u8 = 0x10;
 pub const CMD_KECCAK_BENCH: u8 = 0x11;
 pub const CMD_RESULT: u8 = 0x20;
+pub const CMD_DISPLAY_POLL: u8 = 0x30;
+pub const CMD_DISPLAY_INPUT: u8 = 0x31;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -57,6 +71,8 @@ pub enum Status {
     NoHardware = 6,
     Pending = 7,
     Busy = 8,
+    Rejected = 9,
+    NoApprovalUi = 10,
 }
 
 pub fn frame(body: &[u8]) -> Vec<u8> {

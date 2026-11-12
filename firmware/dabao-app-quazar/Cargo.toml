@@ -18,6 +18,7 @@ xous = "0.9.71"
 log-server = { package = "xous-api-log", version = "0.1.70" }
 xous-names = { package = "xous-api-names", version = "0.9.72" }
 sha2 = "0.10"
+embedded-graphics = "0.8"
 zeroize = "1.7"
 getrandom = "0.2"
 
@@ -36,6 +37,10 @@ xous-ipc = { version = "0.10.11", optional = true }
 bao1x-hal = { path = "../../../xous-core/libs/bao1x-hal", optional = true, features = ["std", "board-dabao"] }
 
 [features]
+# Approval screen drawn on the laptop by tools/quazar_display.py (dev stand-in until a real
+# OLED + buttons). On by default for now; build with `./build.sh ... --vdisplay=false` to drop it.
+default = ["vdisplay"]
+vdisplay = []
 board-dabao = ["usb-bao1x", "bao1x-api", "keystore-api", "xous-ipc", "bao1x-hal", "utralib/std"]
 bao1x = ["utralib/bao1x"]
 

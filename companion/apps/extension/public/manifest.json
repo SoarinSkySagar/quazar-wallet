@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "Quazar",
+  "description": "Post-quantum hardware wallet: SPHINCS- C12 signatures from the Quazar device (Baochip Dabao), EIP-8141 frame transactions, multisig. Devnet only.",
+  "version": "0.1.0",
+  "action": { "default_popup": "popup.html", "default_title": "Quazar" },
+  "icons": { "16": "icon16.png", "48": "icon48.png", "128": "icon128.png" },
+  "background": { "service_worker": "background.js" },
+  "permissions": ["storage", "tabs"],
+  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
+  "content_scripts": [
+    { "matches": ["<all_urls>"], "js": ["inpage.js"], "run_at": "document_start", "world": "MAIN" },
+    { "matches": ["<all_urls>"], "js": ["content.js"], "run_at": "document_start" }
+  ]
+}

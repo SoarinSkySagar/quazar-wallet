@@ -1,0 +1,25 @@
+{
+  "name": "quazar-companion",
+  "private": true,
+  "type": "module",
+  "workspaces": ["packages/*", "apps/*"],
+  "scripts": {
+    "build": "npm run build -w apps/extension && npm run build -w apps/web",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test packages/core/test/*.test.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.0",
+    "esbuild": "^0.24.0",
+    "vite": "^6.0.0",
+    "@vitejs/plugin-react": "^4.3.0",
+    "@types/react": "^18.3.0",
+    "@types/react-dom": "^18.3.0",
+    "@types/chrome": "^0.0.280"
+  },
+  "dependencies": {
+    "viem": "^2.21.0",
+    "react": "^18.3.0",
+    "react-dom": "^18.3.0"
+  }
+}

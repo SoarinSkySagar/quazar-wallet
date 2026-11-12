@@ -109,9 +109,10 @@ Each milestone ends with something demoable. Board-only steps are marked (board)
 - [ ] Emulated device on the host (same protocol, software Keccak) so the companion app
       can be built before the board
 - [ ] Device-side tx parsing + "what you sign" summary + short confirmation code
-- [ ] Approval UI trait in firmware: `show(screen)` + `wait_decision() -> Approve | Reject`, so the
-      display/button backend can be swapped without touching signing code
-- [ ] **Temporary** `virtual-ui` backend (until a real screen is bought): the device sends its
+- [x] Approval UI in firmware (`ui.rs`): screen + `ask() -> Approve | Reject | Timeout`, 60 s
+      timeout, swappable backend; no backend = signing refused
+- [x] **Temporary** `vdisplay` backend (`./build.sh --vdisplay`, default true; window =
+      `tools/quazar_display.py`, also the USB bridge on :7620). Original spec: the device sends its
       screen content over USB and the companion app draws it in a "Quazar device" window with two
       buttons, Approve and Reject. Feature-flagged off by default; when on, the device reports
       `dev mode` (companion shows a permanent "DEV MODE — not secure" banner, distinct LED

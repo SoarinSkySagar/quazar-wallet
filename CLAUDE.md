@@ -64,8 +64,14 @@ genesis, chain ID 3151908, RPC/explorer URLs via `./devnet.sh info`, funded acco
   (riscv binary + loader/xous/apps.uf2 in xous-core's target dir, replacing the burner images).
 - Flash: board in bootloader (`1d50:6196`, `BAOCHIP` mounted) -> copy the 3 uf2 + `sync`; start
   it with PROG or by writing `boot\r\n` to `/dev/ttyACM0` (1,000,000 baud). App = `1d50:6197`.
-- Client: `tools/quazar_client.py [--hid] info|pubkey|status|sign-test|compare|keccak-bench`
-  (hidraw backend; venv `~/dabao-venv`).
+- Approval: firmware feature `vdisplay` (default; `./build.sh ... --vdisplay=false` drops it ->
+  signing refused). Signing waits on an approval screen (60 s timeout). `tools/quazar_display.py
+  [--emu]` draws the screen + Approve/Reject and is the bridge to the device on 127.0.0.1:7620;
+  the client and `dabao-tx.mjs` go through it by default. The chip renders the screen
+  (`screen.rs`, embedded-graphics, 128x64 SSD1306 page layout, FONT_5X8 = 25 x 8 chars); the
+  window only draws the framebuffer it gets from DISPLAY_POLL / DISPLAY_INPUT.
+- Client: `tools/.venv/bin/python tools/quazar_client.py [--hid|--port 7610] info|pubkey|status|
+  sign-test|compare|keccak-bench` (venv: `tools/requirements.txt`, pygame + hidapi).
 - On-chip state: seed (TRNG) in keystore app slots 300/301; one-way counter per key at
   200 + account*8 + generation (each line ~10k increments; budget 8,192/key). Every device
   signature permanently advances a counter.

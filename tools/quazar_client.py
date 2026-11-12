@@ -2,7 +2,9 @@
 """Host client for the Quazar dabao app (firmware/dabao-app-quazar).
 
 Transports:
-  default   TCP to the emulator on 127.0.0.1:$QUAZAR_PORT (7610)   -- no dependencies
+  default   TCP to the virtual-display bridge on 127.0.0.1:7620 (tools/quazar_display.py, which
+            talks to the Dabao or the emulator); --port 7610 = the emulator directly
+
   --hid     the dabao over USB HID (VID 0x1d50 / PID 0x6197)      -- `pip install hidapi`
 
 Commands:
@@ -31,11 +33,13 @@ MSG = 0x51
 CMD_VERSION, CMD_PUBKEY, CMD_SIGN_TEST, CMD_STATUS, CMD_INFO = 1, 2, 3, 4, 5
 CMD_KECCAK_PROBE, CMD_KECCAK_BENCH, CMD_RESULT = 0x10, 0x11, 0x20
 PENDING, BUSY = 7, 8
-JOBS = {0: "idle", 1: "public key", 2: "sign", 3: "status", 4: "keccak probe", 5: "keccak bench", 6: "boot key derivation"}
+JOBS = {0: "idle", 1: "public key", 2: "sign", 3: "status", 4: "keccak probe", 5: "keccak bench", 6: "boot key derivation",
+        8: "WAITING FOR APPROVAL on the device screen"}
 # Rough Keccak-f permutation counts per job, for the ETA (software and hardware alike).
 EXPECTED_PERMS = {1: 5_967, 2: 76_100, 6: 5_967}
 STATUS = {0: "ok", 1: "bad request", 2: "unknown command", 3: "budget exhausted", 4: "signing failed",
-          5: "store failed", 6: "no hardware engine", 7: "pending", 8: "busy"}
+          5: "store failed", 6: "no hardware engine", 7: "pending", 8: "busy", 9: "rejected",
+          10: "no approval UI"}
 
 # ---- reference Keccak-f[1600] (for keccak-probe) ----
 _RC = [0x0000000000000001, 0x0000000000008082, 0x800000000000808A, 0x8000000080008000, 0x000000000000808B,
@@ -132,6 +136,10 @@ class HidTransport:
 
 def show_progress(resp, label):
     job, perms, ms = struct.unpack(">BII", resp[2:11])
+    if job == 8:
+        sys.stderr.write(f"\r  {label}: waiting for Approve / Reject on the device screen ({ms / 1000:.0f} s)      ")
+        sys.stderr.flush()
+        return -1, ms
     rate = perms / (ms / 1000) if ms else 0
     exp = EXPECTED_PERMS.get(job)
     eta = f", ETA ~{int((exp - perms) / rate)} s" if exp and rate and perms < exp else ""
@@ -159,7 +167,7 @@ def call(t, cmd, payload=b""):
     last, stalled = -1, 0
     while len(resp) >= 11 and resp[0] == MSG and resp[1] == PENDING:
         perms, ms = show_progress(resp, "working")
-        stalled = stalled + 1 if perms == last else 0
+        stalled = stalled + 1 if perms == last and perms >= 0 else 0
         last = perms
         if stalled == 10:
             sys.stderr.write("\n  WARNING: no progress for 10 s, the device may be stuck\n")
@@ -201,7 +209,13 @@ def engine_of(a):
     return 2 if par else 1 if a.hw else 0
 
 
+def confirm_code(h):
+    b = bytes.fromhex(h[2:])
+    return f"{b[0]:02X}{b[1]:02X}-{b[2]:02X}{b[3]:02X}"
+
+
 def sign_once(t, a, h):
+    sys.stderr.write(f"  approve on the device screen: code {confirm_code(h)}\n")
     r = call(t, CMD_SIGN_TEST, path(a) + bytes.fromhex(h[2:]) + bytes([engine_of(a)]))
     counter, vhashes, ms = struct.unpack(">III", r[:12])
     sig = r[12:]
@@ -213,7 +227,8 @@ def sign_once(t, a, h):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--hid", action="store_true", help="talk to the dabao over USB HID")
-    p.add_argument("--port", type=int, default=int(os.environ.get("QUAZAR_PORT", 7610)))
+    p.add_argument("--port", type=int, default=int(os.environ.get("QUAZAR_PORT", 7620)),
+                   help="TCP port: 7620 = quazar_display.py bridge (default), 7610 = emulator directly")
     p.add_argument("command", choices=["version", "pubkey", "status", "sign-test", "bench", "keccak-probe", "keccak-bench", "compare", "info"])
     p.add_argument("--hw", action="store_true", help="sign with the combohash Keccak engine")
     p.add_argument("--parallel", action="store_true", help="hardware + CPU on paired hashes")
@@ -325,4 +340,10 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except ConnectionRefusedError:
+        sys.exit("can't reach the device: start the virtual display first (tools/.venv/bin/python "
+                 "tools/quazar_display.py [--emu]), or use --hid / --port 7610")
+    except (RuntimeError, TimeoutError) as e:
+        sys.exit(f"\n{e}")

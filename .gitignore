@@ -7,9 +7,18 @@ contracts/out/
 contracts/cache/
 contracts/broadcast/
 
-# ---- Node tools (tools/) ----
+# ---- Node (tools/, companion/) ----
 node_modules/
 npm-debug.log*
+*.tsbuildinfo
+.vite/
+
+# ---- Companion build output (rebuild with `npm run build` in companion/) ----
+companion/apps/*/dist/
+companion/packages/core/test/.core.bundle.mjs
+
+# ---- Demo dApp: local test harness only, kept out of the repo ----
+companion/apps/demo-dapp/
 
 # ---- Python (vector generators, device clients) ----
 __pycache__/
