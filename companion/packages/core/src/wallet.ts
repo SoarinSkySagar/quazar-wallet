@@ -18,7 +18,7 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 import { accountAbi, accountFactoryAbi, multisigAbi, multisigFactoryAbi } from "./abis";
 import type { QuazarConfig } from "./config";
-import { encodeSigned, MODE, sigHashPreimage, type Frame, type FrameTx } from "./frametx";
+import { encodeSigned, MODE, sigHash, sigHashPreimage, type Frame, type FrameTx } from "./frametx";
 
 export interface Call {
   to: Address;
@@ -41,6 +41,45 @@ export interface SentTx {
   deviceCounter: number;
   /** Which account of the device signed it. */
   account: number;
+}
+
+/** A sponsored transaction the sender signed, waiting for the sponsor to approve paying its
+ *  gas. Passed to the sponsor as a code or link (encodeSponsorRequest). */
+export interface SponsorRequest {
+  v: 1;
+  chainId: number;
+  sender: Address;
+  sponsor: Address;
+  /** The frame tx with bigints as decimal strings. */
+  tx: Record<string, unknown>;
+  senderSig: Hex;
+  /** Human summary, e.g. "Send 0.01 ETH to 0x1234...abcd". Shown, never trusted: the device
+   *  decodes the tx itself. */
+  summary: string;
+  created: number;
+}
+
+const txToJson = (tx: FrameTx) =>
+  JSON.parse(JSON.stringify(tx, (_k, v) => (typeof v === "bigint" ? `${v}n` : v)));
+const txFromJson = (j: Record<string, unknown>): FrameTx =>
+  JSON.parse(JSON.stringify(j), (_k, v) => (typeof v === "string" && /^\d+n$/.test(v) ? BigInt(v.slice(0, -1)) : v));
+
+/** "quazar-sponsor:<base64url JSON>" */
+export function encodeSponsorRequest(r: SponsorRequest): string {
+  const b64 = btoa(unescape(encodeURIComponent(JSON.stringify(r)))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  return `quazar-sponsor:${b64}`;
+}
+
+/** Accepts the code, or a link containing `#sponsor=<code>`. */
+export function decodeSponsorRequest(text: string): SponsorRequest {
+  let t = text.trim();
+  const hash = t.indexOf("#sponsor=");
+  if (hash >= 0) t = decodeURIComponent(t.slice(hash + 9));
+  if (!t.startsWith("quazar-sponsor:")) throw new QuazarError("That is not a Quazar sponsorship request.");
+  const b64 = t.slice(15).replace(/-/g, "+").replace(/_/g, "/");
+  const r = JSON.parse(decodeURIComponent(escape(atob(b64)))) as SponsorRequest;
+  if (r.v !== 1 || !r.tx || !r.senderSig || !r.sponsor) throw new QuazarError("The sponsorship request is incomplete.");
+  return r;
 }
 
 export interface DeviceKey {
@@ -74,6 +113,11 @@ export class QuazarError extends Error {
 }
 
 const VERIFY_GAS = 280_000n;
+/** A sponsored tx's prefix: the sender's C12 VERIFY plus the sponsor's pay frame, which only
+ *  checks the sponsor's approval recorded at the sender (~10k). Together under the 300k budget
+ *  (--mempool.max-verify-gas sums every VERIFY frame of the prefix). */
+const SPONSORED_VERIFY_GAS = 250_000n;
+const PAY_VERIFY_GAS = 40_000n;
 const STATE_GAS = 600_000n;
 /** Accounts the device can sign for from its one seed (one-way counter slots: 8 accounts x 4
  *  key generations, firmware storage.rs). */
@@ -304,15 +348,29 @@ export class QuazarWallet {
   }
 
   /** Build the frame tx for `calls` from the device account (not yet signed). */
-  async buildTx(calls: Call[]): Promise<FrameTx> {
+  async buildTx(calls: Call[], opts: { sponsor?: Address } = {}): Promise<FrameTx> {
     const { address, deployed } = await this.accountState();
     if (!deployed) throw new QuazarError("the Quazar account is not deployed yet");
+    const sponsor = opts.sponsor;
+    if (sponsor) {
+      if (sponsor.toLowerCase() === address.toLowerCase()) throw new QuazarError("The sponsor must be another account.");
+      if ((await this.rpc<Hex>("eth_getCode", [sponsor, "latest"])) === "0x")
+        throw new QuazarError("The sponsor has no deployed Quazar account at that address.");
+    }
     const [chainId, nonce, block] = await Promise.all([
       this.rpc<Hex>("eth_chainId"),
       this.rpc<Hex>("eth_getTransactionCount", [address, "latest"]),
       this.rpc<{ baseFeePerGas?: Hex }>("eth_getBlockByNumber", ["latest", false]),
     ]);
-    const frames: Frame[] = [{ mode: MODE.VERIFY, flags: 3, target: null, gas: VERIFY_GAS, stateGas: 0n, value: 0n, data: "0x" }];
+    // EIP-8141 prefixes: [self_verify (flags 3)], or with a sponsor the canonical paymaster shape
+    // [only_verify (flags 2, sender approves execution), pay (flags 1, the sponsor's account
+    // approves payment if it recorded this sig hash at the sender beforehand: recordSponsor)].
+    const frames: Frame[] = sponsor
+      ? [
+          { mode: MODE.VERIFY, flags: 2, target: null, gas: SPONSORED_VERIFY_GAS, stateGas: 0n, value: 0n, data: "0x" },
+          { mode: MODE.VERIFY, flags: 1, target: sponsor, gas: PAY_VERIFY_GAS, stateGas: 0n, value: 0n, data: "0x" },
+        ]
+      : [{ mode: MODE.VERIFY, flags: 3, target: null, gas: VERIFY_GAS, stateGas: 0n, value: 0n, data: "0x" }];
     for (const c of calls) {
       frames.push({
         mode: MODE.SENDER,
@@ -326,12 +384,24 @@ export class QuazarWallet {
     const baseFee = BigInt(block.baseFeePerGas ?? "0x1");
     const maxPriority = 1_000_000_000n;
     const total = frames.reduce((n, f) => n + f.gas + f.stateGas, 0n) + 600_000n; // + intrinsic / calldata floor
-    return { chainId: BigInt(chainId), nonceSeq: BigInt(nonce), sender: address, frames, maxFee: total * (baseFee * 2n + maxPriority), maxPriority };
+    return {
+      chainId: BigInt(chainId),
+      nonceSeq: BigInt(nonce),
+      sender: address,
+      frames,
+      maxFee: total * (baseFee * 2n + maxPriority),
+      maxPriority,
+    };
   }
 
   /** Sign `calls` on the Dabao (the device decodes the tx and asks for approval) and send it. */
   async send(calls: Call[], onStatus?: (s: string) => void): Promise<SentTx> {
     const tx = await this.buildTx(calls);
+    const signed = await this.signAsSender(tx, onStatus);
+    return this.submit(tx, [signed.signature], signed, onStatus);
+  }
+
+  private async signAsSender(tx: FrameTx, onStatus?: (s: string) => void) {
     onStatus?.("Approve on the Quazar device screen...");
     const signed = await this.bridge<{ signature: Hex; sigHash: Hex; ms: number; counter: number }>("device.signTx", {
       account: this.account,
@@ -339,8 +409,13 @@ export class QuazarWallet {
       engine: this.cfg.engine,
       preimage: sigHashPreimage(tx),
     });
-    onStatus?.(`Signed on the device in ${(signed.ms / 1000).toFixed(1)} s, broadcasting...`);
-    const raw = encodeSigned(tx, signed.signature);
+    onStatus?.(`Signed on the device in ${(signed.ms / 1000).toFixed(1)} s`);
+    return signed;
+  }
+
+  private async submit(tx: FrameTx, sigs: Hex[], signed: { ms: number; counter: number }, onStatus?: (s: string) => void): Promise<SentTx> {
+    onStatus?.("Broadcasting...");
+    const raw = encodeSigned(tx, sigs);
     const hash = await this.broadcast(raw);
     onStatus?.(`Sent ${hash.slice(0, 10)}..., waiting for a block...`);
     const rc = await this.waitFrameReceipt(raw, hash);
@@ -360,6 +435,67 @@ export class QuazarWallet {
     };
   }
 
+  // ------------------------------------------------------------ gas sponsorship (EIP-8141)
+
+  /** Sign `calls` as the sender of a sponsored tx: `sponsor`'s account will pay the gas once it
+   *  signs too. Returns the request to hand to the sponsor. */
+  async requestSponsorship(calls: Call[], sponsor: Address, summary: string, onStatus?: (s: string) => void): Promise<SponsorRequest> {
+    const tx = await this.buildTx(calls, { sponsor });
+    const signed = await this.signAsSender(tx, onStatus);
+    return {
+      v: 1,
+      chainId: Number(tx.chainId),
+      sender: tx.sender,
+      sponsor,
+      tx: txToJson(tx),
+      senderSig: signed.signature,
+      summary,
+      created: Date.now(),
+    };
+  }
+
+  /** Is the request still usable (the sender hasn't sent anything since)? */
+  async sponsorRequestState(r: SponsorRequest): Promise<"pending" | "done-or-stale"> {
+    const nonce = BigInt(await this.rpc<Hex>("eth_getTransactionCount", [r.sender, "latest"]));
+    return nonce === BigInt(String(r.tx.nonceSeq).replace(/n$/, "")) ? "pending" : "done-or-stale";
+  }
+
+  /** As the sponsor (this wallet's account): pay the gas of `r`. The device is shown the
+   *  sponsored tx and signs this account's approval: a tx calling recordSponsor(its sig hash)
+   *  on the sender's account (the validation prefix may only read the sender's storage). Once
+   *  that is mined, the sponsored tx goes out and this account pays its gas. */
+  async sponsor(r: SponsorRequest, onStatus?: (s: string) => void): Promise<SentTx> {
+    const me = await this.accountAddress();
+    if (r.sponsor.toLowerCase() !== me.toLowerCase())
+      throw new QuazarError(`This request is for sponsor ${r.sponsor}, not this account.`);
+    if (r.chainId !== this.cfg.chainId) throw new QuazarError(`This request is for chain ${r.chainId}.`);
+    const tx = txFromJson(r.tx);
+    if ((await this.sponsorRequestState(r)) !== "pending")
+      throw new QuazarError("This request is no longer valid: the sender has sent another transaction since.");
+    const hash = sigHash(tx);
+    const approved = await this.call<boolean>(r.sender, accountAbi as Abi, "sponsoredBy", [hash, me]);
+    if (!approved) {
+      const approval = await this.buildTx([
+        { to: r.sender, data: encodeFunctionData({ abi: accountAbi, functionName: "recordSponsor", args: [hash] }) },
+      ]);
+      onStatus?.("Approve paying their gas on the Quazar device screen...");
+      const signed = await this.bridge<{ signature: Hex; ms: number; counter: number }>("device.signSponsor", {
+        account: this.account,
+        generation: await this.generation(),
+        engine: this.cfg.engine,
+        sponsored: sigHashPreimage(tx),
+        preimage: sigHashPreimage(approval),
+      });
+      onStatus?.(`Signed on the device in ${(signed.ms / 1000).toFixed(1)} s, recording the approval...`);
+      const a = await this.submit(approval, [signed.signature], signed, onStatus);
+      if (!a.success) throw new QuazarError(`The approval failed in block ${a.blockNumber}.`);
+      // the approval changed the sender's storage: send their tx in the next block (see waitFrameReceipt)
+      await this.nextBlock();
+    }
+    onStatus?.("Sending their transaction (you pay the gas)...");
+    return this.submit(tx, [r.senderSig], { ms: 0, counter: 0 }, onStatus);
+  }
+
   private async broadcast(raw: Hex): Promise<Hex> {
     try {
       return await this.rpc<Hex>("eth_sendRawTransaction", [raw]);
@@ -372,16 +508,26 @@ export class QuazarWallet {
   /** ethrex can drop a frame tx from the pool (e.g. sent in the slot its sender was created):
    *  re-send the same signed bytes until it is mined. */
   private async waitFrameReceipt(raw: Hex, hash: Hex): Promise<any> {
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < 4; attempt++) {
       for (let i = 0; i < 40; i++) {
         const rc = await this.rpc("eth_getTransactionReceipt", [hash]);
         if (rc) return rc;
         if (!(await this.rpc("eth_getTransactionByHash", [hash]))) break;
         await sleep(1000);
       }
+      // dropped: ethrex evicts a frame tx whose sender's state changed in the block being built
+      // (e.g. just funded, or a sponsor's approval just written to it). Re-send in a new block.
+      await this.nextBlock();
+      const rc = await this.rpc("eth_getTransactionReceipt", [hash]);
+      if (rc) return rc;
       await this.rpc("eth_sendRawTransaction", [raw]).catch(() => undefined);
     }
     throw new QuazarError(`transaction ${hash} was not mined`);
+  }
+
+  private async nextBlock() {
+    const start = BigInt(await this.rpc<Hex>("eth_blockNumber"));
+    for (let i = 0; i < 40 && BigInt(await this.rpc<Hex>("eth_blockNumber")) <= start; i++) await sleep(500);
   }
 
   // ------------------------------------------------------------ messages (ERC-1271 on the account)

@@ -10,12 +10,15 @@ interface IQuazarAccount {
     function verifier() external view returns (address);
     function rotateKey(bytes32 pkSeed, bytes32 pkRoot) external;
     function isValidSignature(bytes32 hash, bytes calldata sig) external view returns (bytes4);
+    function recordSponsor(bytes32 sigHash) external;
+    function sponsoredBy(bytes32 sigHash, address sponsor) external view returns (bool);
 }
 
 /// Non-frame paths of QuazarAccount and the factory. The VERIFY-frame path uses EIP-8141
 /// opcodes that Foundry's EVM does not have; it is tested on the devnet (tools/m1-e2e).
 contract QuazarAccountTest is Test {
     event KeyRotated(bytes32 indexed pkSeed, bytes32 indexed pkRoot);
+    event SponsorRecorded(bytes32 indexed sigHash, address indexed sponsor);
 
     C12Verifier verifier;
     QuazarFactory factory;
@@ -78,6 +81,27 @@ contract QuazarAccountTest is Test {
         factory.createAccount(s, r | bytes32(uint256(1)), 0);
         vm.expectRevert(QuazarFactory.DeployFailed.selector);
         factory.createAccount(s, bytes32(0), 0);
+    }
+
+    function test_recordSponsorKeyedByCaller() public {
+        (IQuazarAccount a,,) = deploy(0);
+        bytes32 h = keccak256("a sponsored frame tx");
+        address sponsor = address(0x5905);
+        assertFalse(a.sponsoredBy(h, sponsor));
+
+        vm.expectEmit(true, true, false, false, address(a));
+        emit SponsorRecorded(h, sponsor);
+        vm.prank(sponsor);
+        a.recordSponsor(h);
+        assertTrue(a.sponsoredBy(h, sponsor));
+        assertFalse(a.sponsoredBy(h, address(0xbad)), "someone else's entry is not set");
+        assertFalse(a.sponsoredBy(keccak256("another tx"), sponsor), "one sig hash only");
+
+        // anyone writes only their own entry
+        vm.prank(address(0xbad));
+        a.recordSponsor(h);
+        assertTrue(a.sponsoredBy(h, address(0xbad)));
+        assertTrue(a.sponsoredBy(h, sponsor));
     }
 
     function test_rotateKeyOnlyBySelf() public {

@@ -18,6 +18,16 @@ if the new key is this account's own next key on this device (a host can't move 
 someone else's key), and it keeps each key's last 16 signatures for the switch (on the last key,
 for plain ETH transfers out). Messages and test hashes are refused in that reserve.
 
+**Gas sponsorship (EIP-8141 `[only_verify, pay]`):** another Quazar account can pay a
+transaction's gas. The sender signs as usual (the screen adds "Gas paid by" and the fee the
+sponsor pays). The sponsor's device gets `SIGN_SPONSOR` with both the sponsored tx and its own
+approval tx: it decodes both, checks the approval's only call is `recordSponsor(sig hash of the
+sponsored tx)` on that tx's sender, shows a SPONSOR screen (whose tx, what it does, the most it
+can cost) and signs the approval. The sponsor's pay frame then only asks the sender's account
+`sponsoredBy(sigHash, sponsor)` (~6k gas, since the validation prefix may only read the
+sender's storage), so a C12 sender plus a sponsor fit the 300k verify budget. Plain `SIGN_TX`
+refuses `recordSponsor` calls, so an approval can never be signed blind.
+
 **PROG button:** on the Dabao, pressing PROG during an approval screen approves it, exactly like
 Approve on the screen (`src/prog.rs`, polls PC13 through the bao1x HAL server, 60 ms debounce,
 a press held since boot is ignored). It does nothing outside an approval. The schematic notes

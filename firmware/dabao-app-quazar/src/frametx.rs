@@ -190,6 +190,12 @@ pub fn eth(wei: u128) -> String {
     format!("{whole}.{frac:04}")
 }
 
+/// The account paying for a sponsored transaction: the target of a payment-only VERIFY frame
+/// (EIP-8141 `[only_verify (flags 2), pay (flags 1)]` prefix), if there is one.
+pub fn sponsor_of(tx: &FrameTx) -> Option<[u8; 20]> {
+    tx.frames.iter().find(|f| f.mode == MODE_VERIFY && f.flags & 3 == 1).and_then(|f| f.target)
+}
+
 /// "0x1234..abcd"
 pub fn short_addr(a: &[u8; 20]) -> String {
     let h: String = a.iter().map(|x| format!("{x:02x}")).collect();

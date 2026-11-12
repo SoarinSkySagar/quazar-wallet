@@ -16,6 +16,7 @@
 //! | 0x04 | GET_STATUS     | account u32, generation u32       | used u32, remaining u32, rotate_recommended u8 |
 //! | 0x06 | SIGN_TX        | account u32, generation u32, engine u8, unsigned frame tx (sig-hash preimage) | counter u32, verify_hashes u32, sign_ms u32, sig_hash (32), signature (6,512) |
 //! | 0x07 | SIGN_MESSAGE   | account u32, generation u32, engine u8, chain u64, account addr (20), kind u8 (0 personal, 1 EIP-712), data | counter u32, sign_ms u32, digest (32), signature (6,512) |
+//! | 0x08 | SIGN_SPONSOR   | account u32, generation u32, engine u8, sponsored tx length u32, sponsored frame tx (sig-hash preimage), approval frame tx (sig-hash preimage) | counter u32, verify_hashes u32, sign_ms u32, approval sig_hash (32), signature (6,512) of the approval tx |
 //! | 0x05 | GET_INFO       | -                                 | UTF-8: seed origin, counter storage, budget, engine |
 //! | 0x10 | KECCAK_PROBE   | opt3 u32, 50 x u32 (LE) segment words | 64 x u32 (LE) HOUT words after one engine run |
 //! | 0x11 | KECCAK_BENCH   | engine u8 (0 software, 1 hardware), count u32 | micros u32, matches_software u8 |
@@ -53,6 +54,7 @@ pub const CMD_GET_STATUS: u8 = 0x04;
 pub const CMD_GET_INFO: u8 = 0x05;
 pub const CMD_SIGN_TX: u8 = 0x06;
 pub const CMD_SIGN_MESSAGE: u8 = 0x07;
+pub const CMD_SIGN_SPONSOR: u8 = 0x08;
 pub const CMD_KECCAK_PROBE: u8 = 0x10;
 pub const CMD_KECCAK_BENCH: u8 = 0x11;
 pub const CMD_RESULT: u8 = 0x20;

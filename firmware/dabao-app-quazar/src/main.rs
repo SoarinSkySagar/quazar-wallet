@@ -326,6 +326,10 @@ impl App {
             Ok(s) => s.remaining,
             Err(_) => return protocol::error(Status::StoreFailed, "signature counter"),
         };
+        // a sponsorship approval only through SIGN_SPONSOR, which shows what it pays for
+        if keypolicy::approves_sponsorship(&calls) {
+            return protocol::error(Status::BadRequest, "sponsorship approvals are signed with SIGN_SPONSOR only");
+        }
         // key rotation: only to this account's own next key on this device
         let rotation = keypolicy::rotation_target(&tx, &calls);
         if let Some((seed, root)) = rotation {
@@ -366,7 +370,14 @@ impl App {
         }
         // which of the seed's accounts signs (the companion names them Account 1..8)
         rows.push(Row::Kv("From", format!("Account {}", path.account + 1)));
-        rows.push(Row::Kv("Max network fee", format!("{} ETH", frametx::eth(tx.max_fee))));
+        match frametx::sponsor_of(&tx) {
+            // gas sponsorship: someone else's account pays
+            Some(s) => {
+                rows.push(Row::Kv("Gas paid by", frametx::short_addr(&s)));
+                rows.push(Row::Kv("Fee (sponsor pays)", format!("{} ETH", frametx::eth(tx.max_fee))));
+            }
+            None => rows.push(Row::Kv("Max network fee", format!("{} ETH", frametx::eth(tx.max_fee)))),
+        }
         rows.push(Row::Kv("Chain / nonce", format!("{} / {}", tx.chain_id, tx.nonce_seq)));
         let screen = screen::Approval { tag, heading, big: Some((frametx::eth(total), "ETH")), rows };
         let screen = if rotation.is_some() {
@@ -395,6 +406,74 @@ impl App {
                 out.extend_from_slice(&s.verify_hashes.to_be_bytes());
                 out.extend_from_slice(&ms.to_be_bytes());
                 out.extend_from_slice(&hash);
+                out.extend_from_slice(&self.sig[..]);
+                protocol::response(Status::Ok, &out)
+            }
+            Err(reply) => reply,
+        }
+    }
+
+    /// SIGN_SPONSOR: pay the gas of another account's frame transaction. The host sends that
+    /// sponsored tx and this account's approval tx. The device decodes both, checks the
+    /// sponsored tx has a pay frame for the approval tx's sender and that the approval's only
+    /// call is `recordSponsor(sig hash of the sponsored tx)` on the sponsored tx's sender,
+    /// shows whose transaction it pays for and the most it can cost, and signs the approval.
+    fn sign_sponsor(&mut self, payload: &[u8]) -> Vec<u8> {
+        let (Some(path), true) = (Self::path(payload), payload.len() > 13) else {
+            return protocol::error(Status::BadRequest, "expected account u32, generation u32, engine u8, len u32, sponsored tx, approval tx");
+        };
+        let engine = payload[8];
+        let n = u32::from_be_bytes(payload[9..13].try_into().unwrap()) as usize;
+        if payload.len() < 13 + n {
+            return protocol::error(Status::BadRequest, "sponsored tx length past the payload");
+        }
+        let (sponsored, approval) = (&payload[13..13 + n], &payload[13 + n..]);
+        let (s, a) = match (frametx::decode(sponsored), frametx::decode(approval)) {
+            (Ok(s), Ok(a)) => (s, a),
+            _ => return protocol::error(Status::BadRequest, "can't decode the frame transactions"),
+        };
+        let s_hash = quazar_c12::hash::keccak256(&mut SoftKeccak, sponsored);
+        let a_calls: Vec<&frametx::Frame> = a.frames.iter().filter(|f| f.mode != frametx::MODE_VERIFY).collect();
+        if keypolicy::approval_target(&a_calls, s.sender) != Some(s_hash) {
+            return protocol::error(Status::BadRequest, "the approval tx does not approve exactly this sponsored tx");
+        }
+        if frametx::sponsor_of(&s) != Some(a.sender) || s.sender == a.sender || s.chain_id != a.chain_id {
+            return protocol::error(Status::BadRequest, "the sponsored tx has no pay frame for this account");
+        }
+        if !a.signatures.iter().any(|&(scheme, len)| scheme == 0 && len == SIG_LEN as u64) {
+            return protocol::error(Status::BadRequest, "no ARBITRARY signature slot of 6,512 bytes for the C12 signature");
+        }
+        if let Some(refusal) = self.check_reserve(path) {
+            return refusal;
+        }
+        let a_hash = quazar_c12::hash::keccak256(&mut SoftKeccak, approval);
+        let calls: Vec<&frametx::Frame> = s.frames.iter().filter(|f| f.mode != frametx::MODE_VERIFY).collect();
+        let total: u128 = calls.iter().map(|f| f.value).sum();
+        let what = match calls.first() {
+            Some(f) if calls.len() == 1 && f.data_len == 0 => format!("send {} ETH", frametx::eth(total)),
+            Some(_) if calls.len() == 1 => "a contract call".to_string(),
+            Some(_) => format!("{} calls", calls.len()),
+            None => "no calls".to_string(),
+        };
+        // the most this costs the sponsor: their tx's fee plus this approval's fee
+        let screen = screen::Approval {
+            tag: "SPONSOR",
+            heading: "Pay gas for another account",
+            big: Some((frametx::eth(s.max_fee + a.max_fee), "ETH")),
+            rows: vec![
+                Row::Addr("For", s.sender),
+                Row::Kv("Their tx", what),
+                Row::Kv("Paid by", format!("Account {}", path.account + 1)),
+                Row::Kv("Chain / nonce", format!("{} / {}", s.chain_id, s.nonce_seq)),
+            ],
+        };
+        match self.approve_and_sign(path, engine, screen, SignWhat::Tx(FrameTxSigHash::from_host_unverified(a_hash))) {
+            Ok((st, ms)) => {
+                let mut out = Vec::with_capacity(44 + SIG_LEN);
+                out.extend_from_slice(&st.counter.to_be_bytes());
+                out.extend_from_slice(&st.verify_hashes.to_be_bytes());
+                out.extend_from_slice(&ms.to_be_bytes());
+                out.extend_from_slice(&a_hash);
                 out.extend_from_slice(&self.sig[..]);
                 protocol::response(Status::Ok, &out)
             }
@@ -605,6 +684,7 @@ impl transport::Handler for App {
             protocol::CMD_SIGN_TEST => self.sign_test(payload),
             protocol::CMD_SIGN_TX => self.sign_tx(payload),
             protocol::CMD_SIGN_MESSAGE => self.sign_message(payload),
+            protocol::CMD_SIGN_SPONSOR => self.sign_sponsor(payload),
             protocol::CMD_GET_STATUS => self.get_status(payload),
             protocol::CMD_GET_INFO => self.info(),
             protocol::CMD_KECCAK_PROBE => self.keccak_probe(payload),
@@ -617,7 +697,7 @@ impl transport::Handler for App {
 fn job_of(cmd: u8) -> u8 {
     match cmd {
         protocol::CMD_GET_PUBLIC_KEY => 1,
-        protocol::CMD_SIGN_TEST | protocol::CMD_SIGN_TX | protocol::CMD_SIGN_MESSAGE => 2,
+        protocol::CMD_SIGN_TEST | protocol::CMD_SIGN_TX | protocol::CMD_SIGN_MESSAGE | protocol::CMD_SIGN_SPONSOR => 2,
         protocol::CMD_GET_STATUS => 3,
         protocol::CMD_KECCAK_PROBE => 4,
         protocol::CMD_KECCAK_BENCH => 5,

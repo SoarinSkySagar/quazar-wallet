@@ -23,6 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MSG = 0x51
 CMD_PUBKEY, CMD_STATUS, CMD_INFO, CMD_SIGN_TX, CMD_SIGN_MESSAGE, CMD_RESULT = 0x02, 0x04, 0x05, 0x06, 0x07, 0x20
+CMD_SIGN_SPONSOR = 0x08
 CMD_DISPLAY_POLL, CMD_DISPLAY_INPUT = 0x30, 0x31
 PENDING, BUSY = 7, 8
 STATUS_TEXT = {1: "bad request", 2: "unknown command", 3: "signature budget exhausted", 4: "signing failed",
@@ -266,6 +267,15 @@ def api(dev, method, params):
     if method == "device.signTx":
         engine = int(params.get("engine", 2))
         p = call_job(dev, CMD_SIGN_TX, path(params) + bytes([engine]) + unhex(params["preimage"]))
+        counter, vh, ms = struct.unpack(">III", p[:12])
+        return {"counter": counter, "verifyHashes": vh, "ms": ms, "sigHash": "0x" + p[12:44].hex(),
+                "signature": "0x" + p[44:44 + SIG_LEN].hex()}
+    if method == "device.signSponsor":
+        # pay the gas of someone else's frame tx: the device signs this account's approval tx
+        engine = int(params.get("engine", 2))
+        sponsored = unhex(params["sponsored"])  # the tx being paid for (shown on the device)
+        body = path(params) + bytes([engine]) + struct.pack(">I", len(sponsored)) + sponsored + unhex(params["preimage"])
+        p = call_job(dev, CMD_SIGN_SPONSOR, body)
         counter, vh, ms = struct.unpack(">III", p[:12])
         return {"counter": counter, "verifyHashes": vh, "ms": ms, "sigHash": "0x" + p[12:44].hex(),
                 "signature": "0x" + p[44:44 + SIG_LEN].hex()}

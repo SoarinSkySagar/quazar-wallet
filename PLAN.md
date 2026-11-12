@@ -131,6 +131,11 @@ Each milestone ends with something demoable. Board-only steps are marked (board)
       (counter lines endure ~10k increments)
 - [ ] Seed backup/restore (needs a screen to show the 24 words) and PIN retry counter
 - [x] PROG button approves an approval screen (Dabao, `prog.rs`); signing time on hardware
+- [x] Gas sponsorship between Quazar accounts: sponsor approves on its device (SIGN_SPONSOR,
+      `recordSponsor` at the sender), pay frame ~6k gas, fits the 300k verify budget; tested on
+      the devnet (payer = sponsor). Companion: "Someone else pays the gas", request code/link,
+      Sponsor inbox
+- [x] Companion first launch: "Connect your Quazar" (no other wallet types), then Create wallet
 - [x] Accounts 1..8 from one seed (companion switcher) and key rotation: `rotateKey` to the
       next generation, verified on the device against its own next key; last 16 signatures of
       each key reserved for rotation (`keypolicy.rs`); companion warns from 75% used

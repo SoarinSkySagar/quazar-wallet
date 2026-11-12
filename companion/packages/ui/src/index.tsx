@@ -6,7 +6,10 @@ import {
   MAX_ACCOUNTS,
   MAX_GENERATIONS,
   QuazarWallet,
+  decodeSponsorRequest,
+  encodeSponsorRequest,
   type Call,
+  type SponsorRequest,
   type KeyStatus,
   type MultisigInfo,
   type QuazarConfig,
@@ -77,7 +80,8 @@ export interface AccountEntry {
 export const accountName = (index: number) => `Account ${index + 1}`;
 
 /** Device-specific data (accounts, activity, multisig lists) lives under the connected device's
- *  id (from its first public key), so the board and the emulator, or two boards, never mix. */
+ *  id (its first public key and the account factory), so the board and the emulator, two
+ *  boards, or two contract deployments never mix. */
 function scoped(base: Store, id: string): Store & { id: string } {
   return {
     id,
@@ -93,7 +97,8 @@ export async function deviceStore(base: Store, cfg?: QuazarConfig): Promise<Stor
   if (cfg) {
     try {
       const k = await new QuazarWallet(cfg, 0).deviceKey();
-      const now = k.pkSeed.slice(2, 18);
+      // device key + account factory: addresses depend on both, so a new factory starts fresh
+      const now = `${k.pkSeed.slice(2, 18)}-${cfg.contracts.accountFactory.slice(2, 10).toLowerCase()}`;
       if (now !== id) {
         id = now;
         await base.set("deviceId", id);
@@ -522,13 +527,88 @@ function DevicePanel({
 
 // ------------------------------------------------------------ send
 
-function Send({ wallet, store, refresh }: { wallet: QuazarWallet; store: Store; refresh: () => void }) {
+/** Requests addressed to this device's own accounts (another account sponsors), so they show up
+ *  in that account's Sponsor inbox without passing a code around. */
+async function addToInbox(store: Store, r: SponsorRequest) {
+  const list = (await store.get<SponsorRequest[]>("sponsorInbox")) ?? [];
+  await store.set("sponsorInbox", [r, ...list.filter((x) => x.senderSig !== r.senderSig)].slice(0, 30));
+}
+
+function shareLink(code: string) {
+  return location.protocol.startsWith("http") ? `${location.origin}${location.pathname}#sponsor=${encodeURIComponent(code)}` : null;
+}
+
+function Copy({ text, label }: { text: string; label: string }) {
+  const [done, setDone] = useState(false);
+  return (
+    <button
+      className="qz-btn ghost small"
+      onClick={() => {
+        navigator.clipboard?.writeText(text);
+        setDone(true);
+        setTimeout(() => setDone(false), 1200);
+      }}
+    >
+      {done ? "Copied" : label}
+    </button>
+  );
+}
+
+/** After the sender signed: share the request and wait for the sponsor. */
+function SponsorPending({ wallet, req, own, onDone }: { wallet: QuazarWallet; req: SponsorRequest; own: boolean; onDone: () => void }) {
+  const [state, setState] = useState<"pending" | "done-or-stale">("pending");
+  useEffect(() => {
+    let live = true;
+    const t = setInterval(async () => {
+      const st = await wallet.sponsorRequestState(req).catch(() => "pending" as const);
+      if (live && st !== "pending") {
+        setState(st);
+        clearInterval(t);
+        onDone();
+      }
+    }, 4000);
+    return () => {
+      live = false;
+      clearInterval(t);
+    };
+  }, [wallet, req, onDone]);
+  const code = encodeSponsorRequest(req);
+  const link = shareLink(code);
+  if (state !== "pending")
+    return <div className="qz-status ok">The sponsor paid. Your transaction is on chain.</div>;
+  return (
+    <div className="qz-sponsor-box">
+      <div className="qz-status info">Signed by you. Waiting for the sponsor to approve the gas on their Quazar.</div>
+      <p className="qz-small" style={{ margin: 0 }}>
+        {own ? (
+          <>
+            The sponsor is one of your accounts on this device: switch to it and open <b>Sponsor</b>.
+          </>
+        ) : (
+          <>Send this request to the sponsor. They open it in their Quazar wallet under Sponsor.</>
+        )}
+      </p>
+      <code className="qz-code" style={{ maxHeight: 64 }}>{code.slice(0, 120)}...</code>
+      <div className="qz-row">
+        <Copy text={code} label="Copy request code" />
+        {link && <Copy text={link} label="Copy link" />}
+      </div>
+    </div>
+  );
+}
+
+function Send({ wallet, store, refresh, accounts }: { wallet: QuazarWallet; store: Store; refresh: () => void; accounts: AccountEntry[] }) {
   const [to, setTo] = useState("");
   const [amount, setAmount] = useState("0.01");
   const [data, setData] = useState("");
+  const [sponsored, setSponsored] = useState(false);
+  const [sponsor, setSponsor] = useState("");
+  const [pending, setPending] = useState<{ req: SponsorRequest; own: boolean } | null>(null);
   const { status, busy, run } = useTask();
   const toBad = to !== "" && !isAddress(to);
-  const valid = isAddress(to) && /^\d*\.?\d+$/.test(amount || "0");
+  const sponsorBad = sponsored && sponsor !== "" && !isAddress(sponsor);
+  const valid = isAddress(to) && /^\d*\.?\d+$/.test(amount || "0") && (!sponsored || isAddress(sponsor));
+  const others = accounts.filter((a) => a.index !== wallet.account);
   return (
     <section className="qz-section">
       <h1 className="qz-h1">Send ETH</h1>
@@ -549,21 +629,180 @@ function Send({ wallet, store, refresh }: { wallet: QuazarWallet; store: Store; 
           <summary>Add call data</summary>
           <textarea className="qz-textarea" placeholder="0x" value={data} onChange={(e) => setData(e.target.value.trim())} />
         </details>
+        <label className="qz-check">
+          <input type="checkbox" checked={sponsored} onChange={(e) => setSponsored(e.target.checked)} />
+          <span>
+            <b>Someone else pays the gas</b>
+            <em>Another Quazar account approves the fee on its own device (EIP-8141 sponsorship).</em>
+          </span>
+        </label>
+        {sponsored && (
+          <label className="qz-field">
+            <span>Sponsor's Quazar account</span>
+            <input className="qz-input mono" placeholder="0x..." value={sponsor} aria-invalid={sponsorBad} onChange={(e) => setSponsor(e.target.value.trim())} />
+            {others.length > 0 && (
+              <div className="qz-row" style={{ gap: 6 }}>
+                {others.map((a) => (
+                  <button key={a.index} className="qz-btn ghost small" onClick={(e) => { e.preventDefault(); setSponsor(a.address); }}>
+                    {accountName(a.index)}
+                  </button>
+                ))}
+              </div>
+            )}
+            {sponsorBad && <em style={{ color: "var(--stop)" }}>Not an address.</em>}
+          </label>
+        )}
         <button
           className="qz-btn"
           disabled={!valid || busy}
           onClick={() =>
             run(async (p) => {
               const call: Call = { to: to as Address, value: parseEther(amount || "0"), data: (data || "0x") as Hex };
+              const summary = `Send ${amount} ETH to ${short(to, 4)}`;
+              if (sponsored) {
+                setPending(null);
+                const req = await wallet.requestSponsorship([call], sponsor as Address, summary, p);
+                const own = accounts.some((a) => a.address.toLowerCase() === sponsor.toLowerCase());
+                if (own) await addToInbox(store, req);
+                setPending({ req, own });
+                return;
+              }
               const tx = await wallet.send([call], p);
-              await recordActivity(store, tx, `Send ${amount} ETH to ${short(to, 4)}`);
+              await recordActivity(store, tx, summary);
               refresh();
               return `${tx.success ? "Sent. Confirmed" : "Mined, but a frame failed"} in block ${tx.blockNumber}`;
             })
           }
         >
-          Review on device
+          {sponsored ? "Sign on device, then ask the sponsor" : "Review on device"}
         </button>
+        <StatusLine s={status} />
+        {pending && <SponsorPending wallet={wallet} req={pending.req} own={pending.own} onDone={refresh} />}
+      </div>
+    </section>
+  );
+}
+
+// ------------------------------------------------------------ sponsor (pay gas for others)
+
+function Sponsor({
+  wallet,
+  store,
+  me,
+  refresh,
+  incoming,
+}: {
+  wallet: QuazarWallet;
+  store: Store;
+  me?: Address;
+  refresh: () => void;
+  incoming?: string;
+}) {
+  const [inbox, setInbox] = useState<SponsorRequest[]>([]);
+  const [states, setStates] = useState<Record<string, string>>({});
+  const [paste, setPaste] = useState(incoming ?? "");
+  const [pasteErr, setPasteErr] = useState("");
+  const { status, busy, run } = useTask();
+  const load = useCallback(async () => {
+    const all = (await store.get<SponsorRequest[]>("sponsorInbox")) ?? [];
+    const mine = all.filter((r) => me && r.sponsor.toLowerCase() === me.toLowerCase());
+    setInbox(mine);
+    const st: Record<string, string> = {};
+    for (const r of mine) st[r.senderSig] = await wallet.sponsorRequestState(r).catch(() => "pending");
+    setStates(st);
+  }, [store, me, wallet]);
+  useEffect(() => {
+    load();
+  }, [load]);
+  const open = async (text: string) => {
+    setPasteErr("");
+    try {
+      const r = decodeSponsorRequest(text);
+      if (me && r.sponsor.toLowerCase() !== me.toLowerCase())
+        throw new Error(`This request is for sponsor ${short(r.sponsor, 4)}. Switch to that account, or it isn't yours to pay.`);
+      await addToInbox(store, r);
+      setPaste("");
+      await load();
+    } catch (e: any) {
+      setPasteErr(e?.message ?? String(e));
+    }
+  };
+  useEffect(() => {
+    if (incoming && me) open(incoming);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [incoming, me]);
+  const dismiss = async (r: SponsorRequest) => {
+    const all = (await store.get<SponsorRequest[]>("sponsorInbox")) ?? [];
+    await store.set("sponsorInbox", all.filter((x) => x.senderSig !== r.senderSig));
+    await load();
+  };
+  const fee = (r: SponsorRequest) => eth(BigInt(String(r.tx.maxFee).replace(/n$/, "")));
+  return (
+    <section className="qz-section">
+      <h1 className="qz-h1">Sponsor</h1>
+      <p className="qz-lede">
+        Pay the gas for someone else's transaction. Your Quazar shows whose transaction it is and the most it can cost you. Approving
+        records that one transaction as sponsored by you (a small extra transaction you also pay for), then theirs goes out with you
+        paying its gas. The approval covers only that transaction.
+      </p>
+      <div className="qz-stack">
+        <label className="qz-field">
+          <span>Open a request</span>
+          <em>Paste the request code or link the sender gave you.</em>
+          <div className="qz-row">
+            <input className="qz-input mono qz-grow" placeholder="quazar-sponsor:..." value={paste} onChange={(e) => setPaste(e.target.value.trim())} />
+            <button className="qz-btn ghost" disabled={!paste} onClick={() => open(paste)}>
+              Open
+            </button>
+          </div>
+          {pasteErr && <em style={{ color: "var(--stop)" }}>{pasteErr}</em>}
+        </label>
+        <h2 className="qz-h2" style={{ marginTop: 6 }}>Requests for {me ? short(me, 4) : "this account"}</h2>
+        {inbox.length === 0 ? (
+          <div className="qz-empty" style={{ paddingTop: 0 }}>No requests. When someone asks you to pay their gas, it shows up here.</div>
+        ) : (
+          <div className="qz-list">
+            {inbox.map((r) => {
+              const live = states[r.senderSig] !== "done-or-stale";
+              return (
+                <div className="qz-li" key={r.senderSig} style={{ alignItems: "flex-start" }}>
+                  <div className="qz-li-main">
+                    <div className="qz-li-title">{r.summary}</div>
+                    <div className="qz-li-meta">
+                      <span>
+                        From <span className="qz-mono">{short(r.sender, 4)}</span>
+                      </span>
+                      <span>Their max fee {fee(r)} ETH</span>
+                      <span>{live ? "Waiting for you" : "Done or no longer valid"}</span>
+                    </div>
+                  </div>
+                  <div className="qz-row">
+                    {live && (
+                      <button
+                        className="qz-btn go small"
+                        disabled={busy}
+                        onClick={() =>
+                          run(async (p) => {
+                            const tx = await wallet.sponsor(r, p);
+                            await recordActivity(store, tx, `Paid gas for ${short(r.sender, 4)}: ${r.summary}`);
+                            await load();
+                            refresh();
+                            return `${tx.success ? "Paid. Their transaction confirmed" : "Mined, but a frame failed"} in block ${tx.blockNumber}`;
+                          })
+                        }
+                      >
+                        Pay gas on device
+                      </button>
+                    )}
+                    <button className="qz-btn ghost small" disabled={busy} onClick={() => dismiss(r)}>
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
         <StatusLine s={status} />
       </div>
     </section>
@@ -966,9 +1205,133 @@ function Settings({ cfg, onSave, extra }: { cfg: QuazarConfig; onSave: (c: Quaza
   );
 }
 
+// ------------------------------------------------------------ first launch: connect a Quazar
+
+type Gate = "checking" | "no-device" | "new" | "ready";
+
+function Onboarding({
+  gate,
+  cfg,
+  store,
+  popup,
+  onRetry,
+  onReady,
+}: {
+  gate: Gate;
+  cfg: QuazarConfig;
+  store: Store | null;
+  popup: boolean;
+  onRetry: () => void;
+  onReady: () => void;
+}) {
+  const { status, busy, run } = useTask();
+  const [preview, setPreview] = useState<{ address: Address; deployed: boolean; left: number } | null>(null);
+  // look for the device every 3 s until it answers
+  useEffect(() => {
+    if (gate !== "no-device") return;
+    const t = setInterval(onRetry, 3000);
+    return () => clearInterval(t);
+  }, [gate, onRetry]);
+  useEffect(() => {
+    if (gate !== "new") return;
+    const w = new QuazarWallet(cfg, 0);
+    Promise.all([w.accountState(), w.deviceStatus()])
+      .then(([st, d]) => setPreview({ address: st.address, deployed: st.deployed, left: d.remaining }))
+      .catch(() => setPreview(null));
+  }, [gate, cfg]);
+  const found = gate === "new";
+  return (
+    <div className={`qz ${popup ? "qz-popup" : "qz-web"}`}>
+      <style>{CSS}</style>
+      <header className="qz-bar">
+        <span className="qz-mark">QUAZAR</span>
+        <div className="qz-bar-right">
+          <span className={`qz-led ${found ? "on" : gate === "no-device" ? "off" : ""}`}>{found ? "Device" : "No device"}</span>
+        </div>
+      </header>
+      <main className="qz-welcome">
+        <div className="qz-lcd qz-welcome-lcd" aria-hidden>
+          <div className="qz-lcd-label">
+            <span>{found ? "Quazar found" : gate === "checking" ? "Looking for a Quazar" : "Waiting for a Quazar"}</span>
+            <span>{found && preview ? "Account 1" : ""}</span>
+          </div>
+          <div className="qz-lcd-value">
+            <SevenSeg value={found && preview ? String(preview.left) : "----"} height={popup ? 38 : 52} ghost={found ? undefined : "var(--lcd-ghost)"} />
+            {found && preview && <span className="qz-lcd-unit">SIGNATURES</span>}
+          </div>
+        </div>
+        {!found ? (
+          <>
+            <h1 className="qz-h1">Connect your Quazar</h1>
+            <p className="qz-lede">
+              This wallet only works with a Quazar hardware wallet. Your keys are made and kept on the device; this app never holds a
+              recovery phrase or a private key.
+            </p>
+            <ol className="qz-steps">
+              <li>Plug the Quazar (Dabao board) into this computer over USB-C.</li>
+              <li>
+                Start the Quazar bridge: <code>tools/quazar_display.py</code>
+              </li>
+              <li>Keep this page open. It finds the device by itself.</li>
+            </ol>
+            <div className="qz-row">
+              <button className="qz-btn" onClick={onRetry}>
+                Look for my Quazar
+              </button>
+              <span className="qz-small qz-muted">Bridge: {cfg.bridgeUrl}</span>
+            </div>
+          </>
+        ) : (
+          <>
+            <h1 className="qz-h1">Create your wallet</h1>
+            <p className="qz-lede">
+              Your Quazar made its recovery phrase on first start, from the chip's random number generator. It never leaves the chip:
+              there is nothing to write down here and nothing to import. Every account and key comes from that phrase.
+            </p>
+            {preview && (
+              <dl className="qz-kv" style={{ margin: 0 }}>
+                <dt>Account 1</dt>
+                <dd className="qz-address qz-small">
+                  <Address value={preview.address} />
+                </dd>
+                <dt>On chain</dt>
+                <dd>{preview.deployed ? "Already deployed" : "Not yet: created when you continue (the devnet faucet pays)"}</dd>
+                <dt>Signatures</dt>
+                <dd>{preview.left.toLocaleString()} left on the first key</dd>
+              </dl>
+            )}
+            <button
+              className="qz-btn"
+              style={{ alignSelf: "flex-start" }}
+              disabled={busy || !store || !preview}
+              onClick={() =>
+                run(async (p) => {
+                  const w = new QuazarWallet(cfg, 0);
+                  const st = await w.accountState();
+                  if (!st.deployed) {
+                    p("Creating Account 1 on the devnet...");
+                    await w.deployAccount();
+                  }
+                  await store!.set("accounts", [{ index: 0, address: st.address }]);
+                  await store!.set("selectedAccount", 0);
+                  await store!.set("setupDone", true);
+                  onReady();
+                })
+              }
+            >
+              Create wallet
+            </button>
+            <StatusLine s={status} />
+          </>
+        )}
+      </main>
+    </div>
+  );
+}
+
 // ------------------------------------------------------------ the app
 
-export type Tab = "send" | "activity" | "multisig" | "settings";
+export type Tab = "send" | "sponsor" | "activity" | "multisig" | "settings";
 
 export function WalletApp({
   store: base,
@@ -988,7 +1351,16 @@ export function WalletApp({
   // the connected device's data (accounts, activity, multisigs); settings stay in `base`
   const [store, setStore] = useState<(Store & { id?: string }) | null>(null);
   const [accounts, setAccounts] = useState<{ list: AccountEntry[]; selected: number } | null>(null);
-  const [tab, setTab] = useState<Tab>("send");
+  // a sponsorship link (#sponsor=...) opens the Sponsor section with that request
+  const [incoming] = useState(() => {
+    try {
+      const h = location.hash;
+      return h.startsWith("#sponsor=") ? decodeURIComponent(h.slice(9)) : undefined;
+    } catch {
+      return undefined;
+    }
+  });
+  const [tab, setTab] = useState<Tab>(incoming ? "sponsor" : "send");
   const [tick, setTick] = useState(0);
   useEffect(() => {
     loadConfig(base).then(setCfg);
@@ -1004,17 +1376,57 @@ export function WalletApp({
   useEffect(() => {
     if (store) loadAccounts(store).then(setAccounts);
   }, [store]);
+  // first launch / no device: the connect-your-Quazar screen comes first
+  const [gate, setGate] = useState<Gate>("checking");
+  const [gateTick, setGateTick] = useState(0);
+  const retry = useCallback(() => setGateTick((t) => t + 1), []);
+  useEffect(() => {
+    if (!cfg || gate === "ready") return;
+    let live = true;
+    (async () => {
+      try {
+        await new QuazarWallet(cfg, 0).deviceKey();
+      } catch {
+        if (live) setGate("no-device");
+        return;
+      }
+      const ds = await deviceStore(base, cfg);
+      // returning devices (accounts saved before onboarding existed) count as set up
+      const done = (await ds.get<boolean>("setupDone")) || ((await ds.get<AccountEntry[]>("accounts")) ?? []).length > 0;
+      if (!live) return;
+      setStore((old) => (old && old.id === ds.id ? old : ds));
+      setGate(done ? "ready" : "new");
+    })();
+    return () => {
+      live = false;
+    };
+  }, [base, cfg, gateTick, gate]);
   const selected = accounts?.selected ?? 0;
   const wallet = useMemo(() => (cfg ? new QuazarWallet(cfg, selected) : null), [cfg, selected]);
   const refresh = useCallback(() => setTick((t) => t + 1), []);
   const acct = useAccount(wallet ?? new QuazarWallet(DEFAULT_CONFIG), tick);
   // remember the address of the account in use (the first one is added on first run)
   useEffect(() => {
-    if (!store || !accounts || !acct.address || accounts.list.some((a) => a.index === selected)) return;
+    if (gate !== "ready" || !store || !accounts || !acct.address || accounts.list.some((a) => a.index === selected)) return;
     const list = [...accounts.list, { index: selected, address: acct.address }].sort((a, b) => a.index - b.index);
     store.set("accounts", list);
     setAccounts({ list, selected });
-  }, [accounts, acct.address, selected, store]);
+  }, [accounts, acct.address, selected, store, gate]);
+  if (cfg && gate !== "ready")
+    return (
+      <Onboarding
+        gate={gate}
+        cfg={cfg}
+        store={store}
+        popup={mode === "popup"}
+        onRetry={retry}
+        onReady={() => {
+          if (store) loadAccounts(store).then(setAccounts);
+          setGate("ready");
+          refresh();
+        }}
+      />
+    );
   if (!cfg || !wallet || !accounts || !store) return null;
 
   const select = async (index: number) => {
@@ -1037,6 +1449,7 @@ export function WalletApp({
   const popup = mode === "popup";
   const tabs: [Tab, string, string][] = [
     ["send", "Send", "ETH and calls"],
+    ["sponsor", "Sponsor", "pay gas for others"],
     ["activity", "Activity", "signed on device"],
     ["multisig", "Multisig", "shared wallets"],
     ["settings", "Settings", "network, device"],
@@ -1073,7 +1486,8 @@ export function WalletApp({
           </nav>
         </div>
         <main className="qz-main">
-          {tab === "send" && <Send wallet={wallet} store={store} refresh={refresh} />}
+          {tab === "send" && <Send key={selected} wallet={wallet} store={store} refresh={refresh} accounts={accounts.list} />}
+          {tab === "sponsor" && <Sponsor key={selected} wallet={wallet} store={store} me={acct.address} refresh={refresh} incoming={incoming} />}
           {tab === "activity" && <Activity store={store} cfg={cfg} tick={tick} account={selected} />}
           {tab === "multisig" && <Multisig wallet={wallet} store={store} me={acct.address} refresh={refresh} />}
           {tab === "settings" && <KeySection wallet={wallet} store={store} acct={acct} refresh={refresh} />}

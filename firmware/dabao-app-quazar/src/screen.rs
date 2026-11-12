@@ -681,6 +681,37 @@ mod tests {
             ("9-rejected", Screen::Result { tone: Tone::Bad, word: "REJECTED", lines: vec!["Nothing was signed".into()] }, 0),
             ("10-timeout", Screen::Result { tone: Tone::Warn, word: "TIMED OUT", lines: vec!["No decision in 60 s".into(), "Nothing was signed".into()] }, 0),
             ("11-boot", Screen::Boot, 0),
+            (
+                "12-sponsored-send",
+                Screen::Approval(Approval {
+                    tag: "SEND",
+                    heading: "Send",
+                    big: Some(("0.0100".into(), "ETH")),
+                    rows: vec![
+                        Row::Addr("To", to),
+                        Row::Kv("From", "Account 2".into()),
+                        Row::Kv("Gas paid by", "0x421c48..b32c23".into()),
+                        Row::Kv("Fee (sponsor pays)", "0.0031 ETH".into()),
+                        Row::Kv("Chain / nonce", "3151908 / 4".into()),
+                    ],
+                }),
+                44,
+            ),
+            (
+                "13-sponsor",
+                Screen::Approval(Approval {
+                    tag: "SPONSOR",
+                    heading: "Pay gas for another account",
+                    big: Some(("0.0031".into(), "ETH")),
+                    rows: vec![
+                        Row::Addr("For", to),
+                        Row::Kv("Their tx", "send 0.0100 ETH".into()),
+                        Row::Kv("Paid by", "Account 1".into()),
+                        Row::Kv("Chain / nonce", "3151908 / 4".into()),
+                    ],
+                }),
+                51,
+            ),
         ];
         for (name, sc, left) in shots {
             let f = render(&sc, left, 60);

@@ -27,7 +27,7 @@ export const DEFAULT_CONFIG: QuazarConfig = {
   bridgeUrl: "http://127.0.0.1:7630",
   contracts: {
     c12Verifier: "0xb4b46bdaa835f8e4b4d8e208b6559cd267851051",
-    accountFactory: "0x17435cce3d1b4fa2e5f8a08ed921d57c6762a180",
+    accountFactory: "0xe19dddcaf5dcb2ec0fe52229e3133b99396f22e2",
     multisigFactory: "0x0643d39d47cf0ea95dbea69bf11a7f8c4bc34968",
   },
   // public ethereum-package devnet key (funded account #0)

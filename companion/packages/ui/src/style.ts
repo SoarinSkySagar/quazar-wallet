@@ -106,6 +106,21 @@ html, body { margin: 0; background: #e3e6ea; }
 .qz-budget > i { display: block; height: 100%; background: var(--go-lcd); }
 .qz-lcd-error { color: var(--stop-lcd); font-size: 13.5px; margin-top: 6px; }
 
+/* first launch */
+.qz-welcome { max-width: 560px; margin: 0 auto; padding: 48px 24px 64px; display: flex; flex-direction: column; gap: 18px; }
+.qz-popup .qz-welcome { padding: 18px 16px; gap: 14px; }
+.qz-welcome .qz-lede { margin: 0; }
+.qz-welcome-lcd { margin-bottom: 10px; }
+.qz-steps { margin: 0; padding-left: 22px; display: flex; flex-direction: column; gap: 8px; }
+.qz-steps code { font-family: var(--mono); font-size: 13px; background: var(--paper); border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; }
+
+/* sponsorship */
+.qz-check { display: flex; gap: 10px; align-items: flex-start; cursor: pointer; }
+.qz-check input { width: 18px; height: 18px; margin-top: 2px; accent-color: #000; flex: none; }
+.qz-check span { display: flex; flex-direction: column; gap: 2px; }
+.qz-check em { font-style: normal; font-size: 13px; color: var(--muted); }
+.qz-sponsor-box { display: flex; flex-direction: column; gap: 10px; border: 1px solid var(--line); border-radius: 12px; padding: 12px; background: var(--shell); }
+
 /* key notice */
 .qz-notice { border-radius: 10px; padding: 10px 12px; font-size: 13.5px; line-height: 1.45; }
 .qz-notice.warn { background: var(--warn-bg); color: #5c3c00; border: 1px solid #f0d08a; }

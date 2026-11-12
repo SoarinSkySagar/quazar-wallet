@@ -19,9 +19,20 @@
 //     The signature entry must be ARBITRARY (scheme 0), signed over the canonical sig hash
 //     (empty msg) and exactly 6,512 bytes; it is checked with the C12 verifier against
 //     TXPARAM(SIG_HASH), then APPROVE(frame's allowed scope).
+//     Gas sponsorship (EIP-8141 canonical paymaster shape [only_verify, pay]): in a
+//     payment-only VERIFY frame (allowed scope APPROVE_PAYMENT = 1: this account pays for
+//     someone else's transaction) no signature is checked. Instead this account must have
+//     recorded the sig hash beforehand, with a C12-signed tx calling recordSponsor(sigHash) on
+//     the SENDER's account (the validation prefix may only read tx.sender's storage), and the
+//     pay frame asks the sender's account sponsoredBy(sigHash, this). ~10k gas, so a C12
+//     sender + sponsor fit a 300k verify budget.
 //   publicKey() -> (bytes32 pkSeed, bytes32 pkRoot)
 //   verifier()  -> address
 //   rotateKey(bytes32 pkSeed, bytes32 pkRoot)   only from the account itself (SENDER frame)
+//   recordSponsor(bytes32 sigHash)               any caller: "I (msg.sender) pay the gas of this
+//       account's frame tx with that sig hash" (each caller writes only its own entry; the sig
+//       hash binds nonce, calls, fees and the pay frame, so it covers exactly one transaction)
+//   sponsoredBy(bytes32 sigHash, address sponsor) -> bool
 //   isValidSignature(bytes32 hash, bytes sig)    ERC-1271: C12 signature over
 //       keccak256(0x19 0x51 | chainid (32) | address(this) (20) | hash)
 //     (domain-separated from transaction sig hashes, bound to this account and chain;
@@ -59,6 +70,17 @@ object "QuazarAccount" {
                 }
                 let si := 0
                 if calldatasize() { si := calldataload(0) }
+                let scope := verbatim_2i_1o(hex"b3", fi, 0x06)        // FRAMEPARAM_ALLOWED_SCOPE
+                if eq(scope, 1) {                                     // pay frame: recorded at the sender
+                    let sender := verbatim_1i_1o(hex"b0", 0x02)       // TXPARAM_SENDER
+                    mstore(0x00, shl(224, 0x03582670))                // sponsoredBy(bytes32,address)
+                    mstore(0x04, verbatim_1i_1o(hex"b0", 0x08))       // TXPARAM_SIG_HASH
+                    mstore(0x24, address())
+                    if iszero(staticcall(gas(), sender, 0x00, 0x44, 0x00, 0x20)) { revert(0, 0) }
+                    if iszero(and(eq(returndatasize(), 0x20), eq(mload(0x00), 1))) { revert(0, 0) }
+                    verbatim_3i_0o(hex"aa", 0, 0, 1)                  // APPROVE(payment)
+                    stop()
+                }
                 if iszero(lt(si, verbatim_1i_1o(hex"b0", 0x0b))) { revert(0, 0) } // SIGNATURE_COUNT
                 if verbatim_2i_1o(hex"b4", si, 0x01) { revert(0, 0) }              // scheme != ARBITRARY
                 if verbatim_2i_1o(hex"b4", si, 0x02) { revert(0, 0) }              // explicit msg: not ours
@@ -78,7 +100,6 @@ object "QuazarAccount" {
                 }
                 if iszero(and(eq(returndatasize(), 0x20), eq(mload(0), 1))) { revert(0, 0) }
 
-                let scope := verbatim_2i_1o(hex"b3", fi, 0x06)        // FRAMEPARAM_ALLOWED_SCOPE
                 verbatim_3i_0o(hex"aa", 0, 0, scope)                  // APPROVE(offset, length, scope)
                 stop()
             }
@@ -105,6 +126,21 @@ object "QuazarAccount" {
                 sstore(0, or(seed, shr(128, root)))
                 log3(0, 0, 0xfd183d4c203ab892b8e846399280cb7c663e815d951950a167386a86af9fbe54, seed, root)
                 stop()
+            }
+            case 0x37f513d7 { // recordSponsor(bytes32 sigHash): the caller sponsors that tx
+                mstore(0x00, calldataload(4))
+                mstore(0x20, caller())
+                mstore(0x40, 0xf1387b0fef5d99326a7bd9a916c1a100f8d79a0496a0651420b7c67a76e7c900) // keccak("quazar.sponsorship")
+                sstore(keccak256(0x00, 0x60), 1)
+                log3(0, 0, 0xd5060de024c96ee0a03c189e3ea56689c55af84a75e0e59604cbdd4f7a0433c0, calldataload(4), caller())
+                stop()
+            }
+            case 0x03582670 { // sponsoredBy(bytes32 sigHash, address sponsor) -> bool
+                mstore(0x00, calldataload(4))
+                mstore(0x20, and(calldataload(0x24), 0xffffffffffffffffffffffffffffffffffffffff))
+                mstore(0x40, 0xf1387b0fef5d99326a7bd9a916c1a100f8d79a0496a0651420b7c67a76e7c900)
+                mstore(0x00, sload(keccak256(0x00, 0x60)))
+                return(0, 0x20)
             }
             case 0x1626ba7e { // isValidSignature(bytes32 hash, bytes sig)
                 let off := add(4, calldataload(0x24))

@@ -27,6 +27,8 @@ export interface FrameTx {
   frames: Frame[];
   maxFee: bigint;
   maxPriority: bigint;
+  /** C12 (ARBITRARY) signature entries: 1, or 2 with a gas sponsor (sender = 0, sponsor = 1). */
+  sigCount?: number;
 }
 
 /** RLP integer: minimal big-endian bytes, empty for zero. */
@@ -38,8 +40,7 @@ export function intHex(n: bigint | number): Hex {
   return `0x${h}`;
 }
 
-function encode(tx: FrameTx, signature: Hex | number): Hex {
-  const sig: Hex = typeof signature === "number" ? intHex(signature) : signature;
+function encode(tx: FrameTx, signatures: (Hex | number)[]): Hex {
   const body = toRlp([
     intHex(tx.chainId),
     [], // nonce_keys: empty = account nonce
@@ -53,7 +54,7 @@ function encode(tx: FrameTx, signature: Hex | number): Hex {
       intHex(f.value),
       f.data,
     ]),
-    [[intHex(SCHEME.ARBITRARY), "0x", "0x", sig]],
+    signatures.map((sig): Hex[] => [intHex(SCHEME.ARBITRARY), "0x", "0x", typeof sig === "number" ? intHex(sig) : sig]),
     [intHex(tx.maxFee), intHex(tx.maxPriority)],
     [],
   ]);
@@ -63,15 +64,18 @@ function encode(tx: FrameTx, signature: Hex | number): Hex {
 /** The bytes the sig hash covers (C12 signature elided to its length): what the device
  *  hashes and decodes itself. */
 export function sigHashPreimage(tx: FrameTx): Hex {
-  return encode(tx, C12_SIG_LEN);
+  return encode(tx, Array(tx.sigCount ?? 1).fill(C12_SIG_LEN));
 }
 
 export function sigHash(tx: FrameTx): Hex {
   return keccak256(sigHashPreimage(tx));
 }
 
-/** Signed transaction, ready for eth_sendRawTransaction. */
-export function encodeSigned(tx: FrameTx, signature: Hex): Hex {
-  if ((signature.length - 2) / 2 !== C12_SIG_LEN) throw new Error("C12 signature must be 6,512 bytes");
-  return encode(tx, signature);
+/** Signed transaction, ready for eth_sendRawTransaction: one C12 signature, or the sender's
+ *  and the sponsor's for a sponsored tx. */
+export function encodeSigned(tx: FrameTx, signature: Hex | Hex[]): Hex {
+  const sigs = Array.isArray(signature) ? signature : [signature];
+  if (sigs.length !== (tx.sigCount ?? 1)) throw new Error(`expected ${tx.sigCount ?? 1} signatures`);
+  for (const s of sigs) if ((s.length - 2) / 2 !== C12_SIG_LEN) throw new Error("C12 signature must be 6,512 bytes");
+  return encode(tx, sigs);
 }

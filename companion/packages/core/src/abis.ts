@@ -8,6 +8,8 @@ export const accountFactoryAbi = parseAbi([
 export const accountAbi = parseAbi([
   "function publicKey() view returns (bytes32 pkSeed, bytes32 pkRoot)",
   "function rotateKey(bytes32 pkSeed, bytes32 pkRoot)",
+  "function recordSponsor(bytes32 sigHash)",
+  "function sponsoredBy(bytes32 sigHash, address sponsor) view returns (bool)",
   "function isValidSignature(bytes32 hash, bytes sig) view returns (bytes4)",
 ]);
 

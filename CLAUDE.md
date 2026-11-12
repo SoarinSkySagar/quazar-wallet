@@ -82,6 +82,13 @@ genesis, chain ID 3151908, RPC/explorer URLs via `./devnet.sh info`, funded acco
   generation, only to this device's own next key; last 16 signatures per key reserved for it
   (`keypolicy.rs`). The companion finds the current generation by matching the account's
   on-chain `publicKey()` to the device's keys. PROG approves an approval screen (`prog.rs`).
+- Gas sponsorship: sponsored tx prefix = [VERIFY flags 2 sender 250k, VERIFY flags 1 sponsor
+  40k]; the sponsor's account pays if `sender.sponsoredBy(sigHash, sponsor)`, set beforehand by
+  the sponsor's C12 tx calling `recordSponsor(sigHash)` on the sender (EIP-8141: the validation
+  prefix may SLOAD only tx.sender storage; reading the sponsor's own storage fails with
+  `StorageReadNonSender`). `--mempool.max-verify-gas` caps the SUM of all VERIFY frames.
+  Device: SIGN_SPONSOR (0x08). ethrex drops a frame tx whose sender's state changed in the block
+  being built: the wallet re-sends in the next block.
 - usb-bao1x drops HID reports written before the host read the previous one (5 ms poll):
   replies are paced at 8 ms/report.
 - Keccak backends measured: CPU 70 us, combohash engine 81 us, BIO core 492 us per permutation;

@@ -19,6 +19,26 @@ pub const RESERVE: u32 = 16;
 /// `rotateKey(bytes32,bytes32)`
 pub const ROTATE_KEY: [u8; 4] = [0xb0, 0x8a, 0x90, 0x66];
 
+/// `recordSponsor(bytes32)`: a sponsor's approval, recorded on the sponsored tx's sender
+/// account (the validation prefix may only read the sender's storage). Only signed through
+/// SIGN_SPONSOR, which shows what it pays for.
+pub const RECORD_SPONSOR: [u8; 4] = [0x37, 0xf5, 0x13, 0xd7];
+
+/// The sig hash a sponsor-approval tx approves: its only call is `recordSponsor(h)` on the
+/// account `sender` (whose tx is being sponsored), carrying no value.
+pub fn approval_target(calls: &[&Frame], sender: [u8; 20]) -> Option<[u8; 32]> {
+    let [f] = calls else { return None };
+    if f.target != Some(sender) || f.selector != Some(RECORD_SPONSOR) || f.data_len != 36 || f.value != 0 {
+        return None;
+    }
+    Some(f.head[4..36].try_into().unwrap())
+}
+
+/// Does any call approve a sponsorship (to be refused outside SIGN_SPONSOR)?
+pub fn approves_sponsorship(calls: &[&Frame]) -> bool {
+    calls.iter().any(|f| f.selector == Some(RECORD_SPONSOR))
+}
+
 /// The new key of a `rotateKey` call on the sender itself (the tx's only call), if it is one.
 pub fn rotation_target(tx: &FrameTx, calls: &[&Frame]) -> Option<([u8; 32], [u8; 32])> {
     let [f] = calls else { return None };
@@ -70,6 +90,20 @@ mod tests {
         assert_eq!(rotation_target(&tx(me), &[&other]), None, "rotateKey on another contract");
         let paid = frame(me, data, 1);
         assert_eq!(rotation_target(&tx(me), &[&paid]), None, "carries value");
+    }
+
+    #[test]
+    fn sponsorship_approval_only_on_the_sponsored_sender() {
+        let sender = [7u8; 20];
+        let mut data = RECORD_SPONSOR.to_vec();
+        data.extend([5u8; 32]);
+        let f = frame(sender, data.clone(), 0);
+        assert_eq!(approval_target(&[&f], sender), Some([5; 32]));
+        assert!(approves_sponsorship(&[&f]));
+        let other = frame([9; 20], data.clone(), 0);
+        assert_eq!(approval_target(&[&other], sender), None, "recorded on another account");
+        assert!(approves_sponsorship(&[&other]), "still refused through plain SIGN_TX");
+        assert_eq!(approval_target(&[&frame(sender, data, 1)], sender), None, "carries value");
     }
 
     #[test]
