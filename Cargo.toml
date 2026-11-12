@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["crates/c12", "crates/c12-cli", "crates/signer"]
+# The Xous app is its own workspace (built for riscv32imac-unknown-xous-elf / dabao-emu).
+exclude = ["firmware"]
 
 [profile.test]
 opt-level = 3

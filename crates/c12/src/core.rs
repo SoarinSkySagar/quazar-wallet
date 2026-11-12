@@ -4,7 +4,7 @@
 //! on-chain verifier's `bytes32` / `N_MASK` convention.
 
 use crate::adrs::{self, adrs};
-use crate::hash::{Keccak256, Permutation};
+use crate::hash::{single_block_state, Keccak256, Permutation};
 use crate::params::*;
 
 pub type Node = [u8; N];
@@ -119,6 +119,16 @@ impl<P: Permutation> Ctx<P> {
         trunc(h.finalize())
     }
 
+    /// Two independent single-block keccak256 hashes, truncated to 16 bytes, through
+    /// `Permutation::permute2` (concurrent on a backend with two compute units).
+    pub fn hash2(&mut self, a: &[u8], b: &[u8]) -> (Node, Node) {
+        let mut sa = single_block_state(a);
+        let mut sb = single_block_state(b);
+        self.perm.permute2(&mut sa, &mut sb);
+        self.hashes += 2;
+        (first16(&sa), first16(&sb))
+    }
+
     /// Run `steps` WOTS+ chain steps starting at position `start`.
     #[allow(clippy::too_many_arguments)]
     pub fn chain(
@@ -156,6 +166,58 @@ impl<P: Permutation> Ctx<P> {
         }
         node
     }
+}
+
+#[inline]
+fn first16(s: &[u64; 25]) -> Node {
+    let mut n = [0u8; N];
+    n[..8].copy_from_slice(&s[0].to_le_bytes());
+    n[8..].copy_from_slice(&s[1].to_le_bytes());
+    n
+}
+
+// Single-block message builders: the exact byte strings `f`, `h`, `wots_secret` and
+// `fors_secret` hash, for the paired path (`Ctx::hash2`).
+
+/// F input: seed32 | adrs32 | m32 (96 bytes).
+pub fn f_msg(seed: &Node, a: &[u8; 32], m: &Node) -> [u8; 96] {
+    let mut b = [0u8; 96];
+    b[..N].copy_from_slice(seed);
+    b[32..64].copy_from_slice(a);
+    b[64..64 + N].copy_from_slice(m);
+    b
+}
+
+/// H input: seed32 | adrs32 | l32 | r32 (128 bytes).
+pub fn h_msg(seed: &Node, a: &[u8; 32], l: &Node, r: &Node) -> [u8; 128] {
+    let mut b = [0u8; 128];
+    b[..N].copy_from_slice(seed);
+    b[32..64].copy_from_slice(a);
+    b[64..64 + N].copy_from_slice(l);
+    b[96..96 + N].copy_from_slice(r);
+    b
+}
+
+/// WOTS+ secret input: sk_seed32 | "spx_wots" | layer4 | tree8 | kp4 | chain4 (60 bytes).
+pub fn wots_secret_msg(sk_seed: &Node, layer: u32, tree: u64, kp: u32, chain: u32) -> [u8; 60] {
+    let mut b = [0u8; 60];
+    b[..N].copy_from_slice(sk_seed);
+    b[32..40].copy_from_slice(b"spx_wots");
+    b[40..44].copy_from_slice(&layer.to_be_bytes());
+    b[44..52].copy_from_slice(&tree.to_be_bytes());
+    b[52..56].copy_from_slice(&kp.to_be_bytes());
+    b[56..60].copy_from_slice(&chain.to_be_bytes());
+    b
+}
+
+/// FORS secret input: sk_seed32 | "spx_fors" | t4 | j4 (48 bytes).
+pub fn fors_secret_msg(sk_seed: &Node, t: u32, j: u32) -> [u8; 48] {
+    let mut b = [0u8; 48];
+    b[..N].copy_from_slice(sk_seed);
+    b[32..40].copy_from_slice(b"spx_fors");
+    b[40..44].copy_from_slice(&t.to_be_bytes());
+    b[44..48].copy_from_slice(&j.to_be_bytes());
+    b
 }
 
 /// WOTS+ digits for a 16-byte node: 42 base-8 digits LSB-first from the node read as a

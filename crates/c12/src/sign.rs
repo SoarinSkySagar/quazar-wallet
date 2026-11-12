@@ -1,7 +1,7 @@
 //! Key generation and signing.
 
 use crate::adrs::{self, adrs};
-use crate::core::{fors_adrs, indices, wots_digits, xmss_adrs, Ctx, Node};
+use crate::core::{f_msg, fors_adrs, fors_secret_msg, h_msg, indices, wots_digits, wots_secret_msg, xmss_adrs, Ctx, Node};
 use crate::hash::Permutation;
 use crate::params::*;
 use crate::{Error, SecretKey, SignInfo};
@@ -31,18 +31,45 @@ pub(crate) fn xmss<P: Permutation>(
 
     for kp in 0..(1u32 << HP) {
         let mut tops = [[0u8; N]; L];
-        for (i, top) in tops.iter_mut().enumerate() {
-            let mut sk = ctx.wots_secret(sk_seed, layer, tree, kp, i as u32);
-            *top = match sign {
-                Some((leaf, digits)) if leaf == kp => {
+        match sign {
+            // The signing leaf: chains stop at the message digits (sequential; 1 leaf of 16).
+            Some((leaf, digits)) if leaf == kp => {
+                for (i, top) in tops.iter_mut().enumerate() {
+                    let mut sk = ctx.wots_secret(sk_seed, layer, tree, kp, i as u32);
                     let d = digits[i];
                     let s = ctx.chain(pk_seed, layer, tree, kp, i as u32, 0, d, sk);
                     sigma[i] = s;
-                    ctx.chain(pk_seed, layer, tree, kp, i as u32, d, (W as u32 - 1) - d, s)
+                    *top = ctx.chain(pk_seed, layer, tree, kp, i as u32, d, (W as u32 - 1) - d, s);
+                    sk.zeroize();
                 }
-                _ => ctx.chain(pk_seed, layer, tree, kp, i as u32, 0, W as u32 - 1, sk),
-            };
-            sk.zeroize();
+            }
+            // Every other leaf: full chains, two at a time (Permutation::permute2).
+            _ => {
+                let mut i = 0;
+                while i + 1 < L {
+                    let (c0, c1) = (i as u32, i as u32 + 1);
+                    let (mut v0, mut v1) = ctx.hash2(
+                        &wots_secret_msg(sk_seed, layer, tree, kp, c0),
+                        &wots_secret_msg(sk_seed, layer, tree, kp, c1),
+                    );
+                    for step in 0..(W as u32 - 1) {
+                        let a0 = adrs(layer, tree, adrs::WOTS_HASH, kp, c0, step, 0);
+                        let a1 = adrs(layer, tree, adrs::WOTS_HASH, kp, c1, step, 0);
+                        let (n0, n1) = ctx.hash2(&f_msg(pk_seed, &a0, &v0), &f_msg(pk_seed, &a1, &v1));
+                        v0.zeroize();
+                        v1.zeroize();
+                        (v0, v1) = (n0, n1);
+                    }
+                    tops[i] = v0;
+                    tops[i + 1] = v1;
+                    i += 2;
+                }
+                if i < L {
+                    let mut sk = ctx.wots_secret(sk_seed, layer, tree, kp, i as u32);
+                    tops[i] = ctx.chain(pk_seed, layer, tree, kp, i as u32, 0, W as u32 - 1, sk);
+                    sk.zeroize();
+                }
+            }
         }
         let pk_adrs = adrs(layer, tree, adrs::WOTS_PK, kp, 0, 0, 0);
         nodes[kp as usize] = ctx.t(pk_seed, &pk_adrs, &tops);
@@ -54,14 +81,37 @@ pub(crate) fn xmss<P: Permutation>(
     let node_adrs = xmss_adrs(layer, tree);
     for (h, a) in auth.iter_mut().enumerate() {
         *a = nodes[idx ^ 1];
-        for p in 0..len / 2 {
-            let ad = node_adrs(h as u32 + 1, p as u32);
-            nodes[p] = ctx.h(pk_seed, &ad, &nodes[2 * p], &nodes[2 * p + 1]);
-        }
+        merkle_level(ctx, pk_seed, &mut nodes, len, |p| node_adrs(h as u32 + 1, p as u32));
         len /= 2;
         idx >>= 1;
     }
     XmssOut { root: nodes[0], auth, sigma }
+}
+
+/// Replace `nodes[..len]` by its parent level `nodes[..len/2]`, hashing two parents per
+/// `hash2` call. In place: parents p, p+1 read children 2p..2p+3 before either is written.
+fn merkle_level<P: Permutation>(
+    ctx: &mut Ctx<P>,
+    pk_seed: &Node,
+    nodes: &mut [Node],
+    len: usize,
+    node_adrs: impl Fn(usize) -> [u8; 32],
+) {
+    let parents = len / 2;
+    let mut p = 0;
+    while p + 1 < parents {
+        let (a0, a1) = (node_adrs(p), node_adrs(p + 1));
+        let (n0, n1) = ctx.hash2(
+            &h_msg(pk_seed, &a0, &nodes[2 * p], &nodes[2 * p + 1]),
+            &h_msg(pk_seed, &a1, &nodes[2 * p + 2], &nodes[2 * p + 3]),
+        );
+        nodes[p] = n0;
+        nodes[p + 1] = n1;
+        p += 2;
+    }
+    if p < parents {
+        nodes[p] = ctx.h(pk_seed, &node_adrs(p), &nodes[2 * p], &nodes[2 * p + 1]);
+    }
 }
 
 /// Public-key root: the single XMSS tree at the top layer.
@@ -141,13 +191,23 @@ pub fn sign_unchecked<P: Permutation>(
         let node_adrs = fors_adrs(ix.tree, ix.leaf, t32);
         let mut nodes = [[0u8; N]; 1 << A];
         let mut revealed = [0u8; N];
-        for j in 0..(1u32 << A) {
-            let mut s = ctx.fors_secret(&sk.sk_seed, t32, j);
+        // leaves two at a time: secrets, then F of each
+        for j in (0..(1u32 << A)).step_by(2) {
+            let (mut s0, mut s1) =
+                ctx.hash2(&fors_secret_msg(&sk.sk_seed, t32, j), &fors_secret_msg(&sk.sk_seed, t32, j + 1));
             if j == ix.md[t] {
-                revealed = s;
+                revealed = s0;
+            } else if j + 1 == ix.md[t] {
+                revealed = s1;
             }
-            nodes[j as usize] = ctx.f(&sk.pk_seed, &node_adrs(0, j), &s);
-            s.zeroize();
+            let (l0, l1) = ctx.hash2(
+                &f_msg(&sk.pk_seed, &node_adrs(0, j), &s0),
+                &f_msg(&sk.pk_seed, &node_adrs(0, j + 1), &s1),
+            );
+            nodes[j as usize] = l0;
+            nodes[j as usize + 1] = l1;
+            s0.zeroize();
+            s1.zeroize();
         }
         let base = FORS_OFFSET + t * FORS_TREE_LEN;
         out[base..base + N].copy_from_slice(&revealed);
@@ -157,9 +217,7 @@ pub fn sign_unchecked<P: Permutation>(
         for h in 0..A {
             let o = base + N + h * N;
             out[o..o + N].copy_from_slice(&nodes[idx ^ 1]);
-            for p in 0..len / 2 {
-                nodes[p] = ctx.h(&sk.pk_seed, &node_adrs(h as u32 + 1, p as u32), &nodes[2 * p], &nodes[2 * p + 1]);
-            }
+            merkle_level(ctx, &sk.pk_seed, &mut nodes, len, |p| node_adrs(h as u32 + 1, p as u32));
             len /= 2;
             idx >>= 1;
         }

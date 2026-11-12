@@ -1,0 +1,185 @@
+//! Wire protocol between the host and the Quazar app.
+//!
+//! Frame (both directions): `length (u32 BE) || body`, `body = MSG_TYPE (0x51 'Q') || ...`.
+//! The length counts the body. Over USB HID the frame is cut into 64-byte reports (the last
+//! one zero-padded); over the emulator's TCP socket it is sent as is.
+//!
+//! Request body:  `0x51 || command (u8) || payload`
+//! Response body: `0x51 || status (u8) || payload`   (status 0 = ok, else an error code and a
+//!                                                     UTF-8 message as payload)
+//!
+//! | cmd  | name           | request payload                   | response payload |
+//! |------|----------------|-----------------------------------|------------------|
+//! | 0x01 | GET_VERSION    | -                                 | UTF-8 version, e.g. `quazar 0.1.0 (test seed)` |
+//! | 0x02 | GET_PUBLIC_KEY | account u32, generation u32       | pkSeed (32) or pkRoot (32), as the account contract's bytes32 words |
+//! | 0x03 | SIGN_TEST      | account u32, generation u32, hash (32) | counter u32, verify_hashes u32, sign_ms u32, signature (6,512) |
+//! | 0x04 | GET_STATUS     | account u32, generation u32       | used u32, remaining u32, rotate_recommended u8 |
+//! | 0x05 | GET_INFO       | -                                 | UTF-8: seed origin, counter storage, budget, engine |
+//! | 0x10 | KECCAK_PROBE   | opt3 u32, 50 x u32 (LE) segment words | 64 x u32 (LE) HOUT words after one engine run |
+//! | 0x11 | KECCAK_BENCH   | engine u8 (0 software, 1 hardware), count u32 | micros u32, matches_software u8 |
+//!
+//! | 0x20 | RESULT         | -                                 | the pending job's response, or PENDING again |
+//!
+//! SIGN_TEST takes an optional trailing `engine u8`: 0 software Keccak on the CPU, 1 the
+//! combohash engine, 2 the engine and the CPU in parallel (paired hashes).
+//!
+//! Long jobs: requests run on a worker thread. If the answer isn't ready within ~200 ms the
+//! device replies status PENDING (7) with `job u8, keccak_permutations u32, elapsed_ms u32`;
+//! the host then polls RESULT until it gets the real response. A new command while a job
+//! runs is refused with BUSY (8) and the same progress payload. Jobs: 1 public key,
+//! 2 sign, 3 status, 4 keccak probe, 5 keccak bench, 6 boot key derivation.
+//!
+//! All integers big-endian. SIGN_TEST is a development command: it signs a host-chosen
+//! 32-byte value as a frame-tx sig hash with no approval (approval comes with M3).
+
+pub const MSG_TYPE: u8 = 0x51;
+/// Largest accepted body.
+pub const MAX_LEN: usize = 16 * 1024;
+
+pub const CMD_GET_VERSION: u8 = 0x01;
+pub const CMD_GET_PUBLIC_KEY: u8 = 0x02;
+pub const CMD_SIGN_TEST: u8 = 0x03;
+pub const CMD_GET_STATUS: u8 = 0x04;
+pub const CMD_GET_INFO: u8 = 0x05;
+pub const CMD_KECCAK_PROBE: u8 = 0x10;
+pub const CMD_KECCAK_BENCH: u8 = 0x11;
+pub const CMD_RESULT: u8 = 0x20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Status {
+    Ok = 0,
+    BadRequest = 1,
+    UnknownCommand = 2,
+    BudgetExhausted = 3,
+    SigningFailed = 4,
+    StoreFailed = 5,
+    NoHardware = 6,
+    Pending = 7,
+    Busy = 8,
+}
+
+pub fn frame(body: &[u8]) -> Vec<u8> {
+    let mut f = Vec::with_capacity(4 + body.len());
+    f.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    f.extend_from_slice(body);
+    f
+}
+
+pub fn response(status: Status, payload: &[u8]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(2 + payload.len());
+    b.push(MSG_TYPE);
+    b.push(status as u8);
+    b.extend_from_slice(payload);
+    frame(&b)
+}
+
+pub fn error(status: Status, msg: &str) -> Vec<u8> {
+    response(status, msg.as_bytes())
+}
+
+/// Body length from a 4-byte prefix; `None` if 0 or above [`MAX_LEN`].
+pub fn body_len(prefix: [u8; 4]) -> Option<usize> {
+    match u32::from_be_bytes(prefix) as usize {
+        0 => None,
+        n if n > MAX_LEN => None,
+        n => Some(n),
+    }
+}
+
+/// Cut a frame into 64-byte HID reports (last one zero-padded).
+#[cfg_attr(not(target_os = "xous"), allow(dead_code))]
+pub fn to_reports(frame: &[u8]) -> Vec<[u8; 64]> {
+    frame
+        .chunks(64)
+        .map(|c| {
+            let mut r = [0u8; 64];
+            r[..c.len()].copy_from_slice(c);
+            r
+        })
+        .collect()
+}
+
+/// Reassembles a frame from 64-byte HID reports.
+#[cfg_attr(not(target_os = "xous"), allow(dead_code))]
+#[derive(Default)]
+pub struct Reassembler {
+    buf: Vec<u8>,
+    need: Option<usize>,
+}
+
+#[cfg_attr(not(target_os = "xous"), allow(dead_code))]
+pub enum Assembled {
+    Pending,
+    Body(Vec<u8>),
+    /// Bad length prefix: the transfer can't be delimited; start over with the next report.
+    Invalid,
+}
+
+#[cfg_attr(not(target_os = "xous"), allow(dead_code))]
+impl Reassembler {
+    pub fn push(&mut self, report: &[u8; 64]) -> Assembled {
+        self.buf.extend_from_slice(report);
+        if self.need.is_none() {
+            match body_len([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) {
+                Some(n) => self.need = Some(n),
+                None => {
+                    self.buf.clear();
+                    return Assembled::Invalid;
+                }
+            }
+        }
+        let n = self.need.unwrap();
+        if self.buf.len() < 4 + n {
+            return Assembled::Pending;
+        }
+        let body = self.buf[4..4 + n].to_vec();
+        self.buf.clear();
+        self.need = None;
+        Assembled::Body(body)
+    }
+}
+
+/// `account u32 || generation u32` at the start of a payload.
+pub fn key_path(p: &[u8]) -> Option<(u32, u32)> {
+    if p.len() < 8 {
+        return None;
+    }
+    Some((u32::from_be_bytes(p[0..4].try_into().ok()?), u32::from_be_bytes(p[4..8].try_into().ok()?)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_round_trip() {
+        let body: Vec<u8> = (0..6600u32).map(|i| i as u8).collect();
+        let f = frame(&body);
+        let mut r = Reassembler::default();
+        let reports = to_reports(&f);
+        assert_eq!(reports.len(), (f.len() + 63) / 64);
+        let mut out = None;
+        for (i, rep) in reports.iter().enumerate() {
+            match r.push(rep) {
+                Assembled::Pending => assert!(i + 1 < reports.len()),
+                Assembled::Body(b) => out = Some(b),
+                Assembled::Invalid => panic!("invalid"),
+            }
+        }
+        assert_eq!(out.unwrap(), body);
+    }
+
+    #[test]
+    fn rejects_bad_lengths() {
+        assert_eq!(body_len([0, 0, 0, 0]), None);
+        assert_eq!(body_len((MAX_LEN as u32 + 1).to_be_bytes()), None);
+        assert_eq!(body_len(2u32.to_be_bytes()), Some(2));
+    }
+
+    #[test]
+    fn key_path_parsing() {
+        assert_eq!(key_path(&[0, 0, 0, 1, 0, 0, 0, 2]), Some((1, 2)));
+        assert_eq!(key_path(&[0, 0, 0]), None);
+    }
+}

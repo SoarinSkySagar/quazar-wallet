@@ -9,6 +9,28 @@
 /// of the state, little-endian, as in FIPS 202).
 pub trait Permutation {
     fn permute(&mut self, state: &mut [u64; 25]);
+
+    /// Permute two independent states. The default runs them one after the other; a backend
+    /// with a second compute unit (e.g. the Baochip-1x combohash engine next to the CPU) can
+    /// run them concurrently. Results must equal two `permute` calls.
+    fn permute2(&mut self, a: &mut [u64; 25], b: &mut [u64; 25]) {
+        self.permute(a);
+        self.permute(b);
+    }
+}
+
+/// keccak256 state after absorbing a message that fits in one block (`len < RATE`),
+/// padding included: ready for a single permutation.
+#[inline]
+pub fn single_block_state(msg: &[u8]) -> [u64; 25] {
+    debug_assert!(msg.len() < RATE);
+    let mut s = [0u64; 25];
+    for (i, &b) in msg.iter().enumerate() {
+        s[i / 8] ^= (b as u64) << ((i % 8) * 8);
+    }
+    s[msg.len() / 8] ^= 1u64 << ((msg.len() % 8) * 8);
+    s[(RATE - 1) / 8] ^= 0x80u64 << (((RATE - 1) % 8) * 8);
+    s
 }
 
 /// Portable software permutation (RustCrypto `keccak`).

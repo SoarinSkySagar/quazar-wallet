@@ -118,11 +118,17 @@ Each milestone ends with something demoable. Board-only steps are marked (board)
       pattern) and is for devnet test keys only. PROG still approves in this mode.
 
 ### M4 Firmware on the Dabao (board)
-- [ ] Xous app skeleton for `dabao` (`cargo xtask dabao <app>` in xous-core), serial console
-- [ ] Keccak engine driver (combohash func 6 = raw Keccak-f[1600], 200 B state in/out);
-      first validate with a Verilator sim of `hashcore_sha3.sv` (Docker), then on the board
-      against keccak256 KATs; benchmark vs software keccak on the VexRiscv
-- [ ] TRNG seed generation, key storage, one-way counters (PIN tries, signatures)
+- [x] Xous app `firmware/dabao-app-quazar` (dev: test seed, RAM counter), USB HID + emulator,
+      live job progress; C12 signs on the chip and verifies (6.1 s software Keccak)
+- [x] Combohash engine as Keccak-f[1600] (layout found on silicon) and **engine + CPU parallel
+      hashing**: 4.2 s per hardened signature (1.46× over CPU only)
+- [ ] Paced HID replies work around usb-bao1x dropping unread reports; fix upstream (retry)
+- [x] Keccak engine driver (combohash func 6), validated on the board, benchmarked (81 µs vs
+      70 µs software per permutation; the win is overlap with the CPU)
+- [x] TRNG seed on first boot in keystore slots 300/301; per-key hardware one-way counters
+      (200 + account*8 + generation), incremented before each signature; budget 8,192/key
+      (counter lines endure ~10k increments)
+- [ ] Seed backup/restore (needs a screen to show the 24 words) and PIN retry counter
 - [ ] PROG-button confirmation; signing time on hardware
 - [ ] Real display: small SPI/I2C OLED (SSD1306-class) on Dabao GPIO; replaces the `virtual-ui`
       backend (which then stays dev-only)
@@ -134,7 +140,11 @@ Approval rules (same for virtual and physical buttons):
 - Reject: single press; the device answers `Rejected`, nothing is signed.
 - Timeout (e.g. 60 s with no press) = Reject.
 - Only one request is pending at a time; a new request while one is shown is refused.
-- [ ] BIO cores for parallel hashing (stretch)
+- [x] BIO core Keccak worker (`firmware/bio-keccak`, C via the Zig BIO toolchain): correct,
+      492 us/permutation, ~7x slower than the CPU, so not a hashing speed-up
+- [ ] Better BIO uses: (a) independent verify-after-sign on a physically separate core (fault
+      detection: the second check runs on different silicon), (b) buttons / OLED I/O,
+      (c) glitch/timing monitor
 
 ### M5 Companion app
 - [ ] Accounts, balances, history, address book, network config (devnet chain 3151908)

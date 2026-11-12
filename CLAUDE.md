@@ -58,6 +58,26 @@ genesis, chain ID 3151908, RPC/explorer URLs via `./devnet.sh info`, funded acco
 - Message digest (ERC-1271): `keccak256(0x19 0x51 | chainId(32) | account(20) | hash)`, built
   identically in `quazar_signer::digest` and `QuazarAccount.yul`.
 
+## Firmware (firmware/dabao-app-quazar)
+
+- Build: `./build.sh emu` (host binary for `cargo xtask dabao-emu`) or `./build.sh device`
+  (riscv binary + loader/xous/apps.uf2 in xous-core's target dir, replacing the burner images).
+- Flash: board in bootloader (`1d50:6196`, `BAOCHIP` mounted) -> copy the 3 uf2 + `sync`; start
+  it with PROG or by writing `boot\r\n` to `/dev/ttyACM0` (1,000,000 baud). App = `1d50:6197`.
+- Client: `tools/quazar_client.py [--hid] info|pubkey|status|sign-test|compare|keccak-bench`
+  (hidraw backend; venv `~/dabao-venv`).
+- On-chip state: seed (TRNG) in keystore app slots 300/301; one-way counter per key at
+  200 + account*8 + generation (each line ~10k increments; budget 8,192/key). Every device
+  signature permanently advances a counter.
+- usb-bao1x drops HID reports written before the host read the previous one (5 ms poll):
+  replies are paced at 8 ms/report.
+- Keccak backends measured: CPU 70 us, combohash engine 81 us, BIO core 492 us per permutation;
+  hardened signature 6.1 s (CPU), 4.16 s (engine + CPU pairs), 38 s (BIO). Engine layout: no
+  OPT3 swap, lane high half first.
+- BIO C code: `firmware/bio-keccak` (Zig 0.15.2 + clang2rustasm.py, copied from xous-core).
+  The translator drops byte tables and `symbol+offset` addresses: use u32 tables and opaque pointers.
+- Stop processes by exact PID / process group only, never broad `pkill -f` patterns.
+
 ## Rules
 
 - `crates/c12` (and future device crates) stay `no_std`, no heap, `#![forbid(unsafe_code)]`

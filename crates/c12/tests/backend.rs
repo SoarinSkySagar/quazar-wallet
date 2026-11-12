@@ -162,3 +162,37 @@ fn single_pass_leaks_valid_but_faulty_signatures() {
     }
     assert!(leaked > 0, "expected the single-pass signer to leak a faulty valid signature");
 }
+
+/// A two-unit backend that runs the pair in the opposite order and counts pairs, like the
+/// Baochip CPU + combohash engine: signatures must not depend on how pairs are scheduled.
+struct PairedReversed {
+    pairs: u64,
+    singles: u64,
+}
+
+impl Permutation for PairedReversed {
+    fn permute(&mut self, s: &mut [u64; 25]) {
+        self.singles += 1;
+        keccak::f1600(s);
+    }
+    fn permute2(&mut self, a: &mut [u64; 25], b: &mut [u64; 25]) {
+        self.pairs += 1;
+        keccak::f1600(b);
+        keccak::f1600(a);
+    }
+}
+
+#[test]
+fn paired_backend_gives_identical_signatures_and_mostly_pairs() {
+    let mut c = Ctx::new(PairedReversed { pairs: 0, singles: 0 });
+    let sk = SecretKey::from_master(&mut c, &[7u8; 32]);
+    c.perm.pairs = 0;
+    c.perm.singles = 0;
+    let mut sig = [0u8; SIG_LEN];
+    sign_unchecked(&mut c, &sk, &[0x42u8; 32], 0, &mut sig).unwrap();
+    assert_eq!(&sig[..], &fixture().2[..]);
+    let (pairs, singles) = (c.perm.pairs, c.perm.singles);
+    let total = 2 * pairs + singles;
+    println!("sign pass: {pairs} paired + {singles} single permutations ({}% in pairs)", 200 * pairs / total);
+    assert!(2 * pairs * 100 / total >= 85, "most of the signing work should be paired");
+}

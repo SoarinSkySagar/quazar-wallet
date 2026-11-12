@@ -236,6 +236,11 @@ impl<P: Permutation, C: CounterStore> Signer<P, C> {
         &self.counters
     }
 
+    /// The hashing backend (e.g. to switch a hardware/software Keccak at runtime).
+    pub fn perm_mut(&mut self) -> &mut P {
+        &mut self.ctx.perm
+    }
+
     fn key(&mut self, path: KeyPath) -> &SecretKey {
         if self.cached.as_ref().map(|(p, _)| *p) != Some(path) {
             let sk = derive_secret_key(&mut self.ctx, &self.seed, path);
