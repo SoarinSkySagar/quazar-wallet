@@ -184,9 +184,25 @@ switches to a new key after that ([6.5](#65-signing-keys-and-key-switching)).
 - **One-way counters:** hardware counters that can only go up. Every signature advances
   its key's counter *before* the signature is released, so the budget survives power loss
   and can't be reset.
-- **BIO cores:** small PicoRV32 cores next to the CPU. Quazar runs a C Keccak on one
-  (`firmware/bio-keccak`). It's correct but about 7× slower than the CPU, so it isn't
-  used for speed. It's there as a second, separate piece of silicon.
+- **BIO cores: custom I/O.** The Baochip has four small PicoRV32 cores next to the CPU that
+  drive pins directly, with cycle-exact timing, 8-deep FIFOs to the CPU and their own clock
+  dividers. Quazar puts three of them to work (`firmware/bio`, C compiled for the BIO):
+  - **Display engine:** the CPU sends compact drawing commands (the 16-colour palette once,
+    then each changed row as 4-bit colour runs); the BIO core expands them to the panel's
+    16-bit colours and clocks the SPI itself, DC and chip select included, on PC0–PC3. A
+    full frame is a few hundred words instead of 115 KB, and the screen keeps updating while
+    the CPU is busy signing.
+  - **Button engine:** samples both buttons every millisecond, debounces them (10 ms), and
+    reports each press with how long it was held, so no press is lost or invented however
+    busy the CPU is.
+  - **Keccak worker:** C Keccak, correct but about 7× slower than the CPU, so not used for
+    speed; a second, independent piece of silicon.
+
+  `make bio-test` checks the display and button engines on the board without a panel or
+  buttons attached: a fourth BIO core acts as a logic analyser on the SPI pins, another
+  presses the buttons electrically (taps, holds, contact bounce, glitches). On a Dabao
+  (BIO clock 700 MHz) the SPI output is bit-exact, the engine reaches ~12.8 Mbit/s, and 40
+  rows of pixels (19 KB on the wire) take just 28 words from the CPU.
 - **Keystore key wrap:** the seed is stored wrapped (AES-KWP) under a master key that the
   keystore derives inside the chip and never hands out ([10.4](#104-the-seed-is-bound-to-the-chip)).
 
@@ -491,7 +507,8 @@ seven-segment digits, the **signatures left** on the current key and **Key N of 
    *1.5 USDC\** and notes that the name and decimals come from the app. The token's address
    is always on the screen too.
 5. **You approve** (on-screen button, arrow key, or PROG), **then enter the PIN** on the
-   device: 8 presses. A wrong PIN signs nothing and uses one of 5 tries.
+   device: 8 presses. A wrong PIN signs nothing and uses one of 5 tries. While the chip
+   signs, the screen shows **SIGNING** with a progress bar that follows the Keccak work.
 6. **Signing:**
    - **Counter first.** The key's **one-way counter** goes up by one before any signature
      exists. A crash can waste a slot, but can never reuse one.
@@ -639,6 +656,7 @@ make test       # unit tests, no devnet: C12 signer, firmware, contracts, compan
 make test-emu   # the whole wallet end to end on a fresh emulator (needs the devnet)
 make e2e        # contracts end to end with software C12 keys (needs the devnet)
 make screens    # every device screen as a PNG in screens/, no device needed
+make bio-test   # board: the BIO display and button engines against two BIO test cores
 ```
 
 What each one covers:
@@ -945,7 +963,7 @@ PIN_LOCKED (14) after 5 wrong in a row.
 | `crates/c12` | SPHINCS- C12 signer + verifier (`no_std`, pluggable Keccak permutation) |
 | `crates/signer` | seed → keys, signature budget, digests, verify-gas guard |
 | `firmware/dabao-app-quazar` | the Xous app: protocol, transaction decoder, screens, hardware Keccak, key policy, PROG |
-| `firmware/bio-keccak` | Keccak in C for a BIO core |
+| `firmware/bio` | C programs for the BIO cores: display engine, button engine, Keccak, and the self-test's capture and drive cores |
 | `contracts/` | C12Verifier, QuazarAccount (Yul), factories, multisig |
 | `companion/` | wallet core library, website, Chrome extension |
 | `tools/` | bridge + device window, device client, deploy, flash, boot1 audit and hardening, test scripts |

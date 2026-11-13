@@ -30,6 +30,7 @@
 //! Approve; NO_PIN (13) before one is set, PIN_LOCKED (14) after 5 wrong in a row.
 //! | 0x10 | KECCAK_PROBE   | opt3 u32, 50 x u32 (LE) segment words | 64 x u32 (LE) HOUT words after one engine run |
 //! | 0x11 | KECCAK_BENCH   | engine u8 (0 software, 1 hardware), count u32 | micros u32, matches_software u8 |
+//! | 0x12 | BIO_SELFTEST   | -                                 | UTF-8 report: the BIO display and button engines checked by two test cores (board only, not in a panel build) |
 //!
 //! | 0x30 | DISPLAY_POLL   | [since_seq u32]                   | snapshot (below); the frame only if it changed since `since_seq` |
 //! | 0x31 | DISPLAY_INPUT  | screen id u32, decision u8 (1 approve, 0 reject) | snapshot with the new frame (error if that screen is gone) |
@@ -75,6 +76,7 @@ pub const CMD_SET_PIN: u8 = 0x0E;
 pub const CMD_RESET_PIN: u8 = 0x0F;
 pub const CMD_KECCAK_PROBE: u8 = 0x10;
 pub const CMD_KECCAK_BENCH: u8 = 0x11;
+pub const CMD_BIO_SELFTEST: u8 = 0x12;
 pub const CMD_RESULT: u8 = 0x20;
 pub const CMD_DISPLAY_POLL: u8 = 0x30;
 pub const CMD_DISPLAY_INPUT: u8 = 0x31;

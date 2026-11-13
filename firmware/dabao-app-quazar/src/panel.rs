@@ -10,8 +10,16 @@
 //! with the chip's pull-ups.
 //!
 //! The UI renders the same 16-colour framebuffer as for the virtual display (`screen.rs`); this
-//! thread sends the rows that changed, each palette index expanded to RGB565, and turns button
-//! presses into the same inputs as the window's buttons (`Ui::press`).
+//! thread sends the rows that changed and turns button presses into the same inputs as the
+//! window's buttons (`Ui::press`).
+//!
+//! **Custom I/O on the BIO cores (first choice).** One BIO core is the display engine: the CPU
+//! sends it 4-bit colour runs (`bioproto.rs`) and the core expands them to RGB565 and clocks
+//! the SPI itself, DC and chip select included. Another BIO core is the button engine: it
+//! samples both buttons every millisecond, debounces them and reports each press with how
+//! long it was held. The CPU never touches a pixel bit or polls a button, so the screen and
+//! the buttons keep working while it signs. If the BIO can't be claimed, the uDMA SPI master
+//! and CPU polling below take over.
 
 use crate::screen::{Frame, HEIGHT, PALETTE, WIDTH};
 use crate::ui;
@@ -37,6 +45,8 @@ const SPI_HZ: u32 = 16_000_000;
 const ROWS_PER_CHUNK: usize = 16;
 const CHUNK_BYTES: usize = ROWS_PER_CHUNK * WIDTH as usize * 2;
 const POLL: Duration = Duration::from_millis(15);
+/// SPI clock of the BIO display engine (checked by the BIO self-test's capture core).
+const BIO_SCK_HZ: u32 = 10_000_000;
 /// Consecutive pressed reads before a press counts (debounce: 3 x 15 ms).
 const PRESS_READS: u32 = 3;
 
@@ -154,11 +164,125 @@ impl Panel {
     }
 }
 
+/// The display and button engines on BIO cores.
+struct BioPanel {
+    fifos: crate::bioio::Fifos,
+    _display: crate::bioio::Core,
+    _buttons: crate::bioio::Core,
+    iox: IoxHal,
+    pending: Vec<crate::bioproto::Press>,
+    syncs: u32,
+}
+
+impl BioPanel {
+    fn new() -> Option<Self> {
+        let bio = bao1x_hal::bio::Bio::new();
+        let fifos = crate::bioio::Fifos::new(&bio).map_err(|e| log::warn!("panel: BIO FIFOs: {e}")).ok()?;
+        let display = crate::bioio::start_display(BIO_SCK_HZ).map_err(|e| log::warn!("panel: BIO display: {e}")).ok()?;
+        let buttons = crate::bioio::start_buttons().map_err(|e| log::warn!("panel: BIO buttons: {e}")).ok()?;
+        let iox = IoxHal::new();
+        for pin in [RES, BLK] {
+            iox.setup_pin(CTRL_PORT, pin, Some(IoxDir::Output), Some(IoxFunction::Gpio), None, None, Some(IoxEnable::Enable), Some(IoxDriveStrength::Drive2mA));
+        }
+        Some(Self { fifos, _display: display, _buttons: buttons, iox, pending: Vec::new(), syncs: 0 })
+    }
+
+    /// Wait until everything queued so far is on the wire (button events that arrive
+    /// meanwhile are kept).
+    fn sync(&mut self) {
+        self.syncs = (self.syncs + 1) & 0xffff;
+        let tag = crate::bioproto::OP_SYNC << 28 | self.syncs;
+        self.fifos.push2(tag);
+        while let Some(w) = self.fifos.pop3(Duration::from_secs(1)) {
+            if w == tag {
+                return;
+            }
+            if let Some(p) = crate::bioproto::press_of(w) {
+                self.pending.push(p);
+            }
+        }
+        log::warn!("panel: BIO display engine didn't answer a sync");
+    }
+
+    fn command(&mut self, c: u8, args: &[u8]) {
+        self.fifos.push2(crate::bioproto::cmd(c));
+        for &a in args {
+            self.fifos.push2(crate::bioproto::data(a));
+        }
+    }
+
+    /// The same power-up as `Panel::init`, through the engine.
+    fn init(&mut self) {
+        let sleep = |ms| std::thread::sleep(Duration::from_millis(ms));
+        self.iox.set_gpio_pin_value(CTRL_PORT, RES, IoxValue::High);
+        sleep(5);
+        self.iox.set_gpio_pin_value(CTRL_PORT, RES, IoxValue::Low);
+        sleep(20);
+        self.iox.set_gpio_pin_value(CTRL_PORT, RES, IoxValue::High);
+        sleep(150);
+        for w in crate::bioproto::palette_words() {
+            self.fifos.push2(w);
+        }
+        for (c, args, wait) in [(0x01u8, &[][..], 150), (0x11, &[][..], 120), (0x3A, &[0x55u8][..], 0), (0x36, &[0x00][..], 0), (0x21, &[][..], 0), (0x13, &[][..], 0), (0x29, &[][..], 0)] {
+            self.command(c, args);
+            if wait > 0 {
+                self.sync();
+                sleep(wait);
+            }
+        }
+        self.sync();
+        self.iox.set_gpio_pin_value(CTRL_PORT, BLK, IoxValue::High);
+    }
+
+    fn draw_rows(&mut self, f: &Frame, y0: usize, y1: usize) {
+        for w in crate::bioproto::rows_words(f, y0, y1) {
+            self.fifos.push2(w);
+        }
+    }
+
+    fn presses(&mut self) -> Vec<crate::bioproto::Press> {
+        let mut out = std::mem::take(&mut self.pending);
+        while let Some(w) = self.fifos.pop3(Duration::ZERO) {
+            if let Some(p) = crate::bioproto::press_of(w) {
+                out.push(p);
+            }
+        }
+        out
+    }
+}
+
+fn run_bio(mut panel: BioPanel) -> ! {
+    panel.init();
+    log::info!("panel: ST7789 on a BIO display engine (SPI {} MHz), buttons on a BIO button engine", BIO_SCK_HZ / 1_000_000);
+    let mut shown: Option<(u32, Frame)> = None;
+    loop {
+        let (seq, frame) = ui::ui().frame();
+        if shown.as_ref().map(|(s, _)| *s) != Some(seq) {
+            let rows = match &shown {
+                Some((_, old)) => frame.changed_rows(old),
+                None => Some((0, HEIGHT as usize)),
+            };
+            if let Some((y0, y1)) = rows {
+                panel.draw_rows(&frame, y0, y1);
+            }
+            shown = Some((seq, frame));
+        }
+        for p in panel.presses() {
+            ui::ui().press(p.right);
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
 /// Start the panel thread: draws every new frame and reads the two buttons.
 pub fn spawn() {
     std::thread::Builder::new()
         .name("panel".into())
         .spawn(|| {
+            if let Some(panel) = BioPanel::new() {
+                run_bio(panel);
+            }
+            log::warn!("panel: BIO engines unavailable: uDMA SPI and CPU-polled buttons");
             let Some(mut panel) = Panel::new() else {
                 log::error!("panel: SPI2 or the HAL server unavailable: no screen");
                 return;

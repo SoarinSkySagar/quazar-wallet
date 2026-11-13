@@ -1,4 +1,4 @@
-//! Keccak-f[1600] on a Baochip-1x BIO core (PicoRV32 RV32E, firmware/bio-keccak/keccak/main.c).
+//! Keccak-f[1600] on a Baochip-1x BIO core (PicoRV32 RV32E, firmware/bio/keccak/main.c).
 //!
 //! The core loops: pop the 200-byte state as 50 words from FIFO0, permute, push 50 words
 //! to FIFO1. Lane i = words 2i (low half) and 2i+1 (high half). The host side claims the
@@ -12,7 +12,7 @@ use quazar_c12::Permutation;
 use utralib::utra::bio_bdma;
 
 mod code {
-    include!("../../bio-keccak/keccak/keccak.rs");
+    include!("../../bio/keccak/keccak.rs");
 }
 
 pub struct BioKeccak {

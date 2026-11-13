@@ -152,7 +152,7 @@ Approval rules (same for virtual and physical buttons):
 - Reject: single press; the device answers `Rejected`, nothing is signed.
 - Timeout (e.g. 60 s with no press) = Reject.
 - Only one request is pending at a time; a new request while one is shown is refused.
-- [x] BIO core Keccak worker (`firmware/bio-keccak`, C via the Zig BIO toolchain): correct,
+- [x] BIO core Keccak worker (`firmware/bio`, C via the Zig BIO toolchain): correct,
       492 us/permutation, ~7x slower than the CPU, so not a hashing speed-up
 - [x] Independent verify-after-sign: every signature is verified again with the software
       Keccak on the CPU, against a key derived on the CPU (`Policy::cpu_check`)
@@ -164,6 +164,8 @@ Approval rules (same for virtual and physical buttons):
 - [x] Token symbol / decimals hints; ERC-721 /
       ERC-1155 / setApprovalForAll / transferFrom / WETH decoders
 - [ ] ST7789 panel + buttons: driver written (`panel.rs`), not yet run on hardware
+- [x] BIO custom I/O: display engine (palette/RLE -> SPI) and button engine (debounce, hold
+      time), checked on the board by capture/drive test cores (`make bio-test`)
 - [ ] Better BIO uses: (b) buttons / OLED I/O,
       (c) glitch/timing monitor
 

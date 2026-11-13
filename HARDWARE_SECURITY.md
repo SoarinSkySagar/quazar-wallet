@@ -31,6 +31,7 @@ what is not protected yet. The setup steps are in [walkthrough.md](walkthrough.m
 | Signing | **combohash engine** (Keccak) + CPU in parallel; **BIO core** | slow signing on a microcontroller (4.2 s instead of 6.1 s) |
 | Fault-attack defence | engine and CPU cross-check each signature | glitched or faulty hashing leaking key material |
 | What you approve | screen **rendered on the chip**, decisions from its buttons (and **PROG**) | the laptop changing what the transaction says |
+| Screen and buttons as custom I/O | **BIO cores**: a display engine (palette/run decoding + SPI) and a button engine (1 ms sampling, debounce, hold time) | the trusted path stalling or missing presses while the CPU signs; glitches registering as presses |
 | Tamper and glitch alarms | **glitch sensors**, `POSSIBLE_ATTACKS` counter, paranoid mode | voltage and clock attacks going unnoticed |
 | Boot integrity | **immutable boot0**, signed boot1 and loader, ed25519 **plus SLH-DSA** | running firmware nobody signed |
 | A chip you can inspect | open RTL, **IRIS** infrared inspection, published boot hashes | hidden hardware trojans, swapped dies, altered boot code |
@@ -185,6 +186,12 @@ fits the chain's verify budget.
 - **The screen is rendered on the chip.** The 240×240 frame is drawn by the firmware
   (`embedded-graphics`). The laptop window only maps palette indices to pixels; the ST7789
   panel on the board will get the same frame.
+- **The screen and buttons run on BIO cores.** On the panel build, a BIO display engine
+  turns 4-bit colour runs into the panel's pixels and clocks the SPI, and a BIO button engine
+  samples both buttons every millisecond and only reports a press that stayed stable for
+  10 ms. The trusted path keeps working with exact timing while the CPU is busy signing, and
+  a short glitch on a button line never counts as a press. `make bio-test` checks both
+  engines on the chip with two more BIO cores acting as test equipment.
 - **Physical decisions.**
   - Approve and Reject are two buttons, and an approval times out after 60 s.
   - The board's **PROG** button, read straight from its GPIO by the firmware, also approves.

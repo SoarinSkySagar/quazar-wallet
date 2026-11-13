@@ -160,7 +160,7 @@ screens: ## render every device screen to PNGs in screens/ (no device needed)
 
 ## ---- companion + bridge (bridge on :7620 for tools, :7630 for browsers) -----
 
-.PHONY: web web-emu wallet wallet-emu web-only bridge bridge-emu extension companion info security audit harden
+.PHONY: web web-emu wallet wallet-emu web-only bridge bridge-emu extension companion info security audit harden bio-test
 web: ## bridge + device window + wallet website on :5173, for the board (Ctrl+C stops all)
 	@$(ROOT)/tools/stack.sh --web $(STACK_FLAGS)
 
@@ -196,6 +196,9 @@ audit: ## boot1's audit of a board in its bootloader: boot code vs Baochip's pub
 harden: ## IRREVERSIBLE: WHAT=paranoid or WHAT=require-pq on a board in its bootloader (asks you to type a confirmation)
 	@test -n "$(WHAT)" || { echo "usage: make harden WHAT=paranoid|require-pq (read tools/harden.py first: it can't be undone)"; exit 2; }
 	$(PY) $(ROOT)/tools/harden.py $(WHAT)
+
+bio-test: ## board: check the BIO display and button engines with two BIO test cores (no panel or buttons needed)
+	$(PY) $(ROOT)/tools/quazar_client.py bio-test
 
 security: ## the chip's security state: developer mode, paranoid mode, alarms, seed storage, firmware id
 	$(PY) $(ROOT)/tools/quazar_client.py security

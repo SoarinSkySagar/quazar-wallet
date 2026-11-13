@@ -236,7 +236,7 @@ def main():
     p.add_argument("--hid", action="store_true", help="talk to the dabao over USB HID")
     p.add_argument("--port", type=int, default=int(os.environ.get("QUAZAR_PORT", 7620)),
                    help="TCP port: 7620 = quazar_display.py bridge (default), 7610 = emulator directly")
-    p.add_argument("command", choices=["version", "pubkey", "status", "sign-test", "bench", "keccak-probe", "keccak-bench", "compare", "info", "security"])
+    p.add_argument("command", choices=["version", "pubkey", "status", "sign-test", "bench", "keccak-probe", "keccak-bench", "compare", "info", "security", "bio-test"])
     p.add_argument("--hw", action="store_true", help="sign with the combohash Keccak engine")
     p.add_argument("--parallel", action="store_true", help="hardware + CPU on paired hashes")
     p.add_argument("--bio", action="store_true", help="use a BIO core instead of the combohash engine")
@@ -269,6 +269,25 @@ def main():
             print(f"PIN                {'set, ' + str(r[11]) + ' wrong tries left' if r[10] else 'not set'}\n"
                   f"wallet             {'passphrase' if r[12] else 'standard'}")
         print(f"firmware           {r[(13 if r[0] >= 2 else 10):].decode(errors='replace')}")
+    elif a.command == "bio-test":
+        # the BIO display and button engines, checked on the chip by two BIO test cores
+        r = t.exchange(req(0x12))  # starts the job (answers PENDING)
+        while r[1] == BUSY:  # e.g. still deriving its first key after boot
+            time.sleep(1)
+            t.exchange(req(CMD_RESULT))
+            r = t.exchange(req(0x12))
+        if r[1] not in (0, PENDING):
+            sys.exit(f"device error {r[1]}: {r[2:].decode(errors='replace')} (firmware without the BIO self-test?)")
+        if r[1] == 0:
+            print(r[2:].decode(errors="replace"))
+            sys.exit(0)
+        while True:
+            r = t.exchange(req(CMD_RESULT))
+            if r[1] == PENDING:
+                time.sleep(0.5)
+                continue
+            print(r[2:].decode(errors="replace"))
+            sys.exit(0 if r[1] == 0 else 1)
     elif a.command == "pubkey":
         seed, root = pubkey(t, a)
         print(f"pkSeed {seed}\npkRoot {root}")

@@ -124,7 +124,12 @@ addresses to `companion/packages/core/src/devnet.json`). Chain ID 3151908, endpo
 - Keccak backends measured: CPU 70 us, combohash engine 81 us, BIO core 492 us per permutation;
   hardened signature 6.1 s (CPU), 4.16 s (engine + CPU pairs), 38 s (BIO). Engine layout: no
   OPT3 swap, lane high half first.
-- BIO C code: `firmware/bio-keccak` (Zig 0.15.2 + clang2rustasm.py, copied from xous-core).
+- BIO custom I/O (`bioio.rs`, `bioproto.rs`): display engine (FIFO2 in, BIO pins 16-19 = PC0-3,
+  opcodes cmd/data/run/pal/sync), button engine (FIFO3 out, BIO 14/13 = PB1/PB2, 1 kHz,
+  10 ms debounce, event `0x8000_0000|btn<<24|held_ms`). Keccak keeps FIFO0/1. One FIFO
+  mapping per process (`Fifos`). Self-test CMD 0x12 / `make bio-test` with capture + drive
+  test cores. BIO translator: no const tables or folded addresses (see keccak/capture).
+- BIO C code: `firmware/bio` (Zig 0.15.2 + clang2rustasm.py, copied from xous-core).
   The translator drops byte tables and `symbol+offset` addresses: use u32 tables and opaque pointers.
 - Stop processes by exact PID / process group only, never broad `pkill -f` patterns.
 

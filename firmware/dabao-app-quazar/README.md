@@ -131,7 +131,44 @@ polls and prints a progress line, and warns if the count stops moving.
 
 The BIO core computes Keccak-f[1600] correctly (`keccak-bench` checks it against software) but
 is ~7x slower than the CPU: no pipeline (~3 cycles/instruction), 15 registers, 64-bit lanes
-split into 32-bit halves. It is not a speed win for hashing; see PLAN.md for better uses.
+split into 32-bit halves. It is not a speed win for hashing.
+
+## Custom I/O on the BIO cores
+
+The BIO's real job is I/O, and two engines use it (`firmware/bio`, built with `cd firmware/bio
+&& python -m ziglang build -Dmodule=<name>`, Zig 0.15.2; the generated `<name>/<name>.rs` is
+checked in):
+
+| Core | Program | Pins (BIO = pad) | FIFO |
+|---|---|---|---|
+| display engine | `display/main.c` | SCK 16 = PC0, MOSI 17 = PC1, DC 18 = PC2, CS 19 = PC3 | commands in on FIFO2 |
+| button engine | `buttons/main.c` | left 14 = PB1, right 13 = PB2 (active low, pull-ups) | events out on FIFO3 |
+| Keccak worker | `keccak/main.c` | none | FIFO0 in, FIFO1 out |
+
+* **Display engine** (`src/bioproto.rs` encodes, `src/bioio.rs` drives): command words, bits
+  31:28 the opcode: `0x1` command byte (DC low), `0x2` data byte, `0x3` run (palette index,
+  count), `0x4` palette entry (RGB565), `0x6` sync (echoed on FIFO3). The core expands each
+  run to RGB565, high byte first, SPI mode 0; its clock divider sets SCK (quantum = 2 ×
+  SCK). The panel build (`src/panel.rs`) uses it at 10 MHz and falls back to the uDMA SPI
+  master if the BIO can't be claimed.
+* **Button engine:** a 1 kHz quantum; a level counts after 10 stable samples; on each
+  release it pushes `0x8000_0000 | button << 24 | held_ms`. The panel build turns those into
+  the same inputs as the window's buttons (right = 1 / Approve).
+* **Measured on a Dabao** (BIO clock 700 MHz, `make bio-test`): the SPI output is bit-exact
+  (every byte and DC level) at 250 kHz, 1 MHz and 4 MHz SCK; throughput 1.0 / 4.0 / 9.6
+  Mbit/s at 1 / 4 / 10 MHz, topping out at ~12.8 Mbit/s (a full 240×240 frame in ~72 ms, a
+  typical row update a few ms). 40 rows (19,211 bytes on the wire) take 28 words from the
+  CPU. Buttons: taps, holds, bounce and two-button presses reported to the millisecond; a
+  3 ms glitch never counts. Cores start before their pins are connected (a pin mapped first
+  showed its power-on level for a moment: a stray SCK edge the test caught).
+* **Signing screen:** after Approve and the PIN, a SIGNING screen shows a progress bar driven
+  by the Keccak permutation count (~76k per hardened signature). Measured on the board,
+  signing still takes 4.3 s with the bar updating.
+* **Self-test** (`make bio-test`, CMD 0x12, not in a panel build): a capture core samples
+  SCK/MOSI/DC at full speed and returns the bytes, compared with the model in
+  `bioproto.rs` (itself checked against the uDMA driver's byte stream) at several SPI
+  clocks; a drive core pulls the button pins low in timed patterns (tap, hold, bounce,
+  3 ms glitch, both) and the reported presses are checked.
 
 * The engine output equals Keccak-f[1600] (`keccak-probe`): no DMA byte swap, each 64-bit lane
   stored high 32-bit half first in the SCE MSG/HOUT segments.

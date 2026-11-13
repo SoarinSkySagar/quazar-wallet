@@ -58,13 +58,15 @@ struct State {
     result_until: Option<Instant>,
     /// The last frame sent to the display and its seq, to send only changed rows next time.
     sent: Option<(u32, Frame)>,
+    /// A Working screen's progress source: (`crate::PERMS` at the start, permutations expected).
+    work: Option<(u32, u32)>,
 }
 
 impl State {
     fn show(&mut self, screen: Screen) {
         let kind = match &screen {
             Screen::Approval(_) => KIND_APPROVAL,
-            Screen::Result { .. } => KIND_RESULT,
+            Screen::Result { .. } | Screen::Working { .. } => KIND_RESULT,
             Screen::Input(i) if i.pin => KIND_PIN,
             Screen::Input(_) => KIND_INPUT,
             _ => KIND_IDLE,
@@ -73,6 +75,7 @@ impl State {
         self.id = self.id.wrapping_add(1);
         self.kind = kind;
         self.screen = screen;
+        self.work = None;
         self.result_until = (kind == KIND_RESULT).then(|| Instant::now() + RESULT_TIME);
         if kind != KIND_APPROVAL {
             self.deadline = None;
@@ -93,6 +96,16 @@ impl State {
             let left = self.left();
             if left != self.shown_left {
                 self.shown_left = left;
+                self.seq = self.seq.wrapping_add(1);
+            }
+        }
+        // signing progress from the Keccak permutation count, in steps of 1%, held under 100%
+        // until the result screen replaces it (a gas-guard retry can take longer than expected)
+        if let (Some((base, expect)), Screen::Working { permille, .. }) = (self.work, &mut self.screen) {
+            let done = crate::PERMS.load(std::sync::atomic::Ordering::Relaxed).wrapping_sub(base);
+            let p = ((done as u64 * 1000 / expect.max(1) as u64).min(990) / 10 * 10) as u16;
+            if p != *permille {
+                *permille = p;
                 self.seq = self.seq.wrapping_add(1);
             }
         }
@@ -143,6 +156,7 @@ pub fn ui() -> &'static Ui {
             decision: None,
             result_until: None,
             sent: None,
+            work: None,
         }),
         cv: Condvar::new(),
     })
@@ -220,6 +234,14 @@ impl Ui {
             let idle = s.idle.clone();
             s.show(idle);
         }
+    }
+
+    /// A signing screen whose bar follows the Keccak permutations done, out of `expect`.
+    pub fn show_working(&self, word: &'static str, lines: Vec<String>, expect: u32) {
+        let mut s = self.state.lock().unwrap();
+        s.show(Screen::Working { word, lines, permille: 0 });
+        s.result_until = None;
+        s.work = Some((crate::PERMS.load(std::sync::atomic::Ordering::Relaxed), expect));
     }
 
     /// Show a short result screen (`word` large in the tone's colour); idle returns after

@@ -239,6 +239,8 @@ pub enum Screen {
     Input(Input),
     Approval(Approval),
     Result { tone: Tone, word: std::borrow::Cow<'static, str>, lines: Vec<String> },
+    /// Work in progress on the chip (signing): a band like a result, plus a progress bar.
+    Working { word: &'static str, lines: Vec<String>, permille: u16 },
 }
 
 // ------------------------------------------------------------------ drawing helpers
@@ -701,6 +703,15 @@ fn result(f: &mut Frame, tone: Tone, word: &str, lines: &[String]) {
     }
 }
 
+fn working(f: &mut Frame, word: &str, lines: &[String], permille: u16) {
+    result(f, Tone::Good, word, lines);
+    // the progress bar under the lines, and the percentage
+    let (x, y, w) = (M + 8, 196, WIDTH as i32 - 2 * (M + 8));
+    fill(f, x, y, w, 8, LINE);
+    fill(f, x, y, w * permille.min(1000) as i32 / 1000, 8, GREEN);
+    text_at(f, &format!("{}%", permille / 10), &FONT_7X13, MUTED, WIDTH as i32 / 2, y + 14, Alignment::Center);
+}
+
 /// Draw `screen` into a fresh frame. `left` / `timeout`: approval countdown in seconds.
 pub fn render(screen: &Screen, left: u8, timeout: u8) -> Frame {
     let mut f = Frame::new();
@@ -712,6 +723,7 @@ pub fn render(screen: &Screen, left: u8, timeout: u8) -> Frame {
         Screen::Input(i) => input(&mut f, i),
         Screen::Approval(a) => approval(&mut f, a, left, timeout),
         Screen::Result { tone, word, lines } => result(&mut f, *tone, word, lines),
+        Screen::Working { word, lines, permille } => working(&mut f, word, lines, *permille),
     }
     f
 }
@@ -961,6 +973,11 @@ mod tests {
                         right: ("ERASE".into(), Btn::Bad),
                         pin: false,
                     }),
+                    0,
+                ),
+                (
+                    "26-signing",
+                    Screen::Working { word: "SIGNING", lines: vec!["SPHINCS- C12 on the chip".into(), "Keccak engine + CPU".into()], permille: 620 },
                     0,
                 ),
                 (

@@ -12,6 +12,10 @@
 #[cfg(target_os = "xous")]
 mod biokeccak;
 #[cfg(target_os = "xous")]
+mod bioio;
+#[cfg_attr(not(target_os = "xous"), allow(dead_code))]
+mod bioproto;
+#[cfg(target_os = "xous")]
 mod hwkeccak;
 mod calls;
 mod flows;
@@ -38,7 +42,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// Keccak-f[1600] permutations since the current job started (read by the transport thread).
-static PERMS: AtomicU32 = AtomicU32::new(0);
+pub(crate) static PERMS: AtomicU32 = AtomicU32::new(0);
 /// Current job (see protocol.rs), 0 when idle.
 static JOB: AtomicU8 = AtomicU8::new(0);
 /// Log progress to the serial console every this many permutations.
@@ -251,6 +255,10 @@ impl App {
         k.use_hw = engine >= 1;
         k.use_bio = engine == 3 || engine == 4;
         k.parallel = engine == 2 || engine == 4;
+        // the signing screen: two signing passes plus the engine's verification
+        let expect = 2 * quazar_c12::params::SIGN_HASHES as u32 + 1_100;
+        let how = ["the CPU", "the Keccak engine", "Keccak engine + CPU", "a BIO core", "BIO core + CPU"][engine.min(4) as usize];
+        ui::ui().show_working("SIGNING", vec!["SPHINCS- C12 on the chip".into(), how.into()], expect);
         let t = Instant::now();
         let r = match what {
             SignWhat::Tx(h) => self.signer.sign_frame_tx(path, h, &mut self.sig),
@@ -888,6 +896,18 @@ impl App {
         protocol::response(Status::Ok, text.as_bytes())
     }
 
+    /// BIO_SELFTEST: the BIO display and button engines against the BIO test cores.
+    fn bio_selftest() -> Vec<u8> {
+        #[cfg(all(target_os = "xous", not(feature = "panel")))]
+        {
+            let (ok, report) = bioio::selftest();
+            log::info!("BIO self-test:\n{report}");
+            return protocol::response(if ok { Status::Ok } else { Status::SigningFailed }, report.as_bytes());
+        }
+        #[allow(unreachable_code)]
+        protocol::error(Status::NoHardware, "BIO self-test: on the board only, and not in a panel build (the panel owns the pins)")
+    }
+
     /// Raw engine run for layout discovery.
     #[allow(unused_variables)]
     fn keccak_probe(&mut self, payload: &[u8]) -> Vec<u8> {
@@ -981,6 +1001,7 @@ impl transport::Handler for App {
             protocol::CMD_RESET_PIN => self.reset_pin(),
             protocol::CMD_KECCAK_PROBE => self.keccak_probe(payload),
             protocol::CMD_KECCAK_BENCH => self.keccak_bench(payload),
+            protocol::CMD_BIO_SELFTEST => Self::bio_selftest(),
             _ => protocol::error(Status::UnknownCommand, "unknown command"),
         }
     }
@@ -993,6 +1014,7 @@ fn job_of(cmd: u8) -> u8 {
         protocol::CMD_GET_STATUS => 3,
         protocol::CMD_KECCAK_PROBE => 4,
         protocol::CMD_KECCAK_BENCH => 5,
+        protocol::CMD_BIO_SELFTEST => 12,
         protocol::CMD_GET_INFO | protocol::CMD_GET_SECURITY => 7,
         protocol::CMD_SHOW_PHRASE
         | protocol::CMD_RESTORE
