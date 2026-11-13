@@ -3,10 +3,16 @@
 #
 #   tools/flash.sh            copy loader/xous/apps.uf2 to the BAOCHIP drive, then boot
 #   tools/flash.sh --boot     only send `boot` to a board sitting in the bootloader
+#   --keep-bootwait           leave boot1's boot wait as it is (make ... BOOTWAIT=keep)
 #
 # The board shows up as a USB drive named BAOCHIP in its bootloader (USB 1d50:6196). If it
 # starts the app instead, hold PROG while plugging it in. After the copy, `boot` on its
 # serial console starts Xous with Quazar (USB 1d50:6197), like pressing PROG.
+#
+# It also turns boot1's "boot wait" off (`bootwait disable`, a one-way counter toggled by
+# parity; nothing changes when it is already off), so the board starts Quazar on every normal
+# plug-in. Holding PROG while plugging in still enters the bootloader for the next flash.
+# --keep-bootwait (make ... BOOTWAIT=keep) leaves the setting as it is.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 IMAGES="$ROOT/xous-core/target/riscv32imac-unknown-xous-elf/release"
@@ -29,6 +35,12 @@ boot() {
     local tty
     tty=$(find_serial) || { echo "no serial port for the bootloader: press PROG on the board to start it" >&2; return 1; }
     if [ "$(uname)" = Darwin ]; then stty -f "$tty" 115200 raw -echo; else stty -F "$tty" 115200 raw -echo; fi
+    if [ "$KEEP_BOOTWAIT" != 1 ]; then
+        # start Quazar on every normal plug-in from now on (idempotent)
+        printf 'bootwait disable\r' > "$tty"
+        sleep 1
+        echo "boot wait off: a normal plug-in starts Quazar (hold PROG for the bootloader)"
+    fi
     printf 'boot\r' > "$tty"
     echo "sent boot to $tty"
     if command -v lsusb >/dev/null; then
@@ -40,7 +52,15 @@ boot() {
     fi
 }
 
-if [ "${1:-}" = "--boot" ]; then boot; exit; fi
+ONLY_BOOT=0 KEEP_BOOTWAIT=0
+for a in "$@"; do
+    case "$a" in
+        --boot) ONLY_BOOT=1 ;;
+        --keep-bootwait) KEEP_BOOTWAIT=1 ;;
+        *) echo "usage: $0 [--boot] [--keep-bootwait]" >&2; exit 2 ;;
+    esac
+done
+if [ $ONLY_BOOT = 1 ]; then boot; exit; fi
 
 for f in loader xous apps; do
     [ -f "$IMAGES/$f.uf2" ] || { echo "$IMAGES/$f.uf2 missing: run 'make firmware-device'" >&2; exit 1; }

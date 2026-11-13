@@ -338,8 +338,13 @@ make flash
    (USB ID `1d50:6196`).
 3. **Copy** the three images onto the drive. That's how UF2 flashing works: the bootloader
    writes whatever lands on the drive into flash.
-4. **Boot.** `tools/flash.sh` sends `boot` over the bootloader's serial console, which
-   starts Xous. The board comes back as **Dabao HID** (`1d50:6197`).
+4. **Boot.** `tools/flash.sh` sends `bootwait disable` and then `boot` over the
+   bootloader's serial console. The first turns off boot1's "boot wait" (a one-way counter
+   whose parity decides; nothing changes when it's already off), so from now on every
+   normal plug-in starts Quazar directly. Holding PROG while plugging in still enters the
+   bootloader for the next flash. `make flash BOOTWAIT=keep` leaves the setting alone (handy while developing: a board with
+   boot wait on stops in its bootloader on every plug-in, ready for the next flash).
+   The second starts Xous, and the board comes back as **Dabao HID** (`1d50:6197`).
 5. **The screen opens.** `make flash` then starts the bridge and device window, so the
    board's screen appears as soon as the firmware runs.
 
@@ -886,6 +891,7 @@ Neither leaves developer mode ([10.2](#102-developer-mode-and-why-every-quazar-b
 | *Signing is locked after 5 wrong PINs* | Settings → Recovery → **Forgot PIN**: your 24 words on the device, then a new PIN |
 | `make flash` keeps waiting for BAOCHIP | the board started the app: unplug it, hold PROG, plug it back in |
 | Board stuck in the bootloader (`1d50:6196`) after flashing | `make boot`, or press PROG |
+| Board stops in the bootloader on every normal plug-in | boot wait is on: `make flash` turns it off, or send `bootwait disable` on the boot1 console |
 | `open failed` / permission error on USB | the udev rule from [5.1](#51-what-you-need) |
 | `port 76xx is already in use` | a bridge or emulator is still running; stop it (Ctrl+C in its terminal) |
 | A send fails with *prefix gas budget ... exceeds MAX_VERIFY_GAS* | the devnet was started without the 300k budget: `make devnet` |

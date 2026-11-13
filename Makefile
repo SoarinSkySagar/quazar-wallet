@@ -30,6 +30,18 @@ VERIFY_GAS ?= 300000
 
 # Where the device screen and its two buttons live. Switch the default to `panel` once the
 # ST7789 and the buttons are wired to the board (src/panel.rs; untested on hardware so far).
+# Flashing turns boot1's "boot wait" off so a normal plug-in starts Quazar. BOOTWAIT=keep
+# leaves it as it is (handy for development: a board with boot wait on stops in its
+# bootloader on every plug-in, ready for the next flash), e.g. `make flash BOOTWAIT=keep`.
+BOOTWAIT ?= off
+ifeq ($(BOOTWAIT),keep)
+  FLASH_FLAGS := --keep-bootwait
+else ifeq ($(BOOTWAIT),off)
+  FLASH_FLAGS :=
+else
+  $(error BOOTWAIT must be `off` (default) or `keep`, not `$(BOOTWAIT)`)
+endif
+
 SCREEN ?= virtual
 ifeq ($(SCREEN),virtual)
   VDISPLAY_FLAG := --vdisplay=true
@@ -47,6 +59,7 @@ rpc = $(shell node -p "require('$(FUNDED)').rpcUrl" 2>/dev/null)
 help: ## list the commands
 	@awk 'BEGIN {FS = ":.*?## "} /^[a-zA-Z0-9_-]+:.*?## / {printf "  \033[1mmake %-17s\033[0m %s\n", $$1, $$2} /^## / {printf "\n\033[2m%s\033[0m\n", substr($$0, 4)}' $(MAKEFILE_LIST)
 	@printf "\n\033[2mSCREEN=virtual (default) or SCREEN=panel on firmware, flash, boot, emu, web and bridge commands.\033[0m\n"
+	@printf "\033[2mBOOTWAIT=keep on flash, flash-only and boot: leave boot1's boot wait as it is (default: turn it off).\033[0m\n"
 
 ## ---- install / setup ---------------------------------------------------
 
@@ -121,10 +134,10 @@ flash: flash-only ## build, flash and start the Dabao, then open its screen (hol
 	@$(ROOT)/tools/stack.sh $(STACK_FLAGS)
 
 flash-only: firmware-device ## build, flash and start the Dabao, without opening the screen
-	$(ROOT)/tools/flash.sh
+	$(ROOT)/tools/flash.sh $(FLASH_FLAGS)
 
 boot: ## start a board sitting in the bootloader (like pressing PROG), then open its screen
-	$(ROOT)/tools/flash.sh --boot
+	$(ROOT)/tools/flash.sh --boot $(FLASH_FLAGS)
 	@$(ROOT)/tools/stack.sh $(STACK_FLAGS)
 
 emu: firmware-emu ## run Quazar in the emulator with its screen (device window + bridge; Ctrl+C stops)

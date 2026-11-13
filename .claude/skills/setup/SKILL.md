@@ -75,7 +75,10 @@ Linux: `ss -ltn | grep -E ':(7610|7620|7630|5173) '`; macOS:
    - Nothing: ask the user to plug it in holding PROG. If they say there is no board, continue
      with the emulator (4b) and say so.
 2. Run `make flash-only` in the background: it builds the firmware (several minutes the first
-   time), waits up to 3 minutes for the `BAOCHIP` drive, copies the images and starts the app.
+   time), waits up to 3 minutes for the `BAOCHIP` drive, copies the images, turns boot1's
+   "boot wait" off (so every normal plug-in starts Quazar; PROG still enters the bootloader)
+   and starts the app. If the user says they're developing and want the board to stop in its
+   bootloader on every plug-in, use `make flash-only BOOTWAIT=keep` instead.
    When it finishes, check the board shows as `1d50:6197` (`lsusb`, or `ioreg` on macOS;
    `flash.sh` itself reports "Quazar is running" where `lsusb` exists). If the board stays in the bootloader
    (`1d50:6196`), run `make boot` once, or ask the user to press PROG.
