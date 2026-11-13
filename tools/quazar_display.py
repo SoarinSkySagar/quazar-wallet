@@ -18,7 +18,7 @@ Keys: Right / Enter = Approve, Left / Esc = Reject.
 DEV ONLY: the laptop draws this screen and sends the button presses, so malware on the
 laptop could fake both. The real wallet uses a display and buttons on the device.
 """
-import argparse, json, os, socket, struct, sys, threading, time
+import argparse, json, os, signal, socket, struct, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MSG = 0x51
@@ -460,6 +460,9 @@ def main():
     print(f"Quazar virtual display: device {'emulator :' + str(a.emu_port) if a.emu else 'USB HID'}; "
           f"tools connect to 127.0.0.1:{a.listen}, browsers to http://127.0.0.1:{a.http}/rpc")
     if a.headless:
+        # Ctrl+C must stop it even if it was started with SIGINT ignored (e.g. from a script)
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
         print("headless: no window; screens are still served on DISPLAY_POLL", flush=True)
         while True:
             time.sleep(3600)

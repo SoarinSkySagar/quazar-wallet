@@ -9,21 +9,28 @@ See [PLAN.md](PLAN.md) for the architecture, decisions and milestones, and
 
 ## Quick start
 
-Everything runs through `make` (`make help` lists every command). Needs git, Rust (rustup),
-Node 20+, Python 3, Foundry, Docker and Kurtosis; `make doctor` checks them.
+Everything runs through `make` (`make help` lists every command).
 
 ```bash
 git clone --recursive https://github.com/SoarinSkySagar/quazar-wallet && cd quazar-wallet
-make setup        # submodules (xous-core, devnet), npm, Python venv, Xous toolchain
+make install      # Rust, Foundry, Node (+ what to run for Docker/Kurtosis), submodules, npm, venv, Xous toolchain
 make devnet       # Hegota devnet + Dora explorer, contracts deployed, companion configured
-make flash        # build the firmware, flash the Dabao (hold PROG while plugging it in)
-make wallet       # bridge + device window + wallet website (http://localhost:5173): pair here
+make flash        # build + flash the Dabao (hold PROG while plugging it in); its screen opens
+make web          # bridge + device window + wallet website (http://localhost:5173): pair here
 ```
 
-No board? `make wallet-emu` runs the same on the Xous emulator (`make sim` without the
-website). Ctrl+C stops everything a command started. The Chrome extension: `make extension`,
-then load `companion/apps/extension/dist` unpacked (it needs a bridge: `make bridge` or
-`make sim`).
+`make install` installs what needs no root (Rust via rustup, Foundry, Node via nvm) and prints
+the commands for the rest (Docker, Kurtosis, the Dabao USB udev rule); `make doctor` checks.
+No board? `make emu` runs the emulator with its screen, `make web-emu` adds the website.
+Ctrl+C stops everything a command started. The Chrome extension: `make extension`, then load
+`companion/apps/extension/dist` unpacked (it talks to the device through `make bridge` or
+`make emu`).
+
+**Device screen:** `SCREEN=virtual` (the default for now) shows the screen and its Approve /
+Reject buttons in a window on the laptop; `SCREEN=panel` builds the firmware for the display
+wired to the board and runs the bridge without a window, e.g. `make flash SCREEN=panel`.
+It applies to `firmware*`, `flash`, `boot`, `emu`, `web*` and `bridge`. The ST7789 driver is
+still to come, so a panel build refuses to sign for now; then the default switches to `panel`.
 
 Tests: `make test` (unit tests, no devnet), `make test-emu` (the whole wallet on a fresh
 emulator: send, reject, messages + ERC-1271, sponsorship, key switch, multisig; the script
@@ -32,14 +39,15 @@ with software keys), `make screens` (every device screen as a PNG, no device nee
 
 | Command | What |
 |---|---|
+| `make install` / `setup` / `doctor` | tools + project setup / project setup only / check the tools |
 | `make devnet` / `devnet-down` / `devnet-info` / `devnet-logs` | the chain ([`devnet/`](devnet), SoarinSkySagar/hegota-devnet) |
 | `make deploy` | deploy missing contracts to the running devnet, write `companion/packages/core/src/devnet.json` |
 | `make firmware` / `firmware-emu` / `firmware-device` | build the Xous app ([`xous-core/`](xous-core) submodule, btchip/xous-core `devcon8-workshop`) |
-| `make flash` / `boot` | flash the Dabao and start it / start a board waiting in the bootloader |
-| `make wallet` / `wallet-emu` | bridge + device window + website, for the board / on the emulator |
-| `make emu` / `sim` / `emu-reset` | emulator alone / emulator + bridge + window / forget the emulator's seed |
-| `make bridge` / `bridge-emu` / `info` | device window + bridge (:7620 tools, :7630 browsers) / device info |
-| `make web` / `extension` / `companion` | wallet website alone / Chrome extension / typecheck + build both |
+| `make flash` / `boot` | flash + start the Dabao / start a board in the bootloader; both then open its screen (`flash-only` doesn't) |
+| `make web` / `web-emu` | bridge + device window + wallet website, for the board / on the emulator (`web-only`: website alone) |
+| `make emu` / `emu-only` / `emu-reset` | emulator with its screen / emulator alone / forget the emulator's seed |
+| `make bridge` / `bridge-emu` / `info` | device window + bridge (:7620 tools, :7630 browsers) / for `emu-only` / device info |
+| `make extension` / `companion` | Chrome extension / typecheck + build the website and extension |
 | `make test` / `test-emu` / `e2e` / `screens` | unit tests / wallet end to end on the emulator / contracts end to end / screen PNGs |
 
 ## Layout

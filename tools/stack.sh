@@ -4,18 +4,21 @@
 #
 #   tools/stack.sh               bridge + device window for the board (USB)       = make bridge
 #   tools/stack.sh --emu         emulator + bridge + device window                = make sim
-#   tools/stack.sh --web         bridge + device window + wallet website          = make wallet
-#   tools/stack.sh --emu --web   emulator + bridge + window + wallet website      = make wallet-emu
+#   tools/stack.sh --web         bridge + device window + wallet website          = make web
+#   tools/stack.sh --emu --web   emulator + bridge + window + wallet website      = make web-emu
+#   add --panel (make ... SCREEN=panel): the screen is the display on the board, so the bridge
+#   runs without a window
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 PY="$ROOT/tools/.venv/bin/python"
 FW="$ROOT/firmware/dabao-app-quazar"
-EMU=0 WEB=0
+EMU=0 WEB=0 PANEL=0
 for a in "$@"; do
     case "$a" in
         --emu) EMU=1 ;;
         --web) WEB=1 ;;
-        *) echo "usage: $0 [--emu] [--web]" >&2; exit 2 ;;
+        --panel) PANEL=1 ;;
+        *) echo "usage: $0 [--emu] [--web] [--panel]" >&2; exit 2 ;;
     esac
 done
 
@@ -45,6 +48,12 @@ fi
 
 bridge=("$PY" "$ROOT/tools/quazar_display.py")
 [ $EMU = 1 ] && bridge+=(--emu)
+if [ $PANEL = 1 ]; then
+    bridge+=(--headless)
+    echo "SCREEN=panel: approve on the device's own display and buttons (no window here)."
+    [ $EMU = 1 ] && echo "note: the emulator has no panel, so it has no approval screen and refuses to sign." >&2
+    echo "note: the ST7789 panel driver is not in the firmware yet: a panel build refuses to sign." >&2
+fi
 
 if [ $WEB = 1 ]; then
     "${bridge[@]}" &

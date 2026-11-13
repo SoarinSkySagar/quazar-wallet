@@ -1,13 +1,19 @@
 # Quazar: one-line commands for the post-quantum hardware wallet on the Baochip Dabao.
 # `make` or `make help` lists everything. Typical first run:
 #
-#   make setup          submodules, npm, Python venv, Rust/Xous toolchain
+#   make install        tools (Rust, Foundry, Node) + submodules, npm, Python venv, Xous toolchain
 #   make devnet         start the Hegota devnet (+ Dora explorer) and deploy the contracts
 #   make flash          build the firmware and flash the Dabao
-#   make wallet         bridge + device window + wallet website (http://localhost:5173): pair here
+#   make web            bridge + device window + wallet website (http://localhost:5173): pair here
 #
-# No board? `make wallet-emu` does the same on the emulator. `make test-emu` runs the whole
-# wallet end to end on a fresh emulator.
+# The device screen opens with the device: `make flash` / `make boot` open it once the board
+# runs, `make emu` starts the emulator with it. If you plug the board in later, a screen that
+# is already open (make bridge) picks it up. No board? `make web-emu` is `make web` on the
+# emulator. `make test-emu` runs the whole wallet end to end on a fresh emulator.
+#
+# Device screen: SCREEN=virtual (default for now) approves in a window on this laptop;
+# SCREEN=panel builds for the display wired to the board and runs the bridge without a window.
+# Pass it to the commands that build firmware or start the bridge, e.g. `make flash SCREEN=panel`.
 
 SHELL := /bin/bash
 .DEFAULT_GOAL := help
@@ -21,19 +27,39 @@ PY        := $(ROOT)/tools/.venv/bin/python
 FUNDED    := $(DEVNET)/funded.json
 # EIP-8141 VERIFY budget for the devnet's public mempool: a C12 VERIFY frame is ~214k gas
 VERIFY_GAS ?= 300000
-# firmware: --vdisplay=false builds for a real panel (no virtual display; signing refused until one exists)
-VDISPLAY  ?= true
+
+# Where the device screen and its Approve / Reject buttons live. Switch the default to `panel`
+# once the ST7789 is on the board (its driver is still to come; until then a panel build has
+# no approval screen and refuses to sign).
+SCREEN ?= virtual
+ifeq ($(SCREEN),virtual)
+  VDISPLAY_FLAG := --vdisplay=true
+  STACK_FLAGS   :=
+else ifeq ($(SCREEN),panel)
+  VDISPLAY_FLAG := --vdisplay=false
+  STACK_FLAGS   := --panel
+else
+  $(error SCREEN must be `virtual` (laptop window) or `panel` (display on the board), not `$(SCREEN)`)
+endif
 
 rpc = $(shell node -p "require('$(FUNDED)').rpcUrl" 2>/dev/null)
 
 .PHONY: help
 help: ## list the commands
 	@awk 'BEGIN {FS = ":.*?## "} /^[a-zA-Z0-9_-]+:.*?## / {printf "  \033[1mmake %-17s\033[0m %s\n", $$1, $$2} /^## / {printf "\n\033[2m%s\033[0m\n", substr($$0, 4)}' $(MAKEFILE_LIST)
+	@printf "\n\033[2mSCREEN=virtual (default) or SCREEN=panel on firmware, flash, boot, emu, web and bridge commands.\033[0m\n"
 
-## ---- setup -------------------------------------------------------------
+## ---- install / setup ---------------------------------------------------
 
-.PHONY: setup submodules deps toolchain doctor
-setup: submodules deps toolchain ## everything needed to build (first run)
+.PHONY: install setup submodules deps toolchain doctor
+install: ## install the tools (Rust, Foundry, Node) and everything below (first run)
+	$(ROOT)/tools/install.sh
+	@# freshly installed tools are not on this shell's PATH yet
+	@export PATH="$$HOME/.cargo/bin:$$HOME/.foundry/bin:$$PATH"; \
+	  if ! command -v node >/dev/null && [ -s "$$HOME/.nvm/nvm.sh" ]; then . "$$HOME/.nvm/nvm.sh"; fi; \
+	  $(MAKE) --no-print-directory setup && $(MAKE) --no-print-directory doctor
+
+setup: submodules deps toolchain ## project setup once the tools are installed
 
 submodules: ## fetch xous-core, the devnet and forge-std (pinned versions)
 	git submodule update --init xous-core devnet contracts/lib/forge-std
@@ -82,27 +108,33 @@ deploy: contracts ## deploy missing contracts to the running devnet, update the 
 
 ## ---- firmware (Xous app on the Dabao) ---------------------------------
 
-.PHONY: firmware firmware-emu firmware-device flash boot emu sim emu-reset screens
+.PHONY: firmware firmware-emu firmware-device flash flash-only boot emu sim emu-only emu-reset screens
 firmware: ## build for the emulator and the board
-	$(FW)/build.sh all --vdisplay=$(VDISPLAY)
+	$(FW)/build.sh all $(VDISPLAY_FLAG)
 
 firmware-emu: ## build the emulator binary
-	$(FW)/build.sh emu --vdisplay=$(VDISPLAY)
+	$(FW)/build.sh emu $(VDISPLAY_FLAG)
 
 firmware-device: ## build the board images (loader.uf2, xous.uf2, apps.uf2)
-	$(FW)/build.sh device --vdisplay=$(VDISPLAY)
+	$(FW)/build.sh device $(VDISPLAY_FLAG)
 
-flash: firmware-device ## build and flash the Dabao (hold PROG while plugging it in), then start it
+flash: flash-only ## build, flash and start the Dabao, then open its screen (hold PROG while plugging in)
+	@$(ROOT)/tools/stack.sh $(STACK_FLAGS)
+
+flash-only: firmware-device ## build, flash and start the Dabao, without opening the screen
 	$(ROOT)/tools/flash.sh
 
-boot: ## start Quazar on a board sitting in the bootloader (same as pressing PROG)
+boot: ## start a board sitting in the bootloader (like pressing PROG), then open its screen
 	$(ROOT)/tools/flash.sh --boot
+	@$(ROOT)/tools/stack.sh $(STACK_FLAGS)
 
-emu: firmware-emu ## run Quazar in the Xous emulator (device on 127.0.0.1:7610)
+emu: firmware-emu ## run Quazar in the emulator with its screen (device window + bridge; Ctrl+C stops)
+	@$(ROOT)/tools/stack.sh --emu $(STACK_FLAGS)
+
+sim: emu ## same as make emu
+
+emu-only: firmware-emu ## the emulator alone, no screen or bridge (device on 127.0.0.1:7610)
 	cd $(XOUS) && cargo xtask dabao-emu $(FW)/target/release/quazar
-
-sim: firmware-emu ## emulator + bridge + device window in one terminal (close the window or Ctrl+C to stop)
-	@$(ROOT)/tools/stack.sh --emu
 
 emu-reset: ## forget the emulator's seed and counters (its next start is a new device)
 	rm -f $(FW)/target/quazar-state.bin
@@ -114,36 +146,37 @@ screens: ## render every device screen to PNGs in screens/ (no device needed)
 	  [pygame.image.save(pygame.transform.scale(pygame.image.load(os.path.join(d,f)),(480,480)), os.path.join(d,f[:-4]+'.png')) or os.remove(os.path.join(d,f)) for f in os.listdir(d) if f.endswith('.ppm')]"
 	@echo "screens in $(ROOT)/screens"
 
-## ---- device bridge (virtual display window + USB/TCP bridge on :7620 / :7630) --
+## ---- companion + bridge (bridge on :7620 for tools, :7630 for browsers) -----
 
-.PHONY: bridge bridge-emu info
-bridge: ## device window + bridge for the board over USB
-	$(PY) $(ROOT)/tools/quazar_display.py
+.PHONY: web web-emu wallet wallet-emu web-only bridge bridge-emu extension companion info
+web: ## bridge + device window + wallet website on :5173, for the board (Ctrl+C stops all)
+	@$(ROOT)/tools/stack.sh --web $(STACK_FLAGS)
 
-bridge-emu: ## device window + bridge for the emulator (run `make emu` first)
-	$(PY) $(ROOT)/tools/quazar_display.py --emu
+web-emu: firmware-emu ## the same on the emulator: emulator + bridge + window + website
+	@$(ROOT)/tools/stack.sh --emu --web $(STACK_FLAGS)
 
-info: ## ask the device (through the bridge) for its version, seed and engines
-	$(PY) $(ROOT)/tools/quazar_client.py info
+wallet: web ## same as make web
+wallet-emu: web-emu ## same as make web-emu
 
-## ---- companion (wallet website, Chrome extension) ----------------------
-
-.PHONY: wallet wallet-emu web extension companion
-wallet: ## pair and use the board: bridge + device window + website on :5173 (Ctrl+C stops all)
-	@$(ROOT)/tools/stack.sh --web
-
-wallet-emu: firmware-emu ## the same on the emulator: emulator + bridge + window + website (Ctrl+C stops all)
-	@$(ROOT)/tools/stack.sh --emu --web
-
-web: ## wallet website only, with live reload on http://localhost:5173 (needs a bridge)
+web-only: ## the wallet website alone (when a bridge is already running)
 	cd $(COMPANION) && npm run dev -w apps/web -- --host 127.0.0.1 --port 5173
+
+bridge: ## the bridge (+ device window) alone, for the board over USB, e.g. for the extension
+	@$(ROOT)/tools/stack.sh $(STACK_FLAGS)
+
+bridge-emu: ## the bridge (+ window) alone, for an emulator started with `make emu-only`
+	$(PY) $(ROOT)/tools/quazar_display.py --emu $(if $(filter panel,$(SCREEN)),--headless,)
 
 extension: ## build the Chrome extension into companion/apps/extension/dist (load unpacked)
 	cd $(COMPANION) && npm run build -w apps/extension
 	@echo "chrome://extensions -> Developer mode -> Load unpacked -> $(COMPANION)/apps/extension/dist"
+	@echo "the extension talks to the device through a bridge: run make bridge (or make sim)"
 
 companion: ## typecheck and build the website and the extension
 	cd $(COMPANION) && npm run typecheck && npm run build
+
+info: ## ask the device (through the bridge) for its version, seed and engines
+	$(PY) $(ROOT)/tools/quazar_client.py info
 
 ## ---- tests -------------------------------------------------------------
 
@@ -162,7 +195,8 @@ test-contracts: ## Foundry tests (verifier, account, multisig)
 test-companion: ## companion core tests (frame-tx encoding, sponsorship codes)
 	cd $(COMPANION) && npm test
 
-test-emu: firmware-emu ## wallet end to end on a fresh emulator: send, reject, messages, sponsorship, key switch, multisig (needs the devnet)
+test-emu: ## wallet end to end on a fresh emulator: send, reject, messages, sponsorship, key switch, multisig (needs the devnet)
+	$(FW)/build.sh emu --vdisplay=true
 	$(ROOT)/tools/emu-test.sh
 
 e2e: contracts ## on-chain end to end with software C12 keys (needs the devnet)
