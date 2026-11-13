@@ -191,6 +191,32 @@ Approval rules (same for virtual and physical buttons):
 - [ ] Optional: all-signatures-in-VERIFY variant for the ERC-8421 alt mempool (1M staked
       budget, ~3 C12 signatures)
 
+### M8 BIO hardware security (when the parts arrive)
+
+Goal: only a physical action on the device can approve, and the physical side is harder to
+fake. Runs on BIO cores (custom I/O); needs the panel build (`SCREEN=panel`).
+
+- [ ] **Physical-press-only approvals.** In the panel build, Approve and PIN digits come only
+      from the BIO button engine; DISPLAY_INPUT (the laptop's "press") is refused, so laptop
+      malware can't approve. Parts: ST7789 panel + 2 push-buttons (already planned).
+- [ ] **Hold-to-approve.** Approve counts only after a steady hold (e.g. 1.5 s) timed by the
+      button engine (it already reports `held_ms`); the screen shows "HOLD TO APPROVE" and a
+      fill bar. Parts: the same buttons.
+- [ ] **4-pad touch PIN.** Four capacitive pads read by a BIO core (xous-core `bio-lib`
+      `captouch`): a base-4 PIN, 8 touches = 65,536 PINs (vs 256 with two buttons), still 5
+      tries. Parts: copper foil tape (~$3-8 / ₹150-500 a roll; 4 pads of ~1.5 x 1.5 cm) or bare
+      touch-pad PCBs (not TTP223 modules, which have their own touch chip), wires, 4 free
+      BIO-capable pins (PB0-15 / PC0-15). Check `captouch.rs` for any series resistor first.
+- [ ] **Tamper switch / mesh** (once there's a case): a BIO core watches a microswitch or a
+      wire loop around the enclosure; opening locks signing and counts a tamper event. Parts:
+      microswitch or conductive mesh/foil, an enclosure (3D-printed).
+- [ ] **Second entropy source** (optional): avalanche noise sampled by `bio-lib` `av_trng`,
+      mixed into seed generation with the chip TRNG. Parts: transistor noise circuit + ~10-12 V
+      boost module.
+- [ ] (big, optional) **Air-gapped link:** optical/QR in and out instead of USB while signing.
+
+Limit: none of these protect against someone who can reflash the board (developer mode).
+
 ### Later
 - Social recovery / guardians, spending limits, allow-lists
 - Classic secp256k1 account on the same device (needs PKE secp256k1 support; unchecked)
