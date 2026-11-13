@@ -53,7 +53,9 @@ if [ "$what" = device ] || [ "$what" = all ]; then
     echo "device images:   $XOUS/target/riscv32imac-unknown-xous-elf/release/{loader,xous,apps}.uf2"
     # what was built, for comparing a flashed board or another build with this one
     imgs="$XOUS/target/riscv32imac-unknown-xous-elf/release"
-    { echo "firmware $QUAZAR_GIT"; (cd "$imgs" && sha256sum loader.uf2 xous.uf2 apps.uf2); (cd "$(dirname "$app_elf")" && sha256sum quazar); } \
+    # sha256sum on Linux, shasum on macOS
+    sha() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
+    { echo "firmware $QUAZAR_GIT"; (cd "$imgs" && sha loader.uf2 xous.uf2 apps.uf2); (cd "$(dirname "$app_elf")" && sha quazar); } \
         > target/firmware-hashes.txt
     echo "image hashes:    $(pwd)/target/firmware-hashes.txt"
 fi

@@ -14,6 +14,8 @@ Arguments (optional, any order):
 - `emu`: use the emulator instead of the Dabao board (skip flashing).
 - `fresh`: restart the devnet from a new chain even if one is running (wipes its state).
 
+Works on Linux and macOS. Where commands differ, both are given: check `uname` first.
+
 Track the steps with a task list and tell the user in one line what each step is doing.
 Long builds and the devnet start take minutes: run them in the background and wait for them
 to finish rather than polling.
@@ -55,13 +57,18 @@ Note the RPC and explorer URLs from `make devnet-info` for the final summary.
 ## 3. Nothing else running
 
 `make web` / `make web-emu` refuse to start when their ports are taken. Check
-`ss -ltn | grep -E ':(7610|7620|7630|5173) '`. If something holds them:
+Linux: `ss -ltn | grep -E ':(7610|7620|7630|5173) '`; macOS:
+`lsof -nP -iTCP -sTCP:LISTEN | grep -E ':(7610|7620|7630|5173) '`. If something holds them:
 - a stack this session started earlier: stop that process group by its PID;
-- anything else: tell the user what holds the port (`ss -ltnp`) and ask before stopping it.
+- anything else: tell the user what holds the port (`ss -ltnp`, or `lsof` on macOS) and ask
+  before stopping it.
 
 ## 4a. Board (default)
 
-1. Find the Dabao: `lsusb | grep -i 1d50:61`.
+1. Find the Dabao. Linux: `lsusb | grep -i 1d50:61`. macOS:
+   `ioreg -p IOUSB -l -w0 | grep -E '"idVendor" = 7504|"USB Product Name"'` (0x1d50 = 7504;
+   product 0x6196 = 24982 bootloader, 0x6197 = 24983 app), or just check for the
+   `/Volumes/BAOCHIP` drive, which only the bootloader shows.
    - `1d50:6196`: in its bootloader, ready to flash.
    - `1d50:6197`: running an app. To flash it must restart in its bootloader: ask the user to
      **unplug it, hold PROG, and plug it back in** (they can do that while the build runs).
@@ -69,7 +76,8 @@ Note the RPC and explorer URLs from `make devnet-info` for the final summary.
      with the emulator (4b) and say so.
 2. Run `make flash-only` in the background: it builds the firmware (several minutes the first
    time), waits up to 3 minutes for the `BAOCHIP` drive, copies the images and starts the app.
-   When it finishes, check `lsusb` shows `1d50:6197`. If the board stays in the bootloader
+   When it finishes, check the board shows as `1d50:6197` (`lsusb`, or `ioreg` on macOS;
+   `flash.sh` itself reports "Quazar is running" where `lsusb` exists). If the board stays in the bootloader
    (`1d50:6196`), run `make boot` once, or ask the user to press PROG.
 3. Start the stack in the background: `make web` (bridge + device window + website). It keeps
    running: never wait for it to exit. If a terminal-tab tool is available, prefer running it
