@@ -1,0 +1,267 @@
+# Hardware security in Quazar
+
+Quazar is built on one rule: **the laptop is not trusted.** The browser, the companion app,
+the bridge and the operating system can all be compromised. The secrets and the decisions
+stay on the **Baochip-1x** on the Dabao board:
+
+- the chip makes the seed;
+- it keeps the seed sealed;
+- it decodes what it is asked to sign;
+- it draws the screen you approve on;
+- it counts every signature and every PIN attempt in counters that can't go back;
+- it signs with its own hashing hardware.
+
+The Baochip is also a **verifiable** chip: you can check the silicon, the boot code and the
+firmware yourself instead of trusting the vendor.
+
+This document collects every hardware-based protection the wallet uses, how each works, and
+what is not protected yet. The setup steps are in [walkthrough.md](walkthrough.md).
+[Section 10 of the walkthrough](walkthrough.md#10-verify-your-device) has the hands-on checks.
+
+---
+
+## At a glance
+
+| Protection | Baochip hardware | What it stops |
+|---|---|---|
+| Seed made on the chip | **TRNG** (true random number generator) | weak or host-chosen keys |
+| Seed sealed to the chip | **key store**: AES key wrap under a master key derived inside the chip | reading the seed out of storage; copying it to another chip |
+| Signature budget | **one-way counters** (hardware, can only go up) | re-using a hash-based key past its safe limit, even after a crash or a rollback |
+| Signing PIN attempts | **one-way counter** advanced before each check | guessing the PIN by cutting the power between tries |
+| Signing | **combohash engine** (Keccak) + CPU in parallel; **BIO core** | slow signing on a microcontroller (4.2 s instead of 6.1 s) |
+| Fault-attack defence | engine and CPU cross-check each signature | glitched or faulty hashing leaking key material |
+| What you approve | screen **rendered on the chip**, decisions from its buttons (and **PROG**) | the laptop changing what the transaction says |
+| Tamper and glitch alarms | **glitch sensors**, `POSSIBLE_ATTACKS` counter, paranoid mode | voltage and clock attacks going unnoticed |
+| Boot integrity | **immutable boot0**, signed boot1 and loader, ed25519 **plus SLH-DSA** | running firmware nobody signed |
+| A chip you can inspect | open RTL, **IRIS** infrared inspection, published boot hashes | hidden hardware trojans, swapped dies, altered boot code |
+| Lifecycle you can read | boot-owned **one-way counters** (developer mode, paranoid, PQ boot) | a device lying about its security state |
+
+---
+
+## 1. A chip you can verify
+
+Most secure elements ask you to trust the vendor. The Baochip-1x was designed so you can
+check it yourself, layer by layer.
+
+- **Open design.** The RTL (hardware source) of everything that computes on your data is
+  public:
+  - the RISC-V CPU;
+  - the hashing, AES and big-number engines;
+  - the BIO I/O cores;
+  - the TRNG;
+  - the key store.
+
+  The closed parts are the AXI bus fabric, the USB PHY and the analog blocks (clocks,
+  regulators, pads). They sit at the edge of the chip and are mostly wiring.
+- **IRIS (Infra-Red In-Situ inspection).** Silicon is transparent at about 1050 nm. A camera
+  with its IR filter removed, pointed at the back of the die, sees the chip's layout through
+  the silicon without opening it. The Baochip's package exposes the back of the die for
+  this, and its layout is published to compare against. IRIS shows large blocks and their
+  wiring, enough to catch:
+  - added circuitry (a hardware trojan);
+  - a swapped die;
+  - a layout that doesn't match the published one.
+
+  It can't resolve single transistors; the chip's self-tests cover that level.
+- **Reproducible boot code.** Baochip publishes the SHA-512 of each boot0 / boot1 release,
+  built with a pinned toolchain ("Baobit Audit References" in `xous-core/bao1x-boot/README.md`).
+  **`make audit`** asks your board's boot1 for its own measurement and compares. It only
+  reads.
+- **Reproducible firmware identity.** Every Quazar build records its source revision
+  (`git describe`) and the SHA-256 of each image in `target/firmware-hashes.txt`. The
+  firmware reports the same revision (`make security`; Settings → Device check in the
+  companion, which also flags a firmware built from a different revision than the app).
+
+Sources: [bunnie's Baochip-1x post](https://www.bunniestudios.com/blog/2026/baochip-1x-a-mostly-open-22nm-soc-for-high-assurance-applications),
+[the IRIS paper](https://arxiv.org/abs/2303.07406),
+[Dabao on Crowd Supply](https://www.crowdsupply.com/baochip/dabao).
+
+## 2. Boot chain: only signed code runs
+
+- **boot0** is burned in at the factory and can't be changed. It trusts four ed25519 public
+  keys: three of Baochip's, and a public **developer key**.
+- **boot1** (updatable, signed) checks the **loader**. The loader checks the **Xous kernel**
+  and the apps, including Quazar.
+- **Post-quantum boot.** Each stage can also carry an **SLH-DSA** (SPHINCS+, NIST SP 800-230)
+  signature next to ed25519. Quazar's loader and kernel are SLH-DSA signed; xous-core does
+  this by default. **`make harden WHAT=require-pq`** sets the chip's one-way `REQUIRE_PQ`
+  counters, after which no stage boots without a valid post-quantum signature. The boot chain
+  is then hash-based end to end, like the wallet's own signatures. This is irreversible: the
+  command checks every stage already carries a PQ signature and asks for typed confirmation.
+- **Key revocation** is also a one-way counter: a revoked boot key can never be used again.
+- **Developer mode, recorded for good.** The first time a chip boots developer-signed code,
+  boot0 **erases the chip's secret-key area** and sets the `DEVELOPER_MODE` counter
+  permanently. Quazar reads that counter and the key store's own developer-mode check at
+  boot, and shows the result:
+  - on the device's home screen (amber *Developer mode: seed not safe*);
+  - in the companion (a notice, and Settings → Device check);
+  - in `make security`.
+
+Quazar boards run developer-signed images (only Baochip holds the other boot keys), so they
+are in developer mode; [section 9](#9-what-is-not-protected-yet) spells out what that means.
+
+## 3. The seed: made, sealed and backed up on the chip
+
+- **Made by the TRNG.** On first start the app takes 32 bytes from the chip's true random
+  number generator, mixes in the kernel's hardware entropy pool (SHA-256), and turns them
+  into a 24-word BIP-39 phrase. The host never supplies or sees seed material.
+- **Sealed by the key store.** The seed is stored only **AES-KWP wrapped** (key-store slots
+  302/303) under a **master key that never leaves the key store**. The key store derives that
+  master key inside the chip, with HKDF, from:
+  - the chip's root seed;
+  - its anti-readout "nuisance" keys, plus "chaff" keys read in a random order (against
+    power analysis);
+  - its UUID;
+  - its **lifecycle**: `dev` / `sec` / `oem` / `tampered`.
+
+  As a result:
+  - the stored blob is useless if read out of the chip's memory or copied to another chip;
+  - if a secure-boot chip is ever switched to developer mode (the only way to run code that
+    could ask for the seed), its master key changes and the seed **no longer unwraps**: it is
+    lost instead of stolen.
+
+  After wrapping, the app reads the blob back and unwraps it again before using it.
+- **Never exported.** No command returns the seed or a private key. Keys are derived in the
+  app per account and per key generation: HMAC-SHA512, 8 accounts × 4 keys.
+- **Backup and restore on the device itself:**
+  - the 24 words are shown on the device's screen after the PIN, 6 per page;
+  - a restore is entered on the device with its two buttons, each word found by binary
+    search over the word list, with the BIP-39 checksum checked at the end;
+  - a passphrase wallet is entered the same way and kept in RAM only.
+
+## 4. Signing with the chip's hardware
+
+**Signature scheme.** SPHINCS- C12 is a hash-based, post-quantum signature over Keccak: about
+36,600 Keccak permutations per signature, 6,512 bytes, about 200k gas to verify on chain. The
+work runs on several parts of the chip:
+
+| Engine | Role | Per Keccak-f[1600] | Per hardened signature |
+|---|---|---|---|
+| CPU (RISC-V) | software Keccak | 70 µs | 6.07 s alone |
+| **combohash engine** | the chip's SHA-3 hardware, used as a bare Keccak-f permutation | 81 µs | |
+| **engine + CPU in parallel** | the signer hashes two independent inputs at once, one on each | | **4.16 s (1.46× faster)** |
+| **BIO core** (PicoRV32) | Keccak in C on a separate small core, a second, independent piece of silicon | 492 µs | |
+
+**Fault-attack defences.** A glitch during hash-based signing can produce a faulty signature,
+and faulty signatures can leak key material. Every signature therefore:
+
+1. is computed **twice** and the two results compared;
+2. is **verified** against the public key with the signing engine;
+3. is **verified again on the CPU** with the software Keccak (`Policy::cpu_check`), against a
+   key that was itself **derived on the CPU**, never on the engine.
+
+A hashing engine that is faulty or tampered with in a consistent way would pass its own
+checks, but not the third one. On any mismatch the signature is wiped and the screen shows
+**FAULT: Signature withheld**. A unit test proves the third check catches a consistently wrong
+engine that the first two miss.
+
+**One-way counters for the signature budget.** A hash-based key is safe for a limited number
+of signatures. Each key has its own **hardware one-way counter** (counters 200–231: 8 accounts
+× 4 key generations).
+- The counter goes up **before** a signature exists: a crash wastes a slot but can never
+  reuse one, and no software, reflash or restore can move it back.
+- The device allows 8,192 signatures per key, under both C12's limit and the counters' write
+  endurance, and keeps the last 16 for switching to the next key.
+
+**Verify-gas guard.** A signature whose on-chain verification would need more than 1,550
+Keccak calls is discarded and re-made with the next counter value. Every released signature
+fits the chain's verify budget.
+
+## 5. What you approve is decided on the device
+
+- **The device decodes the transaction itself.**
+  - The laptop sends the unsigned EIP-8141 transaction, not a hash. The firmware parses its
+    RLP, finds:
+    - the recipient, the amount and the call;
+    - the fee cap, the chain and the nonce;
+    - any gas sponsor.
+  - The firmware computes the signature hash itself, so it can't be made to sign something
+    other than what it shows.
+  - It decodes the calls it knows: ERC-20, ERC-721, ERC-1155, `setApprovalForAll`, WETH,
+    multisig and key switches.
+  - It allows one call per transaction, so nothing hides behind the first one.
+  - Anything it can't show in full gets an amber **BLIND** heading. Token names and decimals
+    from the app are marked "from the app", next to the token's address.
+- **The screen is rendered on the chip.** The 240×240 frame is drawn by the firmware
+  (`embedded-graphics`). The laptop window only maps palette indices to pixels; the ST7789
+  panel on the board will get the same frame.
+- **Physical decisions.**
+  - Approve and Reject are two buttons, and an approval times out after 60 s.
+  - The board's **PROG** button, read straight from its GPIO by the firmware, also approves.
+- **Signing PIN on the device.** After Approve, the device asks for an 8-digit PIN entered
+  with its two buttons (left = 0, right = 1). The firmware refuses to sign without a PIN.
+  - Each attempt advances a **hardware one-way counter before the PIN is compared**, so
+    cutting the power can't hide a wrong guess.
+  - **5 wrong in a row lock signing** until the PIN is reset by entering this wallet's 24
+    words on the device.
+  - The PIN record is a salted hash in the key store.
+- **Rules enforced in firmware**, whatever the laptop sends:
+  - **Key switches:** only to this device's own next key, in the exact checked form.
+  - **Sponsor approvals:** signed only through the screen that shows what they pay for.
+  - **Test signatures:** domain-separated, so they are never valid on chain.
+  - **Messages:** bound to one account on one chain.
+
+## 6. Tamper and glitch response
+
+- The Baochip has **glitch sensors**. The hardening code counts possible attacks in the
+  `POSSIBLE_ATTACKS` one-way counter, and past a limit the chip **wipes itself**.
+- Quazar reads that counter at boot. Any alarm turns the home screen's status line **red**
+  (*N glitch/tamper alarms*) and the companion warns to move the funds.
+- **Paranoid mode** (`make harden WHAT=paranoid`, irreversible) puts the detectors on a hair
+  trigger, for a device holding real funds.
+- The firmware reports the lifecycle (developer mode, paranoid, PQ boot required, alarms)
+  from boot-owned counters it can read but not change.
+
+## 7. Isolation inside the chip
+
+Xous is a microkernel with the chip's **MMU**: each service is a separate process with its
+own memory.
+- The key store keeps the master key in its own process. Quazar asks it to wrap and unwrap
+  and never sees the key.
+- The hashing engine, the BIO core and the GPIOs are reached through their own services.
+
+## 8. On chain: the account checks too
+
+- The QuazarAccount's VERIFY frame checks the C12 signature against the transaction's own
+  sig hash (`TXPARAM`) before it APPROVEs.
+- ERC-1271 messages use a digest that can't collide with a transaction's.
+- `rotateKey` and `recordSponsor` accept only their exact calldata length.
+- An account pays a sponsored transaction only for a sender whose code is itself a
+  QuazarAccount (`extcodehash` check).
+
+## 9. What is not protected yet
+
+The design has limits, and the device reports most of them about itself rather than hiding
+them.
+
+- **Developer mode.** The board runs developer-signed firmware, so it is in developer mode.
+  The secret-key area is already erased, and anyone who can reflash the board can run code
+  that asks the key store to unwrap the seed. Leaving developer mode needs a Quazar release
+  signed by Baochip, or chips with Quazar's own key in boot0 (offered for orders of 10,000+
+  chips). Keeping developer mode is a choice, to keep building on the board.
+- **Virtual display.** Until the ST7789 panel and its buttons are wired (the driver,
+  `src/panel.rs`, is written but untested), the laptop draws the screen and sends the button
+  presses. Malware on the laptop could:
+  - fake an approval;
+  - read the recovery words and see the PIN being entered.
+
+  It still can't read the seed from the chip, and the per-signature PIN must still be
+  entered.
+- **8-bit PIN.** Two buttons make a binary PIN: 256 choices, 5 tries, then signing locks. That
+  stops a casual thief, not someone who can reflash the board.
+- **Open bridge.** Any program on the laptop can talk to the device through the bridge: read
+  addresses, or put requests on the screen. Signing still needs Approve and the PIN on the
+  device.
+- **Unaudited cryptography.** SPHINCS- C12 and its verifier are research code, not a NIST
+  parameter set. Devnet funds only.
+
+## 10. Check it yourself
+
+| Command | What it shows |
+|---|---|
+| `make security` | what the running firmware reads from the chip: developer mode, paranoid, PQ boot required, glitch alarms, seed storage, PIN state, firmware revision |
+| `make info` | the above plus the engines, the counters, the budget and the fault checks |
+| `make audit` | boot1's own report on a board in its bootloader: boot0 / boot1 hashes against Baochip's published references, lifecycle counters, revoked keys, which key signed the loader (read-only) |
+| `firmware/dabao-app-quazar/target/firmware-hashes.txt` | the source revision and image hashes of your build |
+| IRIS | photograph the die through its back at about 1050 nm and compare with the published layout ([the IRIS paper](https://arxiv.org/abs/2303.07406)) |
+| `make harden WHAT=paranoid\|require-pq` | the chip's irreversible hardening switches (typed confirmation; see [walkthrough 10.6](walkthrough.md#106-hardening-switches-irreversible)) |

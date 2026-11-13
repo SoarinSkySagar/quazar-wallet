@@ -11,11 +11,16 @@ import {
   type Call,
   type SponsorRequest,
   type KeyStatus,
+  type DeviceSecurity,
   type MultisigInfo,
   type QuazarConfig,
   type SentTx,
 } from "@quazar/core";
 import { CSS } from "./style";
+
+declare const __QUAZAR_BUILD__: string | undefined;
+/** The source revision this app was built from (set by the web and extension builds). */
+const APP_BUILD = typeof __QUAZAR_BUILD__ === "string" ? __QUAZAR_BUILD__ : "unknown";
 
 export { CSS };
 
@@ -100,6 +105,8 @@ export async function deviceStore(base: Store, cfg?: QuazarConfig): Promise<Stor
       // device key + account factory: addresses depend on both, so a new factory starts fresh
       const now = `${k.pkSeed.slice(2, 18)}-${cfg.contracts.accountFactory.slice(2, 10).toLowerCase()}`;
       if (now !== id) {
+        // another device, or another wallet on it (restored, erased, passphrase): say so once
+        if (id) await base.set("deviceChanged", true);
         id = now;
         await base.set("deviceId", id);
       }
@@ -369,6 +376,187 @@ async function rotate(wallet: QuazarWallet, store: Store, progress: (t: string) 
 }
 
 /** Shown when the current key is running low (the device warns from 75% used). */
+// ------------------------------------------------------------ the chip's security state
+
+/** The device's security report, read once per device (it only changes on a reboot). */
+function useSecurity(wallet: QuazarWallet | null, deviceUp: boolean, tick: number): { sec?: DeviceSecurity; error?: string } {
+  const [state, setState] = useState<{ sec?: DeviceSecurity; error?: string }>({});
+  useEffect(() => {
+    if (!wallet || !deviceUp) return;
+    let live = true;
+    wallet.deviceSecurity().then(
+      (sec) => live && setState({ sec }),
+      (e) => live && setState({ error: (e as Error).message }),
+    );
+    return () => {
+      live = false;
+    };
+  }, [wallet, deviceUp, tick]);
+  return state;
+}
+
+function SecurityNotice({ sec }: { sec?: DeviceSecurity }) {
+  if (!sec) return null;
+  if (sec.possibleAttacks > 0)
+    return (
+      <div className="qz-notice bad" role="alert">
+        <b>The chip recorded {sec.possibleAttacks} glitch or tamper alarm{sec.possibleAttacks === 1 ? "" : "s"}.</b> Someone may have
+        attacked this device. Move your funds to a device you trust.
+      </div>
+    );
+  if (!sec.chip)
+    return (
+      <div className="qz-notice warn">
+        <b>Emulator.</b> The seed is in a file on this computer. Use it for testing only.
+      </div>
+    );
+  if (sec.developerMode)
+    return (
+      <div className="qz-notice warn">
+        <b>Developer mode.</b> This chip runs developer-signed firmware, so anyone who can reflash it can read the seed. Fine on the
+        devnet, not for real funds.
+      </div>
+    );
+  return null;
+}
+
+function DeviceCheck({ sec, error, deviceUp }: { sec?: DeviceSecurity; error?: string; deviceUp: boolean }) {
+  const yes = (b: boolean) => (b ? "On" : "Off");
+  return (
+    <section className="qz-section">
+      <h1 className="qz-h1">Device check</h1>
+      <p className="qz-lede">
+        What the Baochip reports about itself. Its lifecycle lives in one-way counters that only the boot code can advance, so
+        firmware can read them but not reset them. To check the silicon and the boot code too, see "Verify your device" in the
+        walkthrough.
+      </p>
+      {!deviceUp ? (
+        <div className="qz-empty">Connect the device to check it.</div>
+      ) : error ? (
+        <div className="qz-small qz-muted">{error}</div>
+      ) : !sec ? (
+        <div className="qz-small qz-muted">This firmware doesn't report its security state. Flash the current firmware.</div>
+      ) : (
+        <dl className="qz-kv" style={{ margin: 0 }}>
+          <dt>Chip</dt>
+          <dd>{sec.chip ? "Baochip-1x" : "Emulator"}</dd>
+          {sec.chip && (
+            <>
+              <dt>Boot</dt>
+              <dd>{sec.developerMode ? "Developer mode: seed not protected" : "Secure boot"}</dd>
+              <dt>Glitch alarms</dt>
+              <dd>{sec.possibleAttacks}</dd>
+              <dt>Paranoid mode</dt>
+              <dd>{yes(sec.paranoid)}</dd>
+              <dt>Post-quantum boot required</dt>
+              <dd>{yes(sec.requirePq)}</dd>
+            </>
+          )}
+          {sec.pinSet !== undefined && (
+            <>
+              <dt>PIN</dt>
+              <dd>
+                {!sec.pinSet ? "Not set" : sec.pinTriesLeft === 0 ? "Locked: reset it with your recovery words" : `Set: ${sec.pinTriesLeft} wrong tries left before signing locks`}
+              </dd>
+              <dt>Wallet</dt>
+              <dd>{sec.passphrase ? "Passphrase wallet" : "Standard (no passphrase)"}</dd>
+            </>
+          )}
+          <dt>Seed storage</dt>
+          <dd>
+            {
+              {
+                plain: "Plain, in the chip's key store",
+                wrapped: "Encrypted with the chip's own key",
+                hostfile: "File on this computer",
+                unknown: "Unknown",
+              }[sec.seedStorage]
+            }
+          </dd>
+          <dt>Firmware</dt>
+          <dd style={{ fontFamily: "var(--mono)", wordBreak: "break-all" }}>{sec.firmware}</dd>
+          <dt>This app</dt>
+          <dd style={{ fontFamily: "var(--mono)", wordBreak: "break-all" }}>
+            {APP_BUILD}
+            {sec.firmware !== APP_BUILD && sec.firmware !== "unknown" && APP_BUILD !== "unknown" && (
+              <div className="qz-small" style={{ fontFamily: "var(--sans, inherit)", color: "var(--warn, #b07800)" }}>
+                Built from a different revision than the firmware. Flash the matching firmware (make flash) if something misbehaves.
+              </div>
+            )}
+          </dd>
+        </dl>
+      )}
+    </section>
+  );
+}
+
+// ------------------------------------------------------------ recovery (on the device)
+
+function RecoverySection({ wallet, refresh, onWalletChanged }: { wallet: QuazarWallet; refresh: () => void; onWalletChanged: () => void }) {
+  const { status, busy, run } = useTask();
+  const flow = (label: string, f: () => Promise<string>, changes: boolean) =>
+    run(async (p) => {
+      p(`${label}: follow the device's screen (left button = 0 / back, right = 1 / next)`);
+      const done = await f();
+      if (changes) onWalletChanged();
+      refresh();
+      return done;
+    });
+  return (
+    <section className="qz-section">
+      <h1 className="qz-h1">Recovery</h1>
+      <p className="qz-lede">
+        These happen on the Quazar itself: the PIN, the words and the passphrase are shown and entered on the device with its two
+        buttons, never typed here. On a development build the device window on this computer draws that screen, so this computer
+        sees them too.
+      </p>
+      <div className="qz-stack">
+        <div className="qz-row">
+          <button className="qz-btn ghost" disabled={busy} onClick={() => flow("Change PIN", async () => (await wallet.deviceSetPin(), "PIN changed"), false)}>
+            Change PIN
+          </button>
+          <span className="qz-small qz-muted">The current PIN, then the new one twice.</span>
+        </div>
+        <div className="qz-row">
+          <button className="qz-btn ghost" disabled={busy} onClick={() => flow("Forgot PIN", async () => (await wallet.deviceResetPin(), "New PIN set"), false)}>
+            Forgot PIN
+          </button>
+          <span className="qz-small qz-muted">Enter your 24 recovery words on the device, then a new PIN. Also unlocks signing.</span>
+        </div>
+        <div className="qz-row">
+          <button className="qz-btn" disabled={busy} onClick={() => flow("Recovery words", async () => (await wallet.deviceShowPhrase(), "Back up done on the device"), false)}>
+            Show recovery words
+          </button>
+          <span className="qz-small qz-muted">After the PIN, 24 words, 6 per page. Write them on paper.</span>
+        </div>
+        <div className="qz-row">
+          <button
+            className="qz-btn ghost"
+            disabled={busy}
+            onClick={() => flow("Passphrase", async () => ((await wallet.devicePassphrase()) ? "Passphrase wallet in use" : "Standard wallet in use"), true)}
+          >
+            Use a passphrase
+          </button>
+          <span className="qz-small qz-muted">Another wallet from the same words. Until the device restarts.</span>
+        </div>
+        <div className="qz-row">
+          <button className="qz-btn ghost" disabled={busy} onClick={() => flow("Restore", async () => (await wallet.deviceRestore(), "Wallet restored"), true)}>
+            Restore from 24 words
+          </button>
+          <span className="qz-small qz-muted">Replaces this device's wallet. Each word takes 12 presses.</span>
+        </div>
+        <div className="qz-row">
+          <button className="qz-btn ghost" disabled={busy} onClick={() => flow("Erase", async () => (await wallet.deviceWipe(), "Erased: a new wallet and PIN were made"), true)}>
+            Erase device
+          </button>
+          <span className="qz-small qz-muted">Deletes the seed and PIN, after two confirmations on the device. Then set a new PIN.</span>
+        </div>
+        <StatusLine s={status} />
+      </div>
+    </section>
+  );
+}
+
 function KeyNotice({ device, onRotate, busy }: { device: KeyStatus; onRotate: () => void; busy: boolean }) {
   const low = device.rotateRecommended || device.remaining <= KEY_RESERVE;
   if (!low) return null;
@@ -403,6 +591,7 @@ function DevicePanel({
   popup,
   switcher,
   store,
+  security,
 }: {
   wallet: QuazarWallet;
   store: Store;
@@ -410,6 +599,7 @@ function DevicePanel({
   refresh: () => void;
   popup: boolean;
   switcher: React.ReactNode;
+  security?: DeviceSecurity;
 }) {
   const { status, busy, run } = useTask();
   const [copied, setCopied] = useState(false);
@@ -449,6 +639,7 @@ function DevicePanel({
         {acct.error && <div className="qz-lcd-error">{acct.error}</div>}
       </div>
 
+      {acct.device && <SecurityNotice sec={security} />}
       {acct.device && acct.deployed && (
         <KeyNotice
           device={acct.device}
@@ -1207,7 +1398,7 @@ function Settings({ cfg, onSave, extra }: { cfg: QuazarConfig; onSave: (c: Quaza
 
 // ------------------------------------------------------------ first launch: connect a Quazar
 
-type Gate = "checking" | "no-device" | "new" | "ready";
+type Gate = "checking" | "no-device" | "pin" | "new" | "ready";
 
 function Onboarding({
   gate,
@@ -1252,7 +1443,15 @@ function Onboarding({
       <main className="qz-welcome">
         <div className="qz-lcd qz-welcome-lcd" aria-hidden>
           <div className="qz-lcd-label">
-            <span>{found ? "Quazar found" : gate === "checking" ? "Looking for a Quazar" : "Waiting for a Quazar"}</span>
+            <span>
+              {found
+                ? "Quazar found"
+                : gate === "checking"
+                  ? "Looking for a Quazar"
+                  : gate === "pin"
+                    ? "Quazar found"
+                    : "Waiting for a Quazar"}
+            </span>
             <span>{found && preview ? "Account 1" : ""}</span>
           </div>
           <div className="qz-lcd-value">
@@ -1260,7 +1459,35 @@ function Onboarding({
             {found && preview && <span className="qz-lcd-unit">SIGNATURES</span>}
           </div>
         </div>
-        {!found ? (
+        {gate === "pin" ? (
+          <>
+            <h1 className="qz-h1">Set your signing PIN</h1>
+            <p className="qz-lede">
+              Your Quazar asks for a PIN after you approve each signature, so a lost device can't sign for anyone else. You set it on
+              the device with its two buttons: 8 presses, left for 0 and right for 1, then the same 8 again.
+            </p>
+            <ul className="qz-steps">
+              <li>{5} wrong PINs in a row lock signing until you reset the PIN with your 24 recovery words.</li>
+              <li>Forgot it later? Settings, Recovery, Forgot PIN.</li>
+            </ul>
+            <button
+              className="qz-btn"
+              style={{ alignSelf: "flex-start" }}
+              disabled={busy}
+              onClick={() =>
+                run(async (p) => {
+                  p("Choose the PIN on the device (left = 0, right = 1), then enter it again...");
+                  await new QuazarWallet(cfg, 0).deviceSetPin();
+                  onRetry();
+                  return "PIN set";
+                })
+              }
+            >
+              Set PIN on the device
+            </button>
+            <StatusLine s={status} />
+          </>
+        ) : !found ? (
           <>
             <h1 className="qz-h1">Connect your Quazar</h1>
             <p className="qz-lede">
@@ -1285,8 +1512,9 @@ function Onboarding({
           <>
             <h1 className="qz-h1">Create your wallet</h1>
             <p className="qz-lede">
-              Your Quazar made its recovery phrase on first start, from the chip's random number generator. It never leaves the chip:
-              there is nothing to write down here and nothing to import. Every account and key comes from that phrase.
+              Your Quazar made its recovery phrase on first start, from the chip's random number generator. It never leaves the chip,
+              and nothing is typed here: back up its 24 words on the device's own screen (Settings, Recovery). Every account and key
+              comes from that phrase.
             </p>
             {preview && (
               <dl className="qz-kv" style={{ margin: 0 }}>
@@ -1384,10 +1612,17 @@ export function WalletApp({
     if (!cfg || gate === "ready") return;
     let live = true;
     (async () => {
+      const w = new QuazarWallet(cfg, 0);
       try {
-        await new QuazarWallet(cfg, 0).deviceKey();
+        await w.deviceKey();
       } catch {
         if (live) setGate("no-device");
+        return;
+      }
+      // no signing PIN yet (a new or erased device): setting one comes first
+      const sec = await w.deviceSecurity().catch(() => undefined);
+      if (sec?.pinSet === false) {
+        if (live) setGate("pin");
         return;
       }
       const ds = await deviceStore(base, cfg);
@@ -1405,6 +1640,13 @@ export function WalletApp({
   const wallet = useMemo(() => (cfg ? new QuazarWallet(cfg, selected) : null), [cfg, selected]);
   const refresh = useCallback(() => setTick((t) => t + 1), []);
   const acct = useAccount(wallet ?? new QuazarWallet(DEFAULT_CONFIG), tick);
+  // before the early returns below: hooks must run on every render
+  const security = useSecurity(wallet, !!acct.device, tick);
+  // another device or another wallet than last time (deviceStore notices)
+  const [changed, setChanged] = useState(false);
+  useEffect(() => {
+    base.get<boolean>("deviceChanged").then((c) => setChanged(!!c));
+  }, [base, store]);
   // remember the address of the account in use (the first one is added on first run)
   useEffect(() => {
     if (gate !== "ready" || !store || !accounts || !acct.address || accounts.list.some((a) => a.index === selected)) return;
@@ -1474,8 +1716,24 @@ export function WalletApp({
             acct={acct}
             refresh={refresh}
             popup={popup}
+            security={security.sec}
             switcher={<AccountSwitcher list={accounts.list} selected={selected} onSelect={select} onAdd={add} />}
           />
+          {changed && (
+            <div className="qz-notice warn" role="status" style={{ marginTop: 10 }}>
+              <b>A different wallet than last time.</b> Another Quazar, or this one restored, erased or on a passphrase. Its accounts
+              and activity are kept apart from the other wallet's.{" "}
+              <button
+                className="qz-btn small ghost"
+                onClick={() => {
+                  base.set("deviceChanged", false);
+                  setChanged(false);
+                }}
+              >
+                OK
+              </button>
+            </div>
+          )}
           <nav className="qz-nav" aria-label="Sections">
             {tabs.map(([t, label, hint]) => (
               <button key={t} aria-current={tab === t ? "page" : undefined} onClick={() => setTab(t)}>
@@ -1491,6 +1749,18 @@ export function WalletApp({
           {tab === "activity" && <Activity store={store} cfg={cfg} tick={tick} account={selected} />}
           {tab === "multisig" && <Multisig key={selected} wallet={wallet} store={store} me={acct.address} refresh={refresh} />}
           {tab === "settings" && <KeySection wallet={wallet} store={store} acct={acct} refresh={refresh} />}
+          {tab === "settings" && <DeviceCheck sec={security.sec} error={security.error} deviceUp={deviceUp} />}
+          {tab === "settings" && deviceUp && (
+            <RecoverySection
+              wallet={wallet}
+              refresh={refresh}
+              onWalletChanged={() => {
+                // another seed: the device store and accounts follow the new device key
+                setGate("checking");
+                retry();
+              }}
+            />
+          )}
           {tab === "settings" && (
             <Settings
               cfg={cfg}

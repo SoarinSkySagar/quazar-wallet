@@ -14,16 +14,21 @@ mod biokeccak;
 #[cfg(target_os = "xous")]
 mod hwkeccak;
 mod calls;
+mod flows;
 mod keypolicy;
 #[cfg(all(target_os = "xous", feature = "board-dabao"))]
 mod prog;
+#[cfg(all(target_os = "xous", feature = "panel"))]
+mod panel;
 mod frametx;
 mod protocol;
 mod screen;
+mod security;
 mod storage;
 mod transport;
 mod ui;
 
+use flows::Io;
 use protocol::{Status, MSG_TYPE};
 use screen::{Row, Tone};
 use quazar_c12::{params::SIG_LEN, Permutation, SoftKeccak};
@@ -45,6 +50,11 @@ pub const VERSION: &str = concat!("quazar ", env!("CARGO_PKG_VERSION"));
 type Counters = storage::OwcCounters;
 #[cfg(not(target_os = "xous"))]
 type Counters = storage::HostFile;
+/// Seed slots, PIN record and PIN counter.
+#[cfg(target_os = "xous")]
+type Store = storage::Keystore;
+#[cfg(not(target_os = "xous"))]
+type Store = storage::HostFile;
 
 /// Keccak-f[1600] backend switchable at runtime: software (CPU) or the combohash engine.
 pub struct Keccak {
@@ -156,6 +166,15 @@ struct App {
     signer: Signer<Keccak, Counters>,
     sig: Box<[u8; SIG_LEN]>,
     origin: storage::SeedOrigin,
+    security: security::State,
+    store: Store,
+    /// The keystore's key wrapping (device only).
+    #[cfg(target_os = "xous")]
+    chip_key: storage::Keystore,
+    /// The seed's entropy (for showing the 24 words and for passphrase wallets).
+    entropy: zeroize::Zeroizing<[u8; 32]>,
+    /// The account the idle screen shows.
+    idle_path: KeyPath,
 }
 
 impl App {
@@ -197,12 +216,25 @@ impl App {
     ) -> Result<(quazar_signer::Signed, u32), Vec<u8>> {
         // use the requested Keccak hardware when present, otherwise the CPU (e.g. emulator)
         let engine = if self.check_engine(engine).is_ok() { engine } else { 0 };
+        // the signing PIN: refused up front without one, or when locked
+        if ui::Ui::enabled() {
+            if let Some(e) = self.pin_refusal() {
+                return Err(e);
+            }
+        }
         JOB.store(8, Ordering::Relaxed);
         log::info!("waiting for approval: {}", screen.heading);
         let decision = ui::ui().ask(screen::Screen::Approval(screen), ui::APPROVAL_TIMEOUT);
         JOB.store(2, Ordering::Relaxed);
         match decision {
-            ui::Decision::Approve => log::info!("approved on the device"),
+            ui::Decision::Approve => {
+                log::info!("approved on the device");
+                // then the PIN: 8 presses (a wrong one counts toward the lock)
+                match flows::check_pin(&mut flows::DeviceIo, &mut self.store, "Your PIN, to sign") {
+                    flows::PinOk::Right => {}
+                    r => return Err(Self::pin_failure(r)),
+                }
+            }
             // the screen already shows REJECTED / TIMED OUT
             ui::Decision::Reject => return Err(protocol::error(Status::Rejected, "rejected on the device")),
             ui::Decision::Timeout => {
@@ -212,11 +244,13 @@ impl App {
                 return Err(protocol::error(Status::NoApprovalUi, "no display in this build: refusing to sign"));
             }
         }
+        // derive (cached) the key on the CPU, before timing and before switching to a hash
+        // engine: the public key the signature is checked against never comes from the engine
+        self.signer.public_key(path);
         let k = self.signer.perm_mut();
         k.use_hw = engine >= 1;
         k.use_bio = engine == 3 || engine == 4;
         k.parallel = engine == 2 || engine == 4;
-        self.signer.public_key(path); // derive (cached) before timing
         let t = Instant::now();
         let r = match what {
             SignWhat::Tx(h) => self.signer.sign_frame_tx(path, h, &mut self.sig),
@@ -254,6 +288,12 @@ impl App {
             Err(Error::BudgetExhausted) => {
                 ui::ui().show_result(Tone::Bad, "NO BUDGET", vec!["Rotate to a new key".into()]);
                 Err(protocol::error(Status::BudgetExhausted, "signature budget exhausted"))
+            }
+            Err(Error::Fault) => {
+                // the signature disagreed with itself or with the CPU check: wiped, not sent
+                ui::ui().show_result(Tone::Bad, "FAULT", vec!["Signature withheld".into(), "Hash check failed".into()]);
+                log::error!("fault detected while signing: signature wiped");
+                Err(protocol::error(Status::SigningFailed, "fault detected while signing: the signature was withheld"))
             }
             Err(Error::Store(e)) => {
                 log::warn!("signature counter: {e:?}");
@@ -315,8 +355,20 @@ impl App {
         let (Some(path), true) = (Self::path(payload), payload.len() > 9) else {
             return protocol::error(Status::BadRequest, "expected account u32, generation u32, engine u8, unsigned tx");
         };
-        let engine = payload[8];
-        let preimage = &payload[9..];
+        // engine byte bit 7: token hints follow (u16 length, then calls::parse_hints)
+        let (engine, mut rest) = (payload[8] & 0x7f, &payload[9..]);
+        let mut hints = Vec::new();
+        if payload[8] & 0x80 != 0 {
+            let Some(n) = rest.get(..2).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize) else {
+                return protocol::error(Status::BadRequest, "token hints: missing length");
+            };
+            match rest.get(2..2 + n).and_then(calls::parse_hints) {
+                Some(h) => hints = h,
+                None => return protocol::error(Status::BadRequest, "token hints: malformed"),
+            }
+            rest = &rest[2 + n..];
+        }
+        let preimage = rest;
         let tx = match frametx::decode(preimage) {
             Ok(t) => t,
             Err(e) => return protocol::error(Status::BadRequest, &format!("can't decode the frame tx: {e:?}")),
@@ -373,7 +425,7 @@ impl App {
             }
             // a contract call: decoded where the device knows it, marked BLIND where not
             Some(f) => {
-                let v = calls::describe(f);
+                let v = calls::describe(f, &hints);
                 big_value = v.big_value || total > 0;
                 rows.extend(v.rows);
                 (v.tag, v.heading)
@@ -591,6 +643,9 @@ impl App {
 
 impl App {
     fn refresh_idle(&mut self, path: KeyPath) {
+        self.idle_path = path;
+        self.security.pin_tries = storage::pin_tries_left(&mut self.store);
+        self.security.pin_set = storage::pin_is_set(&mut self.store);
         let st = self.signer.status(path).ok();
         let left = st.as_ref().map(|st| st.remaining).unwrap_or(0);
         let used = st.as_ref().map(|st| st.used).unwrap_or(0);
@@ -599,7 +654,209 @@ impl App {
             generation: path.generation,
             left: left as u32,
             budget: (left + used) as u32,
+            trust: self.security.trust(),
+            passphrase: self.security.passphrase,
         });
+    }
+
+    // ------------------------------------------------------------ PIN, recovery words, wipe
+
+    /// Use `entropy` as the wallet seed (no passphrase) from now on.
+    fn use_entropy(&mut self, entropy: zeroize::Zeroizing<[u8; 32]>, origin: storage::SeedOrigin) {
+        self.signer.replace_seed(Seed::from_bytes(mnemonic_from_entropy(&entropy).to_seed_normalized("")));
+        self.entropy = entropy;
+        self.origin = origin;
+        self.security.passphrase = false;
+    }
+
+    /// Store `entropy` as the seed (wrapped on the device) and switch to it.
+    fn install_entropy(&mut self, entropy: zeroize::Zeroizing<[u8; 32]>, origin: storage::SeedOrigin) -> bool {
+        #[cfg(target_os = "xous")]
+        let wrap: Option<&mut dyn storage::SeedWrap> = Some(&mut self.chip_key);
+        #[cfg(not(target_os = "xous"))]
+        let wrap: Option<&mut dyn storage::SeedWrap> = None;
+        match storage::replace_entropy(&mut self.store, wrap, &entropy) {
+            Some(protection) => {
+                self.security.seed = protection;
+                self.use_entropy(entropy, origin);
+                true
+            }
+            None => {
+                log::error!("could not store the new seed");
+                false
+            }
+        }
+    }
+
+    /// After a wipe: a fresh seed from the TRNG; the companion then asks for a new PIN.
+    fn new_wallet(&mut self, io: &mut dyn flows::Io) {
+        storage::wipe_wallet(&mut self.store);
+        if !self.install_entropy(storage::fresh_entropy(), storage::SeedOrigin::Created) {
+            io.result(Tone::Bad, "FAILED", vec!["Couldn't store a new seed".into()]);
+        }
+    }
+
+    /// SET_PIN: choose the signing PIN, or change it (the current one first).
+    fn set_pin(&mut self) -> Vec<u8> {
+        if let Some(e) = Self::no_display() {
+            return e;
+        }
+        let mut io = flows::DeviceIo;
+        let new = if storage::pin_is_set(&mut self.store) {
+            match flows::change_pin(&mut io, &mut self.store) {
+                None => return Self::cancelled(),
+                Some(None) => return protocol::error(Status::Rejected, "wrong PIN: unchanged"),
+                Some(Some(p)) => p,
+            }
+        } else {
+            match flows::choose_pin(&mut io, "Choose a signing PIN") {
+                None => return Self::cancelled(),
+                Some(p) => p,
+            }
+        };
+        self.store_pin(&mut io, new)
+    }
+
+    /// RESET_PIN: forgot the PIN: this wallet's 24 words on the device, then a new PIN.
+    fn reset_pin(&mut self) -> Vec<u8> {
+        if let Some(e) = Self::no_display() {
+            return e;
+        }
+        let mut io = flows::DeviceIo;
+        match flows::forgot_pin(&mut io, &self.entropy) {
+            None => Self::cancelled(),
+            Some(None) => protocol::error(Status::Rejected, "those words are another wallet's: PIN unchanged"),
+            Some(Some(p)) => self.store_pin(&mut io, p),
+        }
+    }
+
+    fn store_pin(&mut self, io: &mut dyn flows::Io, pin: u8) -> Vec<u8> {
+        let reply = if storage::set_pin(&mut self.store, pin) {
+            io.result(Tone::Good, "PIN SET", vec!["Asked for every signature".into(), format!("{} wrong in a row lock signing", storage::PIN_TRIES)]);
+            protocol::response(Status::Ok, b"PIN set")
+        } else {
+            io.result(Tone::Bad, "FAILED", vec!["Couldn't store the PIN".into()]);
+            protocol::error(Status::StoreFailed, "could not store the PIN")
+        };
+        self.refresh_idle(self.idle_path);
+        reply
+    }
+
+    fn no_display() -> Option<Vec<u8>> {
+        (!ui::Ui::enabled()).then(|| protocol::error(Status::NoApprovalUi, "no display in this build"))
+    }
+
+    fn cancelled() -> Vec<u8> {
+        protocol::error(Status::Rejected, "cancelled on the device")
+    }
+
+    /// SHOW_PHRASE: the PIN again, then the 24 words on the device's screen.
+    fn show_phrase(&mut self) -> Vec<u8> {
+        if let Some(e) = Self::no_display() {
+            return e;
+        }
+        let mut io = flows::DeviceIo;
+        if let Some(e) = self.pin_refusal() {
+            return e;
+        }
+        let reply = match flows::check_pin(&mut io, &mut self.store, "Your PIN, to show the recovery words") {
+            flows::PinOk::Right => {
+                let m = mnemonic_from_entropy(&self.entropy);
+                if flows::show_phrase(&mut io, &m) { protocol::response(Status::Ok, b"shown") } else { Self::cancelled() }
+            }
+            r => Self::pin_failure(r),
+        };
+        self.refresh_idle(self.idle_path);
+        reply
+    }
+
+    /// RESTORE: 24 words entered on the device replace the seed.
+    fn restore(&mut self) -> Vec<u8> {
+        if let Some(e) = Self::no_display() {
+            return e;
+        }
+        let mut io = flows::DeviceIo;
+        let reply = match flows::restore(&mut io) {
+            Some(m) => {
+                let (bytes, len) = m.to_entropy_array();
+                if len != 32 {
+                    protocol::error(Status::BadRequest, "only 24-word phrases")
+                } else {
+                    let mut e = zeroize::Zeroizing::new([0u8; 32]);
+                    e.copy_from_slice(&bytes[..32]);
+                    if self.install_entropy(e, storage::SeedOrigin::Restored) {
+                        io.result(Tone::Good, "RESTORED", vec!["Your wallet is back".into()]);
+                        protocol::response(Status::Ok, b"restored")
+                    } else {
+                        io.result(Tone::Bad, "FAILED", vec!["Couldn't store the seed".into()]);
+                        protocol::error(Status::StoreFailed, "could not store the restored seed")
+                    }
+                }
+            }
+            None => Self::cancelled(),
+        };
+        self.refresh_idle(KeyPath::new(0, 0));
+        reply
+    }
+
+    /// WIPE: erase the wallet, make a new one and a new PIN.
+    fn wipe(&mut self) -> Vec<u8> {
+        if let Some(e) = Self::no_display() {
+            return e;
+        }
+        let mut io = flows::DeviceIo;
+        let reply = if flows::confirm_wipe(&mut io) {
+            self.new_wallet(&mut io);
+            protocol::response(Status::Ok, b"wiped: new wallet")
+        } else {
+            Self::cancelled()
+        };
+        self.refresh_idle(KeyPath::new(0, 0));
+        reply
+    }
+
+    /// Refuse before anything is shown: no PIN yet, or signing locked.
+    fn pin_refusal(&mut self) -> Option<Vec<u8>> {
+        if !storage::pin_is_set(&mut self.store) {
+            return Some(protocol::error(Status::NoPin, "no signing PIN yet: set one first (the companion's setup, or SET_PIN)"));
+        }
+        (storage::pin_tries_left(&mut self.store) == 0)
+            .then(|| protocol::error(Status::PinLocked, "PIN locked after 5 wrong tries: reset it with your 24 recovery words"))
+    }
+
+    fn pin_failure(r: flows::PinOk) -> Vec<u8> {
+        match r {
+            flows::PinOk::Wrong(n) => protocol::error(Status::Rejected, &format!("wrong PIN ({n} tries left): nothing was signed")),
+            flows::PinOk::Locked => {
+                protocol::error(Status::PinLocked, "PIN locked after 5 wrong tries: reset it with your 24 recovery words")
+            }
+            _ => protocol::error(Status::Rejected, "no PIN entered: nothing was signed"),
+        }
+    }
+
+    /// PASSPHRASE: switch to the wallet of the 24 words plus a passphrase (until restart).
+    fn passphrase(&mut self) -> Vec<u8> {
+        if let Some(e) = Self::no_display() {
+            return e;
+        }
+        let mut io = flows::DeviceIo;
+        let reply = match flows::passphrase(&mut io) {
+            Some(p) => {
+                let seed = mnemonic_from_entropy(&self.entropy).to_seed_normalized(&p);
+                self.signer.replace_seed(Seed::from_bytes(seed));
+                self.security.passphrase = !p.is_empty();
+                drop(zeroize::Zeroizing::new(p));
+                io.result(
+                    Tone::Good,
+                    if self.security.passphrase { "PASSPHRASE" } else { "STANDARD" },
+                    vec![if self.security.passphrase { "Passphrase wallet in use".into() } else { "Standard wallet in use".into() }],
+                );
+                protocol::response(Status::Ok, &[self.security.passphrase as u8])
+            }
+            None => Self::cancelled(),
+        };
+        self.refresh_idle(KeyPath::new(0, 0));
+        reply
     }
 
     fn info(&mut self) -> Vec<u8> {
@@ -609,13 +866,15 @@ impl App {
             "host file (emulator, not one-way)".into()
         };
         let text = format!(
-            "{VERSION}\nseed: {} (TRNG entropy in keystore slots {}..={})\ncounters: {counters}\nbudget: {} signatures per key\ncombohash engine: {}\nBIO keccak worker: {}\napproval: {}",
+            "{VERSION}\nseed: {} (TRNG entropy, keystore slots {}..={})\ncounters: {counters}\nbudget: {} signatures per key\ncombohash engine: {}\nBIO keccak worker: {}\napproval: {}\nfault checks: each signature made twice and compared, verified by the signing engine, then again on the CPU (software Keccak)\n{}",
             match self.origin {
                 storage::SeedOrigin::Created => "created on this boot",
                 storage::SeedOrigin::Loaded => "loaded from the keystore",
+                storage::SeedOrigin::Replaced => "NEW: the stored seed no longer unwraps on this chip",
+                storage::SeedOrigin::Restored => "restored from 24 words on this device",
             },
             storage::SEED_SLOT,
-            storage::SEED_SLOT + 1,
+            storage::WRAP_SLOT + 1,
             self.signer.policy().budget,
             if self.signer.perm_mut().has_hw() { "available" } else { "not available" },
             if self.signer.perm_mut().has_bio() { "running on a BIO core" } else { "not available" },
@@ -624,6 +883,7 @@ impl App {
             } else {
                 "none: signing is refused"
             },
+            self.security.describe(),
         );
         protocol::response(Status::Ok, text.as_bytes())
     }
@@ -708,6 +968,17 @@ impl transport::Handler for App {
             protocol::CMD_SIGN_SPONSOR => self.sign_sponsor(payload),
             protocol::CMD_GET_STATUS => self.get_status(payload),
             protocol::CMD_GET_INFO => self.info(),
+            protocol::CMD_GET_SECURITY => {
+                self.security.pin_tries = storage::pin_tries_left(&mut self.store);
+                self.security.pin_set = storage::pin_is_set(&mut self.store);
+                protocol::response(Status::Ok, &self.security.encode())
+            }
+            protocol::CMD_SHOW_PHRASE => self.show_phrase(),
+            protocol::CMD_RESTORE => self.restore(),
+            protocol::CMD_WIPE => self.wipe(),
+            protocol::CMD_PASSPHRASE => self.passphrase(),
+            protocol::CMD_SET_PIN => self.set_pin(),
+            protocol::CMD_RESET_PIN => self.reset_pin(),
             protocol::CMD_KECCAK_PROBE => self.keccak_probe(payload),
             protocol::CMD_KECCAK_BENCH => self.keccak_bench(payload),
             _ => protocol::error(Status::UnknownCommand, "unknown command"),
@@ -722,7 +993,13 @@ fn job_of(cmd: u8) -> u8 {
         protocol::CMD_GET_STATUS => 3,
         protocol::CMD_KECCAK_PROBE => 4,
         protocol::CMD_KECCAK_BENCH => 5,
-        protocol::CMD_GET_INFO => 7,
+        protocol::CMD_GET_INFO | protocol::CMD_GET_SECURITY => 7,
+        protocol::CMD_SHOW_PHRASE
+        | protocol::CMD_RESTORE
+        | protocol::CMD_WIPE
+        | protocol::CMD_PASSPHRASE
+        | protocol::CMD_SET_PIN
+        | protocol::CMD_RESET_PIN => 11,
         _ => 9,
     }
 }
@@ -824,23 +1101,48 @@ fn main() -> ! {
             let (mut slots, counters) = (storage::Keystore::open(), storage::OwcCounters(storage::Keystore::open()));
             #[cfg(not(target_os = "xous"))]
             let (mut slots, counters) = (storage::HostFile::open(), storage::HostFile::open());
-            let (entropy, origin) = storage::load_or_create_entropy(&mut slots).expect("seed storage");
+            // the device keeps the seed wrapped under the chip's master key (storage.rs)
+            #[cfg(target_os = "xous")]
+            let mut chip_key = storage::Keystore::open();
+            #[cfg(target_os = "xous")]
+            let wrap: Option<&mut dyn storage::SeedWrap> = Some(&mut chip_key);
+            #[cfg(not(target_os = "xous"))]
+            let wrap: Option<&mut dyn storage::SeedWrap> = None;
+            let (entropy, origin, protection) = storage::load_or_create_entropy(&mut slots, wrap).expect("seed storage");
             match origin {
                 storage::SeedOrigin::Created => log::info!("new wallet: seed created from the chip TRNG and stored"),
                 storage::SeedOrigin::Loaded => log::info!("wallet seed loaded from the keystore"),
+                storage::SeedOrigin::Replaced => {
+                    log::error!("the stored seed no longer unwraps on this chip: a NEW wallet was created")
+                }
+                storage::SeedOrigin::Restored => {}
             }
             let seed = Seed::from_bytes(mnemonic_from_entropy(&entropy).to_seed_normalized(""));
-            drop(entropy);
             let policy = Policy {
                 budget: storage::DEVICE_BUDGET,
                 warn_at: storage::DEVICE_BUDGET / 4 * 3,
                 ..Policy::default()
             };
+            #[cfg(target_os = "xous")]
+            let security = security::read(&slots, protection);
+            #[cfg(not(target_os = "xous"))]
+            let security = security::read(protection);
+            match security.trust() {
+                security::Trust::Secure => log::info!("chip: secure boot"),
+                t => log::warn!("chip: {t:?}: {}", security.describe().replace('\n', "; ")),
+            }
             let mut app = App {
                 signer: Signer::new(Keccak::new(), seed, counters, policy),
                 sig: Box::new([0u8; SIG_LEN]),
                 origin,
+                security,
+                store: slots,
+                #[cfg(target_os = "xous")]
+                chip_key,
+                entropy,
+                idle_path: KeyPath::new(0, 0),
             };
+            JOB.store(6, Ordering::Relaxed);
             let t = Instant::now();
             let pk = app.signer.public_key(KeyPath::new(0, 0));
             log::info!(
@@ -866,6 +1168,9 @@ fn main() -> ! {
     if ui::Ui::enabled() {
         prog::spawn();
     }
+    // the screen and buttons on the board
+    #[cfg(all(target_os = "xous", feature = "panel"))]
+    panel::spawn();
     // the boot key derivation counts as a pending job until its reply is collected
     transport::serve(Dispatcher { to_worker, from_worker, busy: true, boot_job: true, started: Instant::now() })
 }

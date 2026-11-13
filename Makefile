@@ -4,7 +4,7 @@
 #   make install        tools (Rust, Foundry, Node) + submodules, npm, Python venv, Xous toolchain
 #   make devnet         start the Hegota devnet (+ Dora explorer) and deploy the contracts
 #   make flash          build the firmware and flash the Dabao
-#   make web            bridge + device window + wallet website (http://localhost:5173): pair here
+#   make web            bridge + device window + wallet website (http://localhost:5173): set the PIN, create the wallet
 #
 # The device screen opens with the device: `make flash` / `make boot` open it once the board
 # runs, `make emu` starts the emulator with it. If you plug the board in later, a screen that
@@ -28,15 +28,14 @@ FUNDED    := $(DEVNET)/funded.json
 # EIP-8141 VERIFY budget for the devnet's public mempool: a C12 VERIFY frame is ~214k gas
 VERIFY_GAS ?= 300000
 
-# Where the device screen and its Approve / Reject buttons live. Switch the default to `panel`
-# once the ST7789 is on the board (its driver is still to come; until then a panel build has
-# no approval screen and refuses to sign).
+# Where the device screen and its two buttons live. Switch the default to `panel` once the
+# ST7789 and the buttons are wired to the board (src/panel.rs; untested on hardware so far).
 SCREEN ?= virtual
 ifeq ($(SCREEN),virtual)
   VDISPLAY_FLAG := --vdisplay=true
   STACK_FLAGS   :=
 else ifeq ($(SCREEN),panel)
-  VDISPLAY_FLAG := --vdisplay=false
+  VDISPLAY_FLAG := --vdisplay=false --panel
   STACK_FLAGS   := --panel
 else
   $(error SCREEN must be `virtual` (laptop window) or `panel` (display on the board), not `$(SCREEN)`)
@@ -148,7 +147,7 @@ screens: ## render every device screen to PNGs in screens/ (no device needed)
 
 ## ---- companion + bridge (bridge on :7620 for tools, :7630 for browsers) -----
 
-.PHONY: web web-emu wallet wallet-emu web-only bridge bridge-emu extension companion info
+.PHONY: web web-emu wallet wallet-emu web-only bridge bridge-emu extension companion info security audit harden
 web: ## bridge + device window + wallet website on :5173, for the board (Ctrl+C stops all)
 	@$(ROOT)/tools/stack.sh --web $(STACK_FLAGS)
 
@@ -177,6 +176,16 @@ companion: ## typecheck and build the website and the extension
 
 info: ## ask the device (through the bridge) for its version, seed and engines
 	$(PY) $(ROOT)/tools/quazar_client.py info
+
+audit: ## boot1's audit of a board in its bootloader: boot code vs Baochip's published hashes, lifecycle counters (read-only)
+	$(PY) $(ROOT)/tools/audit.py $(if $(RAW),--raw,)
+
+harden: ## IRREVERSIBLE: WHAT=paranoid or WHAT=require-pq on a board in its bootloader (asks you to type a confirmation)
+	@test -n "$(WHAT)" || { echo "usage: make harden WHAT=paranoid|require-pq (read tools/harden.py first: it can't be undone)"; exit 2; }
+	$(PY) $(ROOT)/tools/harden.py $(WHAT)
+
+security: ## the chip's security state: developer mode, paranoid mode, alarms, seed storage, firmware id
+	$(PY) $(ROOT)/tools/quazar_client.py security
 
 ## ---- tests -------------------------------------------------------------
 

@@ -23,6 +23,10 @@ goals, architecture and milestones; tick milestone boxes there as work lands.
 
 ## Commands
 
+`/setup` (project skill, `.claude/skills/setup/SKILL.md`): devnet + contracts, flash the board (or
+`/setup emu`), bridge + device window + website, then waits for the user to set the PIN.
+Hardware security overview for users: `HARDWARE_SECURITY.md`.
+
 ```bash
 cargo test                                   # all tests
 cargo test -- --ignored                      # slow exhaustive tests
@@ -68,8 +72,19 @@ addresses to `companion/packages/core/src/devnet.json`). Chain ID 3151908, endpo
   (riscv binary + loader/xous/apps.uf2 in xous-core's target dir, replacing the burner images).
 - Flash: board in bootloader (`1d50:6196`, `BAOCHIP` mounted) -> copy the 3 uf2 + `sync`; start
   it with PROG or by writing `boot\r\n` to `/dev/ttyACM0` (1,000,000 baud). App = `1d50:6197`.
-- Approval: firmware feature `vdisplay` (default; `./build.sh ... --vdisplay=false` drops it ->
-  signing refused). Signing waits on an approval screen (60 s timeout). `tools/quazar_display.py
+- Approval: firmware feature `vdisplay` (default; the user has no panel yet). `panel` feature
+  (`./build.sh device --vdisplay=false --panel`, `SCREEN=panel`): ST7789 on SPI2 + buttons PB1/PB2
+  (`panel.rs`), compile-checked only, never run on hardware. Neither -> signing refused.
+  Input screens (`Screen::Input`, ui kinds 3 PIN / 4 other) take the two buttons as bits
+  (left 0, right 1); flows in `flows.rs` behind the `Io` trait (unit tests script the presses):
+  8-bit signing PIN (SET_PIN 0x0E set/change, RESET_PIN 0x0F = 24 words then new PIN), asked after
+  Approve on every SIGN_*; NO_PIN 13 / PIN_LOCKED 14; 5 wrong -> signing locked (no wipe) until a
+  reset; attempts on one-way counter 232, record in slots 304/305. SHOW_PHRASE 0x0A (PIN first),
+  RESTORE 0x0B (binary search over the BIP-39 list), WIPE 0x0C, PASSPHRASE 0x0D (RAM only).
+  No pairing: the bridge relays for any local client (the user chose this). Emulator tests set
+  PIN 0b1011_0010, then change it.
+- SIGN_TX engine bit 7 = token hints (symbol/decimals, shown "from the app").
+- Signing waits on an approval screen (60 s timeout), then the PIN. `tools/quazar_display.py
   [--emu]` draws the screen + Approve/Reject and is the bridge to the device on 127.0.0.1:7620;
   the client and `dabao-tx.mjs` go through it by default. The chip renders the screen
   (`screen.rs`, embedded-graphics, 240x240, 16-colour palette, for the target 1.54" ST7789 SPI
@@ -80,7 +95,12 @@ addresses to `companion/packages/core/src/devnet.json`). Chain ID 3151908, endpo
   buttons, not touch targets.
 - Client: `tools/.venv/bin/python tools/quazar_client.py [--hid|--port 7610] info|pubkey|status|
   sign-test|compare|keccak-bench` (venv: `tools/requirements.txt`, pygame + hidapi).
-- On-chip state: seed (TRNG) in keystore app slots 300/301; one-way counter per key at
+- On-chip state: seed (TRNG) AES-KWP wrapped by the keystore under the chip master key in app slots
+  302/303 (older plain seeds in 300/301 are migrated and wiped, `storage.rs`); chip lifecycle
+  (developer/paranoid/PQ-boot/alarms) read at boot by `security.rs`, CMD_GET_SECURITY 0x09, shown
+  on the idle screen and in the companion; every signature re-verified with SoftKeccak on the CPU
+  (`Policy::cpu_check`). Boot1 tools: `make audit` (read-only), `make harden WHAT=...`
+  (IRREVERSIBLE, never run it unasked); one-way counter per key at
   200 + account*4 + generation, 8 accounts x 4 generations (each line ~10k increments; budget 8,192/key). Every device
   signature permanently advances a counter. Rotation: account contract `rotateKey` to the next
   generation, only to this device's own next key; last 16 signatures per key reserved for it

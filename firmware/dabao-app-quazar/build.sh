@@ -8,35 +8,52 @@
 # Options:
 #   --vdisplay[=true|false]   approval screen on the laptop (tools/quazar_display.py).
 #                             Default: true (no real display yet). With false the firmware has no
-#                             approval UI and refuses to sign.
+#                             approval UI and refuses to sign, unless --panel.
+#   --panel                   the ST7789 panel + two buttons on the board (src/panel.rs; untested
+#                             on hardware until the panel is wired). Use with --vdisplay=false.
 set -e
 cd "$(dirname "$0")"
 XOUS=$(cd ../../xous-core 2>/dev/null && pwd) || { echo "xous-core submodule missing: run 'make setup' (or git submodule update --init xous-core)" >&2; exit 1; }
 what=all
 vdisplay=true
+panel=false
 for arg in "$@"; do
     case "$arg" in
         emu|device|all) what=$arg ;;
         --vdisplay|--vdisplay=true) vdisplay=true ;;
         --vdisplay=false|--no-vdisplay) vdisplay=false ;;
-        *) echo "usage: $0 [emu|device|all] [--vdisplay[=true|false]]" >&2; exit 2 ;;
+        --panel) panel=true ;;
+        *) echo "usage: $0 [emu|device|all] [--vdisplay[=true|false]] [--panel]" >&2; exit 2 ;;
     esac
 done
 if [ "$vdisplay" = true ]; then
     feat_default=()
     echo "approval UI: virtual display (run tools/quazar_display.py on the laptop)"
+elif [ "$panel" = true ]; then
+    feat_default=(--no-default-features)
+    echo "approval UI: the ST7789 panel and two buttons on the board"
 else
     feat_default=(--no-default-features)
-    echo "approval UI: none (signing will be refused until a real display backend exists)"
+    echo "approval UI: none (signing is refused)"
 fi
+panel_feat=()
+[ "$panel" = true ] && panel_feat=(--features panel)
+# the source revision the device reports (CMD_GET_SECURITY, info): compare it with the release
+export QUAZAR_GIT=$(git -C ../.. describe --always --dirty --tags 2>/dev/null || echo unknown)
+echo "firmware id: $QUAZAR_GIT"
 if [ "$what" = emu ] || [ "$what" = all ]; then
     cargo build --release "${feat_default[@]}"
     echo "emulator binary: $(pwd)/target/release/quazar"
     echo "run it:          (cd $XOUS && cargo xtask dabao-emu $(pwd)/target/release/quazar)"
 fi
 if [ "$what" = device ] || [ "$what" = all ]; then
-    cargo build --release --target riscv32imac-unknown-xous-elf --features board-dabao,bao1x "${feat_default[@]}"
+    cargo build --release --target riscv32imac-unknown-xous-elf --features board-dabao,bao1x "${panel_feat[@]}" "${feat_default[@]}"
     app_elf="$(pwd)/target/riscv32imac-unknown-xous-elf/release/quazar"
     (cd "$XOUS" && cargo xtask dabao "$app_elf" --feature usb-bao1x/generic-hid)
     echo "device images:   $XOUS/target/riscv32imac-unknown-xous-elf/release/{loader,xous,apps}.uf2"
+    # what was built, for comparing a flashed board or another build with this one
+    imgs="$XOUS/target/riscv32imac-unknown-xous-elf/release"
+    { echo "firmware $QUAZAR_GIT"; (cd "$imgs" && sha256sum loader.uf2 xous.uf2 apps.uf2); (cd "$(dirname "$app_elf")" && sha256sum quazar); } \
+        > target/firmware-hashes.txt
+    echo "image hashes:    $(pwd)/target/firmware-hashes.txt"
 fi

@@ -14,9 +14,19 @@ There are two ways to run Quazar:
 Both paths share the same chain, contracts and companion app. Do **Part 1** and **Part 2**
 first, then **Part 3 (emulator)** or **Part 4 (board)**, then **Part 5** to use the wallet.
 
+> **The fastest way: ask Claude to run `/setup`.** In Claude Code, in this repository, `/setup`
+> sets the wallet up for you: it checks the tools, starts the devnet (or reuses a running
+> one) and deploys the contracts, builds and flashes the firmware to the Dabao (it tells you
+> when to hold PROG and plug the board in), and starts the bridge, the device window and the
+> wallet website. It stops when everything runs and the website waits for you to set the
+> signing PIN on the device. `/setup emu` uses the emulator instead of a board; `/setup
+> fresh` starts a new chain. The rest of this guide explains each of those steps by hand.
+
 > Devnet only. Quazar is a research wallet: the C12 signature scheme is unaudited, the
-> virtual display is a development stand-in, and the seed cannot be backed up yet (see
-> [Security model](#9-security-model-and-current-limits)). Don't use it with real funds.
+> virtual display is a development stand-in, and the board runs developer-signed firmware
+> (see [Security model](#9-security-model-and-current-limits)). Don't use it with real
+> funds. How the wallet uses the Baochip's hardware for security, in one place:
+> [HARDWARE_SECURITY.md](HARDWARE_SECURITY.md).
 
 ---
 
@@ -31,8 +41,9 @@ first, then **Part 3 (emulator)** or **Part 4 (board)**, then **Part 5** to use 
 7. [The Chrome extension and dApps](#7-the-chrome-extension-and-dapps)
 8. [Testing](#8-testing)
 9. [Security model and current limits](#9-security-model-and-current-limits)
-10. [Troubleshooting](#10-troubleshooting)
-11. [Reference](#11-reference)
+10. [Verify your device](#10-verify-your-device)
+11. [Troubleshooting](#11-troubleshooting)
+12. [Reference](#12-reference)
 
 ---
 
@@ -142,10 +153,12 @@ flowchart LR
 | What | Scheme | Runs on | Why |
 |---|---|---|---|
 | Seed entropy (32 bytes) | hardware random numbers | Baochip **TRNG** | the only secret; made on the chip, never leaves it |
-| Seed storage | keystore application slots 300/301 | Baochip **keystore** | survives power-off; only this app reads it |
+| Seed storage | AES-KWP wrapped under the chip's master key, keystore slots 302/303 | Baochip **keystore** | the stored blob is useless off this chip, and stops unwrapping if the chip's lifecycle changes |
 | Seed to mnemonic to seed bytes | BIP-39 (24 words), PBKDF2-HMAC-SHA512 | main CPU | standard derivation, so a backup format exists later |
 | Per-key secrets | HMAC-SHA512, label `quazar/c12/v1`, per (account, key generation) | main CPU | 8 accounts × 4 keys from one seed |
 | Transaction signature | **SPHINCS- C12** (hash-based, post-quantum), ~36,600 Keccak calls | **combohash engine + CPU in parallel** | quantum-safe, and cheap enough to verify on chain |
+| Fault checks | each signature made twice and compared, verified by the signing engine, then **verified again with the CPU's software Keccak** | engine + CPU | a glitched or faulty engine can't release a signature the honest key doesn't accept |
+| Chip lifecycle | developer mode, paranoid mode, PQ-boot, glitch alarms | Baochip **one-way counters** (boot-owned) | shown on the device and in the companion ([10](#10-verify-your-device)) |
 | Keccak-f[1600] permutation | the core of every C12 hash | combohash engine (SHA3 mode) and CPU together; optionally a **BIO core** | the engine and CPU each permute half of the hashes, 1.46× faster |
 | Signature budget | count per key | Baochip **one-way counters** (slots 200 + account×4 + generation) | hash-based keys wear out; a counter can't be rolled back |
 | Transaction hash the device signs | keccak256 of the EIP-8141 sig-hash preimage | main CPU | the device computes it from the tx it decoded, not from a hash the laptop sends |
@@ -173,8 +186,9 @@ switches to a new key after that ([6.5](#65-signing-keys-and-key-switching)).
   and can't be reset.
 - **BIO cores:** small PicoRV32 cores next to the CPU. Quazar runs a C Keccak on one
   (`firmware/bio-keccak`). It's correct but about 7× slower than the CPU, so it isn't
-  used for speed. It's there as a second, separate piece of silicon (planned use: checking
-  each signature independently).
+  used for speed. It's there as a second, separate piece of silicon.
+- **Keystore key wrap:** the seed is stored wrapped (AES-KWP) under a master key that the
+  keystore derives inside the chip and never hands out ([10.4](#104-the-seed-is-bound-to-the-chip)).
 
 ---
 
@@ -286,8 +300,10 @@ get. Amounts and counters use seven-segment digits. When the frame changes, the 
 only the changed rows, run-length encoded with a 16-colour palette (a full frame is about
 3–4.5 KB). The window only turns palette indices into pixels.
 
-The two buttons under the screen (or the Left / Right arrow keys) stand in for the board's
-two physical buttons. An approval waits 60 seconds, then counts as a reject.
+The two buttons under the screen (or the Left / Right arrow keys, or 0 / 1) stand in for
+the board's two physical buttons. On an approval they are Reject / Approve; on input screens
+(the PIN, recovery words, word-by-word restore) they are **left = 0** and **right = 1**. An
+approval waits 60 seconds, then counts as a reject.
 
 ---
 
@@ -333,13 +349,19 @@ sitting in the bootloader (the same as pressing PROG) and opens the screen.
 ### 5.3 What the board does on first boot
 
 1. Xous starts the system services, then the Quazar app.
-2. **Seed.** The app reads keystore slots 300/301. If they're empty (first boot), it takes
-   32 bytes from the **TRNG**, stores them with a checksum header, and reads them back to
-   make sure. Later boots load them. The seed never leaves the chip; no command exports it.
+2. **Seed.** The app reads its wrapped seed from keystore slots 302/303 and has the
+   keystore unwrap it. On first boot it takes 32 bytes from the **TRNG**, has the keystore
+   wrap them under the chip's master key, stores the blob, and unwraps it again to make
+   sure. A plain seed left by older firmware (slots 300/301) is wrapped on the first boot
+   with this firmware and its plain slots are wiped, so the wallet stays the same. The seed
+   never leaves the chip; no command exports it.
 3. **Account 1's key.** The worker thread derives Account 1's C12 public key straight away
    (about 6,000 Keccak permutations), so the first request is fast.
 4. **Home screen.** It shows the signatures left on the key, the account, the key in use
-   and the scheme.
+   and the scheme. Its bottom line is the chip's own security state: green *Waiting for the
+   Quazar app* on a secure-boot chip, amber *Developer mode: seed not safe* on a Dabao
+   running Quazar today (see [10](#10-verify-your-device)), red if the chip recorded glitch
+   or tamper alarms.
 5. **Hardware jobs.** The combohash engine is set up for Keccak, and a BIO core loads its
    Keccak program.
 
@@ -350,7 +372,8 @@ make info
 ```
 
 This prints the seed source (`loaded from the keystore`), the counter slots, the
-8,192-signature budget per key, the combohash engine and the BIO worker.
+8,192-signature budget per key, the combohash engine, the BIO worker, the fault checks and
+the chip's security state. `make security` prints just the security state.
 
 ### 5.4 Run the wallet with the board
 
@@ -384,9 +407,12 @@ make flash SCREEN=panel   # firmware for the display on the board; the bridge ru
 `SCREEN` works on every firmware and bridge command (`firmware*`, `flash`, `boot`, `emu`,
 `web*`, `bridge`). With `virtual`, the screen is a window on the laptop. That's
 convenient, but **not a trust boundary**: software on the laptop could fake the screen or
-the button presses. With `panel`, the firmware drives a display and buttons on the board
-itself. The ST7789 driver isn't written yet, so a `panel` build refuses to sign for now.
-Once it exists, the default becomes `panel`.
+the button presses, and on a development board it sees the recovery words and PIN entry too
+(the device warns on those screens). With `panel`, the firmware drives the ST7789 and two
+buttons on the board itself (`src/panel.rs`: SPI2 on PC0/PC1/PC3, DC on PC2, reset PB4,
+backlight PB5, buttons on PB1 = left / 0 and PB2 = right / 1, to GND). That driver is
+written but **hasn't run on hardware yet**; once the panel is wired and checked, the default
+becomes `panel`.
 
 **PROG as Approve.** On the board, pressing **PROG** during an approval screen approves it,
 just like the on-screen Approve. It does nothing at other times.
@@ -399,10 +425,14 @@ Everything here works the same on the emulator and the board. The only differenc
 speed (the board takes about 4 s per signature) and that the board's state is in real
 hardware.
 
-### 6.1 Pair: "Connect your Quazar" and "Create wallet"
+### 6.1 First start: "Connect your Quazar", the PIN, "Create wallet"
 
 Open http://localhost:5173.
 
+- **Set your signing PIN.** A new (or erased) device has no PIN yet, so the page asks for
+  one first: click **Set PIN on the device** and choose it there, 8 presses (left = 0,
+  right = 1), then the same 8 again. The device asks for it after you approve every
+  signature ([6.8](#68-pin-recovery-words-passphrase-erase)).
 - **No device found.** The page shows *Connect your Quazar*. The wallet only works with a
   Quazar; there's no software-wallet or import option. It checks for the device every 3
   seconds.
@@ -416,7 +446,9 @@ Inside:
   pkRoot, 0)`, a CREATE2 address that's known before the contract exists.
 - **Per-device data.** The wallet keeps its lists (accounts, activity, multisigs, sponsor
   requests) per device, keyed by the device's first public key and the factory. Two
-  devices, or the emulator and a board, never mix.
+  devices, or the emulator and a board, never mix. When a different wallet answers than last
+  time (another device, or this one restored, erased or on a passphrase) the home panel says
+  so once.
 - **Secrets.** The website stores only addresses, settings and history. It never sees the seed
   or a private key.
 
@@ -445,10 +477,16 @@ seven-segment digits, the **signatures left** on the current key and **Key N of 
 4. **The screen** shows the amount large, the full recipient address in four-character
    groups, which account is signing, the most it can cost in fees, the chain and nonce, and
    a 60-second bar that turns amber, then red. The device allows **one call per
-   transaction**, so nothing can hide behind the first one. Contract calls it knows (ERC-20
-   transfer and approve, multisig actions, key switches) are shown in full. Anything it can't
-   decode gets an amber **BLIND** heading.
-5. **You approve** (on-screen button, arrow key, or PROG).
+   transaction**, so nothing can hide behind the first one. Contract calls it knows are
+   shown in full: ERC-20 `transfer` / `approve` / `transferFrom`, ERC-721 and ERC-1155
+   transfers, `setApprovalForAll` (with an *EVERY NFT* warning), WETH wrap / unwrap,
+   multisig actions, key switches. Anything it can't decode gets an amber **BLIND** heading.
+   **Token names:** the device doesn't know tokens, so the wallet reads `symbol()` and
+   `decimals()` from the token contract and sends them along; the device then shows
+   *1.5 USDC\** and notes that the name and decimals come from the app. The token's address
+   is always on the screen too.
+5. **You approve** (on-screen button, arrow key, or PROG), **then enter the PIN** on the
+   device: 8 presses. A wrong PIN signs nothing and uses one of 5 tries.
 6. **Signing:**
    - **Counter first.** The key's **one-way counter** goes up by one before any signature
      exists. A crash can waste a slot, but can never reuse one.
@@ -529,6 +567,42 @@ needed. Your account is added as the first owner. Creating, proposing (which cou
 approval), approving and executing are each a transaction your device signs. Other owners
 can be other Quazar accounts or any Ethereum address.
 
+### 6.8 PIN, recovery words, passphrase, erase
+
+Everything here happens **on the device**, with its two buttons; the wallet website only
+starts it (Settings → **Recovery**) and waits. On a development board the device window draws
+the screen, so the laptop sees it too, and the device says so on those screens.
+
+- **Signing PIN: 8 binary digits.** Left button = 0, right = 1, one press per digit: 256
+  possible PINs. Set in the first-time setup (entered twice) and asked **after you approve
+  every signature**; the device refuses to sign without one. Each attempt advances a
+  **one-way counter** *before* the PIN is checked, so cutting the power doesn't hide a wrong
+  guess; a right PIN resets the count. **After 5 wrong PINs in a row signing locks**: even
+  the right PIN is refused until you reset it with your words (5 tries out of 256: a thief
+  guesses right about 2% of the time). The wallet itself is untouched. The PIN record is a
+  salted hash in the key store.
+- **Change PIN.** Settings → Recovery: the current PIN, then the new one twice.
+- **Forgot PIN.** Settings → Recovery: enter this wallet's **24 recovery words** on the
+  device (the same word-by-word search as a restore, about 12 presses a word). If they are
+  this wallet's, you choose a new PIN, which also unlocks signing. Another wallet's words
+  change nothing.
+- **Show recovery words.** The PIN again (it counts as a try), a warning, then the **24
+  BIP-39 words**, 6 per page (right = next, left = back). Write them on paper. They never
+  go to the laptop as data; on the virtual display the laptop sees the pixels.
+- **Restore from 24 words.** Replaces the device's wallet. Each word is found by **binary
+  search** over the 2,048-word list: the device shows a word from the middle of what's left
+  and you answer *my word comes earlier* (left) or *this word or later* (right). 11 answers
+  find any word, then you confirm it (12 presses a word, about 290 in all). The BIP-39
+  checksum is checked at the end; a wrong word means start over.
+- **Use a passphrase.** The same 24 words plus a passphrase give a completely separate set
+  of accounts (a "hidden wallet"). The passphrase is entered character by character with the
+  same search over the printable ASCII characters (7 answers each, *DONE* first), isn't
+  stored, and lasts until the device restarts. The home screen says *Wallet: Passphrase*.
+  Both wallets share the device's per-key signature counters.
+- **Erase device.** Two confirmations (*KEEP* is the safe side), then the seed and PIN are
+  deleted and a new seed comes from the TRNG; the wallet then asks you to set a new PIN. The signature counters
+  stay: they only go up.
+
 ---
 
 ## 7. The Chrome extension and dApps
@@ -576,7 +650,14 @@ What each one covers:
   - `personal_sign` and EIP-712, each checked through ERC-1271;
   - a sponsored send (checks the payer and that the sender paid no gas);
   - a key switch and a send with the new key;
-  - a multisig create → propose → approve → execute.
+  - a multisig create → propose → approve → execute;
+  - signing refused before a PIN exists, setting the PIN, a wrong PIN (nothing signed, one
+    try used, the right PIN restores the count), changing the PIN; the security report; the
+    recovery words (PIN again, 4 pages); a cancelled erase. Every signature in the run is
+    approved and then confirmed with the PIN.
+
+  Restore, passphrase, Forgot PIN and the PIN lock are covered by the firmware tests, which drive the
+  same flows with scripted button presses.
 
   It refuses to run if the bridge is talking to a real board, so it can never approve
   anything on your hardware.
@@ -588,6 +669,11 @@ What each one covers:
 ## 9. Security model and current limits
 
 **What the design protects:**
+
+- **A PIN for every signature**, entered on the device after Approve, with a one-way
+  attempt counter; 5 wrong in a row lock signing until a reset with the recovery words.
+- **A backup exists.** The 24 words are shown on the device after its PIN, and a wallet can
+  be restored from them on the device.
 
 - **The seed stays on the chip.** It's made by the TRNG and kept in the keystore, and no
   command exports it.
@@ -616,25 +702,188 @@ A security review (2026-11-13) found and fixed four holes in these rules:
 
 **Not done yet** (development build):
 
-- **Virtual display.** Until the panel driver exists, the laptop draws the screen and sends
-  the button presses. Malware on the laptop could fake an approval (it still couldn't read
-  the seed).
-- **No seed backup.** A lost or broken device means lost funds. The plan is to show the 24
-  words once on the device's own screen, plus a PIN.
+- **Virtual display.** Until the panel is wired, the laptop draws the screen and sends the
+  button presses. Malware on the laptop could fake an approval, and on a development board
+  it sees the recovery words and the PIN as you enter them.
+- **8-bit PIN.** Two buttons make a binary PIN: 256 choices, 5 tries, then signing locks. It
+  stops a casual thief, not someone who can reflash the board (developer mode, below).
+- **Any local program can reach the bridge.** It relays to the device for any program on
+  this computer (and pages on localhost or browser extensions), as before. They can read
+  addresses and put requests on the screen; signing still needs Approve and the PIN on the
+  device.
 - **Emulator.** Its seed and counters are a plain file. It exists for development only.
 - **Devnet faucet key.** The companion config contains a public, funded devnet key for
   "Get 1 devnet ETH" and deployments. It must go before any real network.
-- **Unaudited.** C12 and its verifier are research code and not a NIST parameter set; the
-  firmware images are signed with xous-core's development keys.
+- **Developer mode.** Quazar images are signed with xous-core's public developer key, so
+  every Dabao running Quazar is in developer mode: anyone who can reflash it can run code
+  that reads its storage, including the wrapped seed (which the keystore unwraps for any
+  developer-signed app). [Section 10](#10-verify-your-device) explains why, and what it
+  would take to leave it.
+- **Unaudited.** C12 and its verifier are research code and not a NIST parameter set.
 
 ---
 
-## 10. Troubleshooting
+## 10. Verify your device
+
+A hardware wallet is only as trustworthy as the chip under it. Most secure chips ask you to
+trust the vendor. The Baochip-1x is built so you can check it yourself, layer by layer:
+the silicon, then the boot code, then the firmware, then what the firmware reports. This
+section goes through each layer, with the command for it.
+
+### 10.1 What "verifiable" means for the Baochip
+
+- **The design is mostly open.** The RTL (source) of everything that computes on your data
+  is public: the CPUs, the hash, AES and big-number engines, the BIO cores, the TRNG, the
+  key store. The closed parts are the AXI bus fabric, the USB PHY and the analog blocks
+  (clocks, regulators, I/O pads). They sit at the edge of the chip and are mostly wiring,
+  so they can be checked from outside.
+- **The physical chip can be inspected (IRIS).** Silicon is transparent to short-wave
+  infrared light (about 1050 nm). A camera with its IR-blocking filter removed, pointed at
+  the back of the die, sees the chip's layout through the silicon without opening it.
+  This is **IRIS** (Infra-Red In-Situ inspection). The Baochip's package exposes the back
+  of the die for this, and its layout is published to compare with. IRIS shows the large
+  blocks and their wiring, enough to spot added circuitry (a hardware trojan), a swapped
+  die or a layout that doesn't match. It can't resolve single transistors; that level is
+  left to the chip's own self-tests.
+- **The boot code can be checked.** boot0 (burned in at the factory, can't be changed)
+  checks boot1, boot1 checks the loader, the loader checks the kernel and apps. Each
+  release of boot0/boot1 is built with a reproducible toolchain, and Baochip publishes the
+  expected hashes ("Baobit Audit References" in `xous-core/bao1x-boot/README.md`).
+- **The chip keeps its lifecycle in one-way counters.** Counters that only boot0/boot1 can
+  advance, and nothing can reset, record whether the chip has run developer-signed code,
+  whether paranoid mode or post-quantum boot is on, and how many glitch alarms it saw.
+
+Sources: [bunnie's Baochip-1x post](https://www.bunniestudios.com/blog/2026/baochip-1x-a-mostly-open-22nm-soc-for-high-assurance-applications),
+[the IRIS paper](https://arxiv.org/abs/2303.07406),
+[Dabao on Crowd Supply](https://www.crowdsupply.com/baochip/dabao), and in this repo
+`xous-core/bao1x-boot/BOOTCHAIN.md` and `PQ.md`.
+
+### 10.2 Developer mode, and why every Quazar board is in it
+
+boot0 trusts four ed25519 keys: three of Baochip's and a fourth, the **developer key**,
+whose private half is public (`xous-core/devkey/dev.key`). The first time a chip boots
+anything signed with the developer key, boot0 **erases the chip's secret-key area** and
+sets the `DEVELOPER_MODE` counter for good. From then on the chip runs any
+developer-signed code, which means anyone who can reflash it can also run code that reads
+whatever apps stored on it.
+
+Quazar's images are signed with the developer key, because only Baochip holds the other
+three (custom boot keys are offered for orders of 10,000+ chips). So a Dabao running
+Quazar is always in developer mode, and boot1 refuses to `lockdown` (disable developer
+mode) while its own signature is the developer key. Leaving developer mode needs a Quazar
+release signed by Baochip, or a chip batch with Quazar's own key in boot0.
+
+That's fine for the devnet, and the device says so instead of hiding it: amber *Developer
+mode: seed not safe* on the home screen, a notice on the companion's home panel, and the
+details under **Settings → Device check**.
+
+### 10.3 Check the layers
+
+**The silicon (IRIS).** Follow the IRIS paper and bunnie's post: a modified camera, a
+1050 nm light source, the board turned over. Compare what you see with the published die
+image. This needs no software and changes nothing.
+
+**The boot code and the lifecycle counters.** Put the board in its bootloader (unplug it,
+hold PROG, plug it back in), then:
+
+```bash
+make audit
+```
+
+This sends boot1's read-only `audit` command over the serial console and checks the reply:
+
+- the SHA-512 of boot0's and boot1's code in your chip against Baochip's published
+  references (a newer boot1 than this xous-core checkout knows is flagged, not failed);
+- the board, boot1 version and serial number;
+- developer mode (the loader is signed with the developer key; the secret-key area is
+  erased), paranoid mode, PQ boot signatures required, glitch alarms.
+
+`make audit RAW=1` also prints boot1's whole report. Afterwards, `make boot` starts Quazar.
+
+**The firmware.** `make firmware-device` records what it built in
+`firmware/dabao-app-quazar/target/firmware-hashes.txt`: the source revision
+(`git describe`) and the SHA-256 of `loader.uf2`, `xous.uf2`, `apps.uf2` and the app.
+The firmware reports the same revision, so you can match a board to a build.
+
+**What the running firmware sees.** With a bridge running:
+
+```bash
+make security
+```
+
+```
+chip               Baochip-1x
+developer mode     yes
+paranoid mode      no
+PQ boot required   no
+possible attacks   0
+seed storage       wrapped with the chip key
+firmware           v0.x-...-g1234abc
+```
+
+The same report is in the companion under **Settings → Device check**. The firmware reads
+the counters at boot (and asks the keystore's own developer-mode check too), so it can
+show them but not change them. On the emulator it says *emulator*: there is no chip.
+
+### 10.4 The seed is bound to the chip
+
+The keystore derives a **master key** inside the chip from its root secret, its
+anti-readout decoy keys, its UUID and its lifecycle (`dev`, `sec`, `tampered`), and offers
+AES key wrapping (AES-KWP) under it without handing the key out. Quazar stores only the
+wrapped seed:
+
+- read out of the chip's memory, or copied to another chip, the blob is useless;
+- if a secure-boot chip is ever switched into developer mode (the only way to run code
+  that could read the seed), its master key changes and the seed **can no longer be
+  unwrapped**: it's gone instead of stolen.
+
+On today's developer-mode Dabao this protects less: any developer-signed app can ask the
+keystore to unwrap. And because there is no seed backup yet, a wallet whose seed stops
+unwrapping is lost (the device then starts a new wallet and says *NEW* in `make info`).
+That only happens if the chip's lifecycle changes, not on reflashing Quazar.
+
+### 10.5 Fault checks
+
+Hash-based signatures have a known weak spot: a glitch (a voltage or clock fault) during
+signing can produce a faulty signature, and faulty signatures can leak key material. The
+C12 signer signs each message twice and compares, then verifies the signature with the
+same engine. The firmware adds an independent check: it derives keys on the CPU, and
+before releasing a signature verifies it again with the **CPU's software Keccak**. A
+hash engine that is faulty or tampered with in a consistent way would pass its own checks,
+but not this one. The cost is one verification on the CPU (about 1,000 Keccak calls). On a
+failure the signature is wiped and the screen shows **FAULT: Signature withheld**.
+
+### 10.6 Hardening switches (irreversible)
+
+boot1 has two switches that harden the chip for good. `make harden` sends them for you,
+after checking the chip and asking you to type a confirmation phrase with its serial
+number. They're **one-way**: nothing turns them off, on that chip, ever.
+
+```bash
+make harden WHAT=paranoid      # glitch detectors on a hair trigger; alarms past a limit wipe the chip
+make harden WHAT=require-pq    # every boot stage must carry an SLH-DSA signature too
+```
+
+- **Paranoid mode** suits a device holding real funds. On a development board it's a risk:
+  rough handling or noisy USB power can raise alarms, and enough alarms wipe the chip.
+- **PQ boot required** makes the boot chain post-quantum like the wallet's signatures.
+  Quazar's loader and kernel already carry SLH-DSA signatures (xous-core signs them with its
+  PQ developer key by default), and `make harden` refuses unless boot1 and the installed
+  loader do. Firmware without PQ signatures stops booting after this.
+
+Neither leaves developer mode ([10.2](#102-developer-mode-and-why-every-quazar-board-is-in-it)).
+
+---
+
+## 11. Troubleshooting
 
 | Symptom | Cause and fix |
 |---|---|
 | `make doctor` shows something MISSING | run what `make install` printed, then open a new terminal |
 | Website stays on *Connect your Quazar* | no bridge running, or no device behind it: `make web` / `make web-emu`; on the board, check `lsusb` shows `1d50:6197` |
+| *Set a signing PIN on the device first* | the first-time setup's **Set PIN on the device**, or Settings → Recovery → Change PIN |
+| *Wrong PIN on the device (N tries left)* | nothing was signed; try again with the right PIN, or Settings → Recovery → Forgot PIN |
+| *Signing is locked after 5 wrong PINs* | Settings → Recovery → **Forgot PIN**: your 24 words on the device, then a new PIN |
 | `make flash` keeps waiting for BAOCHIP | the board started the app: unplug it, hold PROG, plug it back in |
 | Board stuck in the bootloader (`1d50:6196`) after flashing | `make boot`, or press PROG |
 | `open failed` / permission error on USB | the udev rule from [5.1](#51-what-you-need) |
@@ -646,15 +895,15 @@ A security review (2026-11-13) found and fixed four holes in these rules:
 
 ---
 
-## 11. Reference
+## 12. Reference
 
 ### Ports
 
 | Port | What |
 |---|---|
 | 7610 | emulator's device link (TCP) |
-| 7620 | bridge for command-line tools (raw device frames) |
-| 7630 | bridge for browsers (HTTP JSON API: `device.info`, `device.status`, `device.pubkey`, `device.signTx`, `device.signMessage`, `device.signSponsor`) |
+| 7620 | bridge for command-line tools (raw device frames, relayed as they are) |
+| 7630 | bridge for browsers (HTTP JSON API: `device.info`, `device.security`, `device.status`, `device.pubkey`, `device.signTx`, `device.signMessage`, `device.signSponsor`, `device.setPin`, `device.resetPin`, `device.showPhrase`, `device.restore`, `device.wipe`, `device.passphrase`) |
 | 5173 | wallet website |
 
 ### Device protocol
@@ -669,10 +918,19 @@ progress, and the client polls `RESULT` (0x20) until the job finishes.
 | 0x04 | GET_STATUS | used / remaining signatures, switch recommended |
 | 0x05 | GET_INFO | seed source, counters, budget, engines, approval UI |
 | 0x03 | SIGN_TEST | benchmarks: signs a test digest of a host value, never valid on chain |
-| 0x06 | SIGN_TX | decode + show + sign a frame transaction (one call per transaction) |
+| 0x06 | SIGN_TX | decode + show + sign a frame transaction (one call per transaction; optional token symbol / decimals hints) |
 | 0x07 | SIGN_MESSAGE | personal_sign / EIP-712 for ERC-1271 |
 | 0x08 | SIGN_SPONSOR | show a sponsored tx + sign this account's approval |
-| 0x30 / 0x31 | DISPLAY_POLL / DISPLAY_INPUT | virtual display frames / button presses |
+| 0x09 | GET_SECURITY | chip lifecycle (developer / paranoid / PQ boot / alarms), seed storage, PIN set and tries left, passphrase, firmware revision |
+| 0x0A | SHOW_PHRASE | the PIN again, then the 24 words on the device's screen |
+| 0x0B | RESTORE | 24 words entered on the device replace the seed |
+| 0x0C | WIPE | erase seed and PIN (two confirmations), new seed (then SET_PIN) |
+| 0x0D | PASSPHRASE | passphrase entered on the device selects that wallet until restart |
+| 0x0E | SET_PIN | choose the signing PIN on the device, or change it (current PIN first) |
+| 0x0F | RESET_PIN | forgot it: this wallet's 24 words on the device, then a new PIN |
+
+Every SIGN_* asks for the PIN on the device after Approve: NO_PIN (13) before one is set,
+PIN_LOCKED (14) after 5 wrong in a row.
 
 ### Where things live
 
@@ -684,9 +942,10 @@ progress, and the client polls `RESULT` (0x20) until the job finishes.
 | `firmware/bio-keccak` | Keccak in C for a BIO core |
 | `contracts/` | C12Verifier, QuazarAccount (Yul), factories, multisig |
 | `companion/` | wallet core library, website, Chrome extension |
-| `tools/` | bridge + device window, device client, deploy, flash, test scripts |
+| `tools/` | bridge + device window, device client, deploy, flash, boot1 audit and hardening, test scripts |
 | `devnet/`, `xous-core/` | submodules (sections 1 and 3.1) |
 
-See also: [README.md](README.md) (overview and commands), [PLAN.md](PLAN.md) (design
+See also: [HARDWARE_SECURITY.md](HARDWARE_SECURITY.md) (every hardware-based protection in one
+place), [README.md](README.md) (overview and commands), [PLAN.md](PLAN.md) (design
 decisions and milestones), [firmware README](firmware/dabao-app-quazar/README.md) (firmware
 internals and measurements).

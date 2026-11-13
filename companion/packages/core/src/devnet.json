@@ -1,10 +1,10 @@
 {
   "chainId": 3151908,
-  "rpcUrl": "http://127.0.0.1:32781",
-  "explorerUrl": "http://127.0.0.1:32789",
+  "rpcUrl": "http://127.0.0.1:32770",
+  "explorerUrl": "http://127.0.0.1:32778",
   "contracts": {
     "c12Verifier": "0xb4b46bdaa835f8e4b4d8e208b6559cd267851051",
-    "accountFactory": "0x8f0342a7060e76dfc7f6e9debfad9b9ec919952c",
+    "accountFactory": "0x17435cce3d1b4fa2e5f8a08ed921d57c6762a180",
     "multisigFactory": "0x703848f4c85f18e3acd8196c8ec91eb0b7bd0797"
   },
   "devnetFaucetKey": "0xbcdf20249abf0ed6d944c0288fad489e33f66b3960d9e6229c1cd214ed3bbe31"

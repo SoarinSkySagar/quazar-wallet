@@ -5,7 +5,9 @@ Quazar on the dabao, first stage ("hello C12"): a Xous app that signs with SPHIN
 TCP in the emulator. Structure follows `ethereum-app/dabao-app-eth-burner`.
 
 **Seed and counters (on the device):** on first boot the app creates 32 bytes of entropy from
-the chip TRNG and stores it in keystore application slots 300/301 (later boots load it). Each key
+the chip TRNG, has the keystore wrap it (AES-KWP under the chip's master key, which never leaves
+the keystore) and stores only the wrapped blob in keystore application slots 302/303; a plain seed
+from older firmware (slots 300/301) is wrapped on the next boot and its slots wiped. Each key
 has a hardware **one-way counter** (index 200 + account×4 + generation: 8 accounts × 4 key generations) that is incremented
 before every signature, so the budget (8,192 per key) survives reboots and can't be rolled back.
 Each signature permanently advances that counter. The emulator keeps both in a host file.
@@ -85,10 +87,21 @@ Baosec uses for its display, `bao1x-hal/src/board/baosec.rs`):
 | VCC | 36 | 3V3 (MT3406 buck; the panel draws ~20-40 mA) |
 | GND | 38 | GND |
 
-Buttons: Reject and Approve on two free GPIOs (e.g. PB1 / PB2, pins 29 / 31) to GND. No
-ST7789 driver exists in xous-core yet (the SH1107 one shows the SPIM path).
+Buttons: left (0 / Reject) on PB1 and right (1 / Approve) on PB2 (pins 29 / 31), each to GND
+(the chip's pull-ups hold them high). The driver (`src/panel.rs`) follows xous-core's SH1107
+one for the SPI master.
 
-**Still development:** devnet / test funds only; the seed can't be backed up yet.
+**Signing PIN and recovery (on the device, two buttons: left = 0, right = 1):** an 8-digit
+binary PIN asked after Approve on every signature (set it from the companion's first-time
+setup; 5 wrong in a row lock signing until it is reset with the 24 words; attempts on a
+one-way counter), Change PIN, Forgot PIN (this wallet's 24 words, then a new PIN), the 24
+recovery words after the PIN, restore word by word (binary search over the BIP-39 list), a
+passphrase wallet, and erase. See `src/flows.rs` and the walkthrough, section 6.8.
+
+**Panel:** `./build.sh device --vdisplay=false --panel` builds for the ST7789 + two buttons
+wired as below (`src/panel.rs`). Compile-checked only so far: try it once the panel is wired.
+
+**Still development:** devnet / test funds only.
 
 | Command (`tools/quazar_client.py`) | Does |
 |---|---|
@@ -122,7 +135,9 @@ split into 32-bit halves. It is not a speed win for hashing; see PLAN.md for bet
 
 * The engine output equals Keccak-f[1600] (`keccak-probe`): no DMA byte swap, each 64-bit lane
   stored high 32-bit half first in the SCE MSG/HOUT segments.
-* One signature = two signing passes + verify-after-sign (fault hardening), ~76k permutations;
+* One signature = two signing passes + verify-after-sign (fault hardening), ~76k permutations,
+  then one more verification with the software Keccak on the CPU (`Policy::cpu_check`, ~1k
+  permutations) so a faulty hash engine can't release a bad signature;
   90% of a pass runs as independent pairs, so the engine and the CPU work at the same time.
 * HID: `usb-bao1x` drops a report written while the previous one is still unread (endpoint
   polled every 5 ms), so replies are paced at 8 ms per report (~1.4 s for a signature).

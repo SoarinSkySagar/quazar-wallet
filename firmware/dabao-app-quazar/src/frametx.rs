@@ -25,10 +25,13 @@ pub struct Frame {
     pub value: u128,
     pub data_len: usize,
     pub selector: Option<[u8; 4]>,
-    /// The first bytes of the call data (up to 68: a selector and two words), enough to check
-    /// a `rotateKey(bytes32,bytes32)` call.
+    /// The first bytes of the call data (up to 164: a selector and five words), enough to show
+    /// the calls the device decodes (`calls.rs`) and to check a `rotateKey(bytes32,bytes32)`.
     pub head: Vec<u8>,
 }
+
+/// How much of a call's data `Frame::head` keeps.
+pub const HEAD_LEN: usize = 4 + 32 * 5;
 
 #[derive(Debug, Clone)]
 pub struct FrameTx {
@@ -158,7 +161,7 @@ pub fn decode(enc: &[u8]) -> Result<FrameTx, DecodeError> {
             value: uint(x[4])?,
             data_len: data.len(),
             selector: (data.len() >= 4).then(|| data[..4].try_into().unwrap()),
-            head: data[..data.len().min(68)].to_vec(),
+            head: data[..data.len().min(HEAD_LEN)].to_vec(),
         });
     }
     let mut signatures = Vec::new();

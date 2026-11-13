@@ -277,3 +277,42 @@ fn message_signatures_verify_and_skip_the_gas_guard() {
     assert!(verify(&mut Ctx::new(SoftKeccak), &pk, &expect, &out[..]));
     assert_eq!(s.status(path).unwrap().used, 2, "messages use the budget too");
 }
+
+// ---------------------------------------------------------------- independent CPU check
+
+/// A hash engine that turns faulty on demand, but consistently: the same input always gives
+/// the same wrong output, so signing twice and verifying with the same engine all agree.
+struct FlakyEngine {
+    faulty: bool,
+}
+
+impl quazar_c12::Permutation for FlakyEngine {
+    fn permute(&mut self, state: &mut [u64; 25]) {
+        SoftKeccak.permute(state);
+        if self.faulty {
+            state[0] ^= 1;
+        }
+    }
+}
+
+#[test]
+fn cpu_check_catches_a_consistently_faulty_engine() {
+    // the honest public key, as the account contract has it
+    let honest = signer(Policy::default()).public_key(KeyPath::new(0, 0));
+    for cpu_check in [false, true] {
+        // the engine is faulty from the start, so the key it derives is consistently wrong too
+        let policy = Policy { cpu_check, ..Policy::default() };
+        let mut s = Signer::new(FlakyEngine { faulty: true }, seed(), MemoryCounters::<8>::default(), policy);
+        let path = KeyPath::new(0, 0);
+        let mut out = sig_buf();
+        let r = s.sign_frame_tx(path, FrameTxSigHash::from_host_unverified([7; 32]), &mut out);
+        if cpu_check {
+            assert_eq!(r, Err(Error::Fault), "the CPU check refuses the engine's signature");
+            assert!(out.iter().all(|&b| b == 0), "and wipes it");
+        } else {
+            // the engine agrees with itself, so its own checks pass: released, and invalid
+            r.expect("released without the CPU check");
+            assert!(!verify(&mut Ctx::new(SoftKeccak), &honest, &[7; 32], &out[..]));
+        }
+    }
+}

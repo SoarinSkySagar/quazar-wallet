@@ -154,8 +154,17 @@ Approval rules (same for virtual and physical buttons):
 - Only one request is pending at a time; a new request while one is shown is refused.
 - [x] BIO core Keccak worker (`firmware/bio-keccak`, C via the Zig BIO toolchain): correct,
       492 us/permutation, ~7x slower than the CPU, so not a hashing speed-up
-- [ ] Better BIO uses: (a) independent verify-after-sign on a physically separate core (fault
-      detection: the second check runs on different silicon), (b) buttons / OLED I/O,
+- [x] Independent verify-after-sign: every signature is verified again with the software
+      Keccak on the CPU, against a key derived on the CPU (`Policy::cpu_check`)
+- [x] Chip security state (developer / paranoid / PQ boot / alarms) on the device and in the
+      companion; seed wrapped under the chip's master key; `make audit`, `make harden`
+- [x] 8-digit binary signing PIN (two buttons) on every signature, locks after 5 wrong, reset
+      with the 24 words; change PIN; recovery words on the device;
+      restore by binary search over the word list; passphrase wallets; erase
+- [x] Token symbol / decimals hints; ERC-721 /
+      ERC-1155 / setApprovalForAll / transferFrom / WETH decoders
+- [ ] ST7789 panel + buttons: driver written (`panel.rs`), not yet run on hardware
+- [ ] Better BIO uses: (b) buttons / OLED I/O,
       (c) glitch/timing monitor
 
 ### M5 Companion app

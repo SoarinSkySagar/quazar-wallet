@@ -198,12 +198,47 @@ pub struct Approval {
     pub rows: Vec<Row>,
 }
 
+/// Look of a button hint on an input screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Btn {
+    Neutral,
+    Good,
+    Bad,
+}
+
+/// The middle of an input screen.
+#[derive(Clone, Debug)]
+pub enum Body {
+    /// PIN boxes: `entered` of `total` filled (the digits themselves are never shown), and an
+    /// optional line under them.
+    Pin { entered: u8, total: u8, note: Option<(Tone, String)> },
+    /// Numbered recovery words.
+    Words(Vec<(usize, String)>),
+    /// Lines of text, wrapped; a tone colours a line (None = normal ink).
+    Text(Vec<(Option<Tone>, String)>),
+    /// One big word, a small line above and one below (word-by-word entry).
+    Pick { above: String, word: String, below: String },
+}
+
+/// A screen that waits for one of the two buttons: left (0) or right (1).
+#[derive(Clone, Debug)]
+pub struct Input {
+    pub tag: &'static str,
+    pub heading: String,
+    pub body: Body,
+    pub left: (String, Btn),
+    pub right: (String, Btn),
+    /// A PIN entry screen (the display link reports it apart from other input screens).
+    pub pin: bool,
+}
+
 #[derive(Clone, Debug)]
 pub enum Screen {
     Boot,
-    Idle { account: u32, generation: u32, left: u32, budget: u32 },
+    Idle { account: u32, generation: u32, left: u32, budget: u32, trust: crate::security::Trust, passphrase: bool },
+    Input(Input),
     Approval(Approval),
-    Result { tone: Tone, word: &'static str, lines: Vec<String> },
+    Result { tone: Tone, word: std::borrow::Cow<'static, str>, lines: Vec<String> },
 }
 
 // ------------------------------------------------------------------ drawing helpers
@@ -411,7 +446,7 @@ fn fit_seg(s: &str, max_w: i32, sizes: &[i32]) -> Seg {
 
 // ------------------------------------------------------------------ screens
 
-fn idle(f: &mut Frame, account: u32, generation: u32, left: u32, budget: u32) {
+fn idle(f: &mut Frame, account: u32, generation: u32, left: u32, budget: u32, trust: crate::security::Trust, passphrase: bool) {
     navbar(f, "READY");
     text_at(f, "Signatures left on this key", &FONT_6X10, MUTED, M, 38, Alignment::Left);
     // the stateful-hash budget as a clock-style counter, unlit digits showing the full field
@@ -429,14 +464,23 @@ fn idle(f: &mut Frame, account: u32, generation: u32, left: u32, budget: u32) {
 
     divider(f, 148);
     // accounts are numbered from 1, as in the companion app
-    let rows = [("Account", (account + 1).to_string()), ("Key", format!("{} of {}", generation + 1, crate::storage::MAX_GENERATIONS)), ("Scheme", "SPHINCS- C12".into())];
+    let third = if passphrase { ("Wallet", "Passphrase".to_string()) } else { ("Scheme", "SPHINCS- C12".to_string()) };
+    let rows = [("Account", (account + 1).to_string()), ("Key", format!("{} of {}", generation + 1, crate::storage::MAX_GENERATIONS)), third];
     for (i, (k, v)) in rows.iter().enumerate() {
         let y = 156 + i as i32 * 17;
         text_at(f, k, &FONT_7X13, MUTED, M, y, Alignment::Left);
         text_at(f, v, &FONT_7X13, INK, WIDTH as i32 - M, y, Alignment::Right);
     }
-    fill(f, M, 222, 6, 6, GREEN);
-    text_at(f, "Waiting for the Quazar app", &FONT_6X10, MUTED, M + 12, 220, Alignment::Left);
+    // the chip's own security state (security.rs): green only for a secure-boot chip
+    use crate::security::Trust;
+    let (dot, color, line) = match trust {
+        Trust::Secure => (GREEN, MUTED, "Waiting for the Quazar app".to_string()),
+        Trust::Developer => (AMBER, AMBER, "Developer mode: seed not safe".to_string()),
+        Trust::Emulator => (AMBER, AMBER, "Emulator: not a real chip".to_string()),
+        Trust::Attacked(n) => (RED, RED, format!("{n} glitch/tamper alarm{}", if n == 1 { "" } else { "s" })),
+    };
+    fill(f, M, 222, 6, 6, dot);
+    text_at(f, &line, &FONT_6X10, color, M + 12, 220, Alignment::Left);
 }
 
 fn boot(f: &mut Frame) {
@@ -539,8 +583,17 @@ fn approval(f: &mut Frame, a: &Approval, left: u8, timeout: u8) {
     text_at(f, &format!("{left}s"), &FONT_6X10, tone, WIDTH as i32 - M, BAR_Y - 3, Alignment::Right);
 
     // the two buttons: Reject left, Approve right
+    buttons(f, ("< REJECT", Btn::Bad), ("APPROVE >", Btn::Good));
+}
+
+fn buttons(f: &mut Frame, left: (&str, Btn), right: (&str, Btn)) {
     let bw = (WIDTH as i32 - 2 * 8 - 8) / 2;
-    for (x, label, fg, bg) in [(8, "< REJECT", RED, RED_D), (8 + bw + 8, "APPROVE >", GREEN, GREEN_D)] {
+    for (x, (label, b)) in [(8, left), (8 + bw + 8, right)] {
+        let (fg, bg) = match b {
+            Btn::Good => (GREEN, GREEN_D),
+            Btn::Bad => (RED, RED_D),
+            Btn::Neutral => (INK, LINE),
+        };
         RoundedRectangle::new(
             Rectangle::new(Point::new(x, ACTIONS_Y), Size::new(bw as u32, 26)),
             CornerRadii::new(Size::new(6, 6)),
@@ -550,6 +603,82 @@ fn approval(f: &mut Frame, a: &Approval, left: u8, timeout: u8) {
         .ok();
         text_at(f, label, &FONT_9X18_BOLD, fg, x + bw / 2, ACTIONS_Y + 4, Alignment::Center);
     }
+}
+
+fn tone_color(t: Tone) -> Pal {
+    match t {
+        Tone::Good => GREEN,
+        Tone::Bad => RED,
+        Tone::Warn => AMBER,
+    }
+}
+
+fn input(f: &mut Frame, i: &Input) {
+    navbar(f, i.tag);
+    let mut y = NAV_H + 8;
+    for line in wrap(&i.heading, 30).iter().take(2) {
+        text_at(f, line, &FONT_7X13, MUTED, M, y, Alignment::Left);
+        y += 15;
+    }
+    y += 6;
+    match &i.body {
+        Body::Pin { entered, total, note } => {
+            let n = *total as i32;
+            let (bw, gap) = (22, 4);
+            let x0 = (WIDTH as i32 - (n * bw + (n - 1) * gap)) / 2;
+            let by = y + 22;
+            for k in 0..n {
+                let x = x0 + k * (bw + gap);
+                let filled = k < *entered as i32;
+                RoundedRectangle::new(Rectangle::new(Point::new(x, by), Size::new(bw as u32, 30)), CornerRadii::new(Size::new(4, 4)))
+                    .into_styled(PrimitiveStyle::with_fill(if filled { GHOST } else { BG }))
+                    .draw(f)
+                    .ok();
+                RoundedRectangle::new(Rectangle::new(Point::new(x, by), Size::new(bw as u32, 30)), CornerRadii::new(Size::new(4, 4)))
+                    .into_styled(PrimitiveStyle::with_stroke(if k == *entered as i32 { INK } else { LINE }, 2))
+                    .draw(f)
+                    .ok();
+                if filled {
+                    fill(f, x + bw / 2 - 3, by + 12, 6, 6, INK);
+                }
+            }
+            text_at(f, "left = 0    right = 1", &FONT_6X10, MUTED, WIDTH as i32 / 2, by + 44, Alignment::Center);
+            if let Some((tone, t)) = note {
+                for (k, l) in wrap(t, 30).iter().take(2).enumerate() {
+                    text_at(f, l, &FONT_7X13, tone_color(*tone), WIDTH as i32 / 2, by + 66 + k as i32 * 15, Alignment::Center);
+                }
+            }
+        }
+        Body::Words(words) => {
+            for (k, (n, w)) in words.iter().take(6).enumerate() {
+                let wy = y + k as i32 * 23;
+                text_at(f, &format!("{n:>2}"), &FONT_9X18_BOLD, MUTED, M, wy, Alignment::Left);
+                text_at(f, w, &FONT_9X18_BOLD, INK, M + 34, wy, Alignment::Left);
+            }
+        }
+        Body::Text(lines) => {
+            for (tone, t) in lines {
+                for l in wrap(t, 30) {
+                    if y > ACTIONS_Y - 16 {
+                        break;
+                    }
+                    text_at(f, &l, &FONT_7X13, tone.map(tone_color).unwrap_or(INK), M, y, Alignment::Left);
+                    y += 15;
+                }
+                y += 5;
+            }
+        }
+        Body::Pick { above, word, below } => {
+            text_at(f, above, &FONT_7X13, MUTED, WIDTH as i32 / 2, y + 6, Alignment::Center);
+            let w2 = text_w(word, &FONT_9X18_BOLD);
+            let mut d = Double(f, Point::new((WIDTH as i32 - 2 * w2) / 2, y + 32));
+            Text::with_baseline(word, Point::zero(), MonoTextStyle::new(&FONT_9X18_BOLD, INK), Baseline::Top).draw(&mut d).ok();
+            for (k, l) in wrap(below, 30).iter().take(3).enumerate() {
+                text_at(f, l, &FONT_6X10, MUTED, WIDTH as i32 / 2, y + 82 + k as i32 * 12, Alignment::Center);
+            }
+        }
+    }
+    buttons(f, (&i.left.0, i.left.1), (&i.right.0, i.right.1));
 }
 
 fn result(f: &mut Frame, tone: Tone, word: &str, lines: &[String]) {
@@ -577,7 +706,10 @@ pub fn render(screen: &Screen, left: u8, timeout: u8) -> Frame {
     let mut f = Frame::new();
     match screen {
         Screen::Boot => boot(&mut f),
-        Screen::Idle { account, generation, left, budget } => idle(&mut f, *account, *generation, *left, *budget),
+        Screen::Idle { account, generation, left, budget, trust, passphrase } => {
+            idle(&mut f, *account, *generation, *left, *budget, *trust, *passphrase)
+        }
+        Screen::Input(i) => input(&mut f, i),
         Screen::Approval(a) => approval(&mut f, a, left, timeout),
         Screen::Result { tone, word, lines } => result(&mut f, *tone, word, lines),
     }
@@ -608,7 +740,7 @@ mod tests {
 
     #[test]
     fn rle_round_trip_and_diff() {
-        let a = render(&Screen::Idle { account: 0, generation: 0, left: 8182, budget: 8192 }, 0, 60);
+        let a = render(&Screen::Idle { account: 0, generation: 0, left: 8182, budget: 8192, trust: crate::security::Trust::Secure, passphrase: false }, 0, 60);
         let enc = a.encode_rows(0, HEIGHT as usize);
         assert_eq!(decode(&enc, FRAME_LEN), a.0);
         assert!(enc.len() < 12_000, "idle frame is {} bytes", enc.len());
@@ -677,16 +809,16 @@ mod tests {
             rows: vec![Row::Warn("Test only: not valid on chain".into()), Row::Hex("Hash", (0..32).collect()), Row::Kv("Signatures left", "8182".into())],
         };
         let shots = [
-            ("1-idle", Screen::Idle { account: 0, generation: 0, left: 8182, budget: 8192 }, 0),
+            ("1-idle", Screen::Idle { account: 0, generation: 0, left: 8182, budget: 8192, trust: crate::security::Trust::Secure, passphrase: false }, 0),
             ("2-send", Screen::Approval(send), 47),
             ("3-call", Screen::Approval(call), 15),
             ("4-message", Screen::Approval(msg), 8),
             ("5-typed", Screen::Approval(typed), 52),
             ("6-test", Screen::Approval(test), 33),
-            ("7-approved", Screen::Result { tone: Tone::Good, word: "APPROVED", lines: vec!["Signing on the chip".into(), "SPHINCS- C12".into()] }, 0),
-            ("8-signed", Screen::Result { tone: Tone::Good, word: "SIGNED", lines: vec!["4.2 s on the chip".into(), "8181 signatures left".into()] }, 0),
-            ("9-rejected", Screen::Result { tone: Tone::Bad, word: "REJECTED", lines: vec!["Nothing was signed".into()] }, 0),
-            ("10-timeout", Screen::Result { tone: Tone::Warn, word: "TIMED OUT", lines: vec!["No decision in 60 s".into(), "Nothing was signed".into()] }, 0),
+            ("7-approved", Screen::Result { tone: Tone::Good, word: "APPROVED".into(), lines: vec!["Signing on the chip".into(), "SPHINCS- C12".into()] }, 0),
+            ("8-signed", Screen::Result { tone: Tone::Good, word: "SIGNED".into(), lines: vec!["4.2 s on the chip".into(), "8181 signatures left".into()] }, 0),
+            ("9-rejected", Screen::Result { tone: Tone::Bad, word: "REJECTED".into(), lines: vec!["Nothing was signed".into()] }, 0),
+            ("10-timeout", Screen::Result { tone: Tone::Warn, word: "TIMED OUT".into(), lines: vec!["No decision in 60 s".into(), "Nothing was signed".into()] }, 0),
             ("11-boot", Screen::Boot, 0),
             (
                 "12-sponsored-send",
@@ -729,9 +861,9 @@ mod tests {
                 value,
                 data_len: data.len(),
                 selector: (data.len() >= 4).then(|| data[..4].try_into().unwrap()),
-                head: data[..data.len().min(68)].to_vec(),
+                head: data[..data.len().min(crate::frametx::HEAD_LEN)].to_vec(),
             };
-            let v = crate::calls::describe(&f);
+            let v = crate::calls::describe(&f, &[]);
             let mut rows = v.rows;
             rows.push(Row::Kv("From", "Account 1".into()));
             rows.push(Row::Kv("Max network fee", "0.0017 ETH".into()));
@@ -768,6 +900,73 @@ mod tests {
                         ],
                     }),
                     40,
+                ),
+                (
+                    "20-idle-developer",
+                    Screen::Idle { account: 0, generation: 0, left: 8182, budget: 8192, trust: crate::security::Trust::Developer, passphrase: false },
+                    0,
+                ),
+                (
+                    "22-pin",
+                    Screen::Input(Input {
+                        tag: "PIN",
+                        heading: "Your PIN, to sign".into(),
+                        body: Body::Pin { entered: 3, total: 8, note: Some((Tone::Warn, "4 tries left before signing locks".into())) },
+                        left: ("0".into(), Btn::Neutral),
+                        right: ("1".into(), Btn::Neutral),
+                        pin: true,
+                    }),
+                    0,
+                ),
+                (
+                    "23-words",
+                    Screen::Input(Input {
+                        tag: "BACKUP",
+                        heading: "Words 7-12 of 24".into(),
+                        body: Body::Words(
+                            ["ocean", "unfold", "zebra", "abandon", "mystery", "harvest"].iter().enumerate().map(|(k, w)| (7 + k, w.to_string())).collect(),
+                        ),
+                        left: ("< BACK".into(), Btn::Neutral),
+                        right: ("NEXT >".into(), Btn::Neutral),
+                        pin: false,
+                    }),
+                    0,
+                ),
+                (
+                    "24-restore-pick",
+                    Screen::Input(Input {
+                        tag: "RESTORE",
+                        heading: "Word 3 of 24: where is yours?".into(),
+                        body: Body::Pick {
+                            above: "between abandon and zoo".into(),
+                            word: "lab".into(),
+                            below: "left: my word comes earlier. right: it's this word or later".into(),
+                        },
+                        left: ("< EARLIER".into(), Btn::Neutral),
+                        right: ("LATER >".into(), Btn::Neutral),
+                        pin: false,
+                    }),
+                    0,
+                ),
+                (
+                    "25-wipe",
+                    Screen::Input(Input {
+                        tag: "ERASE",
+                        heading: "Erase this wallet?".into(),
+                        body: Body::Text(vec![
+                            (None, "The seed and the PIN are deleted, and a new wallet is made.".into()),
+                            (Some(Tone::Bad), "Without your 24 words, the funds on this wallet are lost.".into()),
+                        ]),
+                        left: ("KEEP".into(), Btn::Good),
+                        right: ("ERASE".into(), Btn::Bad),
+                        pin: false,
+                    }),
+                    0,
+                ),
+                (
+                    "21-idle-alarm",
+                    Screen::Idle { account: 0, generation: 0, left: 8182, budget: 8192, trust: crate::security::Trust::Attacked(3), passphrase: true },
+                    0,
                 ),
             ])
             .collect();

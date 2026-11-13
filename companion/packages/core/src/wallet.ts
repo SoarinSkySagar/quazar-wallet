@@ -127,6 +127,39 @@ export const MAX_GENERATIONS = 4;
 /** The device keeps each key's last signatures for switching keys (firmware keypolicy.rs). */
 export const KEY_RESERVE = 16;
 
+/** What a token is, for the device screen (sent with SIGN_TX, shown as "from the app"). */
+export interface TokenHint {
+  address: Address;
+  decimals: number;
+  symbol: string;
+}
+
+const ERC20_META_ABI = [
+  { type: "function", name: "decimals", stateMutability: "view", inputs: [], outputs: [{ type: "uint8" }] },
+  { type: "function", name: "symbol", stateMutability: "view", inputs: [], outputs: [{ type: "string" }] },
+] as const;
+
+/** The chip's security state as the firmware read it at boot (CMD_GET_SECURITY). */
+export interface DeviceSecurity {
+  /** A Baochip (false: the emulator). */
+  chip: boolean;
+  /** The chip has run developer-signed firmware: its storage (the seed) is not protected. */
+  developerMode: boolean;
+  paranoid: boolean;
+  requirePq: boolean;
+  /** Glitch / tamper alarms the chip recorded. */
+  possibleAttacks: number;
+  seedStorage: "plain" | "wrapped" | "hostfile" | "unknown";
+  /** A PIN is set (asked on every start). Missing on older firmware. */
+  pinSet?: boolean;
+  /** Wrong PINs left before the device erases the wallet. */
+  pinTriesLeft?: number;
+  /** The wallet in use is the 24 words plus a passphrase. */
+  passphrase?: boolean;
+  /** `git describe` of the source the firmware was built from. */
+  firmware: string;
+}
+
 export interface KeyStatus {
   /** Which of the account's keys signs now (0..MAX_GENERATIONS). */
   generation: number;
@@ -180,11 +213,23 @@ export class QuazarWallet {
       const friendly: Record<number, string> = {
         9: /no decision/.test(j.error.message)
           ? "No decision on the device within 60 s, so nothing was signed."
-          : "You rejected this on the device. Nothing was signed.",
+          : /wrong PIN \((\d+)/.test(j.error.message)
+            ? `Wrong PIN on the device (${/wrong PIN \((\d+)/.exec(j.error.message)![1]} tries left). Nothing was signed.`
+            : /no PIN entered/.test(j.error.message)
+              ? "No PIN entered on the device in time. Nothing was signed."
+              : /wrong PIN/.test(j.error.message)
+                ? "Wrong PIN on the device. Nothing was changed."
+                : /another wallet/.test(j.error.message)
+                  ? "Those words belong to another wallet. The PIN is unchanged."
+                  : /cancelled/.test(j.error.message)
+                    ? "Cancelled on the device."
+                    : "You rejected this on the device. Nothing was signed.",
         3: /kept for switching/.test(j.error.message)
           ? `${j.error.message.replace(/^.*?only/, "Only").replace(/:.*$/, "")}. They're kept for switching to the next key, so switch keys first.`
           : "This key has no signatures left. Switch to the next key.",
         10: "The device firmware has no approval screen, so it refuses to sign.",
+        13: "Set a signing PIN on the device first (Settings, Recovery, or the first-time setup).",
+        14: "Signing is locked after 5 wrong PINs. Reset the PIN with your 24 recovery words (Settings, Recovery).",
       };
       // otherwise drop the bridge's status prefix ("bad request: ...") and say who refused
       const text = String(j.error.message).replace(/^[a-z ]+: /, "");
@@ -202,8 +247,51 @@ export class QuazarWallet {
 
   // ------------------------------------------------------------ device + account
 
+  /** Choose the signing PIN on the device (twice), or change it (the current PIN first). */
+  async deviceSetPin(): Promise<void> {
+    await this.bridge("device.setPin");
+  }
+
+  /** Forgot the PIN: this wallet's 24 words on the device, then a new PIN. */
+  async deviceResetPin(): Promise<void> {
+    await this.bridge("device.resetPin");
+  }
+
+  // ------------------------------------------------------------ recovery flows (on the device's screen)
+
+  /** The 24 recovery words on the device's screen, after its PIN. Nothing comes back here. */
+  async deviceShowPhrase(): Promise<void> {
+    await this.bridge("device.showPhrase");
+  }
+
+  /** Restore a wallet: the 24 words are entered on the device, word by word. */
+  async deviceRestore(): Promise<void> {
+    await this.bridge("device.restore");
+  }
+
+  /** Erase the device's wallet; it makes a new seed and asks for a new PIN. */
+  async deviceWipe(): Promise<void> {
+    await this.bridge("device.wipe");
+  }
+
+  /** Enter a passphrase on the device: true if a passphrase wallet is now in use. */
+  async devicePassphrase(): Promise<boolean> {
+    return (await this.bridge<{ passphrase: boolean }>("device.passphrase")).passphrase;
+  }
+
   async deviceInfo(): Promise<string> {
     return (await this.bridge<{ text: string }>("device.info")).text;
+  }
+
+  /** The chip's security state; undefined for firmware that predates the report. */
+  async deviceSecurity(): Promise<DeviceSecurity | undefined> {
+    try {
+      return await this.bridge<DeviceSecurity>("device.security");
+    } catch (e) {
+      // older firmware (unknown command) or an older bridge (unknown method)
+      if (e instanceof QuazarError && (e.code === 2 || /unknown (command|method)/i.test(e.message))) return undefined;
+      throw e;
+    }
   }
 
   /** Budget of the key the account uses now. */
@@ -401,13 +489,36 @@ export class QuazarWallet {
     return this.submit(tx, [signed.signature], signed, onStatus);
   }
 
+  /** Token symbol and decimals for the calls in `tx` that move a token, read from the token
+   *  contracts. The device shows them marked "from the app"; a token that doesn't answer
+   *  gets no hint (the device then shows base units). */
+  async tokenHints(tx: FrameTx): Promise<TokenHint[]> {
+    const tokenCall = /^0x(a9059cbb|095ea7b3|23b872dd|2e1a7d4d)/i; // transfer, approve, transferFrom, withdraw
+    const targets = [...new Set(tx.frames.filter((f) => f.target && tokenCall.test(f.data)).map((f) => f.target!.toLowerCase()))];
+    const out: TokenHint[] = [];
+    for (const address of targets) {
+      try {
+        const [decimals, symbol] = await Promise.all([
+          this.call<number>(address as Address, ERC20_META_ABI, "decimals"),
+          this.call<string>(address as Address, ERC20_META_ABI, "symbol"),
+        ]);
+        if (/^[A-Za-z0-9._-]{1,11}$/.test(symbol) && Number(decimals) <= 36) out.push({ address: address as Address, decimals: Number(decimals), symbol });
+      } catch {
+        // not an ERC-20 with metadata (e.g. an NFT): no hint
+      }
+    }
+    return out;
+  }
+
   private async signAsSender(tx: FrameTx, onStatus?: (s: string) => void) {
+    const tokens = await this.tokenHints(tx);
     onStatus?.("Approve on the Quazar device screen...");
     const signed = await this.bridge<{ signature: Hex; sigHash: Hex; ms: number; counter: number }>("device.signTx", {
       account: this.account,
       generation: await this.generation(),
       engine: this.cfg.engine,
       preimage: sigHashPreimage(tx),
+      ...(tokens.length ? { tokens } : {}),
     });
     onStatus?.(`Signed on the device in ${(signed.ms / 1000).toFixed(1)} s`);
     return signed;

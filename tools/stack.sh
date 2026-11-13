@@ -52,7 +52,7 @@ if [ $PANEL = 1 ]; then
     bridge+=(--headless)
     echo "SCREEN=panel: approve on the device's own display and buttons (no window here)."
     [ $EMU = 1 ] && echo "note: the emulator has no panel, so it has no approval screen and refuses to sign." >&2
-    echo "note: the ST7789 panel driver is not in the firmware yet: a panel build refuses to sign." >&2
+    echo "note: the ST7789 driver (src/panel.rs) hasn't been tried on hardware yet." >&2
 fi
 
 if [ $WEB = 1 ]; then

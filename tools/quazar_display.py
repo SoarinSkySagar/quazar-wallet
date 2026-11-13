@@ -13,7 +13,10 @@ and e.g. `quazar_client.py` / `dabao-tx.mjs` can share the device.
     tools/.venv/bin/python tools/quazar_display.py            # Dabao over USB HID
     tools/.venv/bin/python tools/quazar_display.py --emu      # emulator on 127.0.0.1:7610
 
-Keys: Right / Enter = Approve, Left / Esc = Reject.
+Keys: Right / Enter = Approve (or 1), Left / Esc = Reject (or 0).
+
+Signing needs the device's 8-digit PIN, entered with its two buttons (left = 0, right = 1)
+after Approve; `device.setPin` / `device.resetPin` start the PIN flows on the device.
 
 DEV ONLY: the laptop draws this screen and sends the button presses, so malware on the
 laptop could fake both. The real wallet uses a display and buttons on the device.
@@ -23,11 +26,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MSG = 0x51
 CMD_PUBKEY, CMD_STATUS, CMD_INFO, CMD_SIGN_TX, CMD_SIGN_MESSAGE, CMD_RESULT = 0x02, 0x04, 0x05, 0x06, 0x07, 0x20
-CMD_SIGN_SPONSOR = 0x08
+CMD_SIGN_SPONSOR, CMD_SECURITY = 0x08, 0x09
+CMD_SHOW_PHRASE, CMD_RESTORE, CMD_WIPE, CMD_PASSPHRASE = 0x0A, 0x0B, 0x0C, 0x0D
+CMD_SET_PIN, CMD_RESET_PIN = 0x0E, 0x0F
 CMD_DISPLAY_POLL, CMD_DISPLAY_INPUT = 0x30, 0x31
 PENDING, BUSY = 7, 8
 STATUS_TEXT = {1: "bad request", 2: "unknown command", 3: "signature budget exhausted", 4: "signing failed",
-               5: "counter store failed", 6: "no hardware engine", 9: "rejected", 10: "no approval UI"}
+               5: "counter store failed", 6: "no hardware engine", 9: "rejected", 10: "no approval UI",
+               13: "no PIN", 14: "PIN locked"}
 SIG_LEN = 6512
 SCALE = 2                  # 240x240 panel shown at 2x
 POLL_S = 0.1
@@ -229,10 +235,10 @@ def poll_result(dev):
     return dev.call(CMD_RESULT)
 
 
-def call_job(dev, cmd, payload=b""):
+def call_job(dev, cmd, payload=b"", wait=180):
     """Run a device command to completion, following PENDING / BUSY."""
     st, p = dev.call(cmd, payload)
-    deadline = time.time() + 180
+    deadline = time.time() + wait
     while st in (PENDING, BUSY) and time.time() < deadline:
         time.sleep(0.4)
         if st == BUSY:  # another job is running: wait for it, then send ours
@@ -254,10 +260,48 @@ def unhex(h):
     return bytes.fromhex(h[2:] if h.startswith("0x") else h)
 
 
+SEED_STORAGE = {0: "plain", 1: "wrapped", 2: "hostfile"}
+
+
+def decode_security(p):
+    """CMD_GET_SECURITY: the chip's lifecycle counters, PIN and wallet state (v1 or v2)."""
+    if len(p) < 10 or p[0] not in (1, 2):
+        raise DeviceError(1, "unknown security report format")
+    attacks, = struct.unpack(">I", p[5:9])
+    r = {"chip": bool(p[1]), "developerMode": bool(p[2]), "paranoid": bool(p[3]), "requirePq": bool(p[4]),
+         "possibleAttacks": attacks, "seedStorage": SEED_STORAGE.get(p[9], "unknown")}
+    if p[0] == 2:
+        r.update(pinSet=bool(p[10]), pinTriesLeft=p[11], passphrase=bool(p[12]), firmware=p[13:].decode(errors="replace"))
+    else:
+        r.update(firmware=p[10:].decode(errors="replace"))
+    return r
+
+
 def api(dev, method, params):
+    # the signing PIN: choose / change it, or reset it with the recovery words (on the device)
+    if method == "device.setPin":
+        call_job(dev, CMD_SET_PIN, wait=900)
+        return {"pinSet": True}
+    if method == "device.resetPin":
+        call_job(dev, CMD_RESET_PIN, wait=3600)
+        return {"pinSet": True}
     if method == "device.info":
-        st, p = dev.call(CMD_INFO)
-        return {"text": p.decode(errors="replace")}
+        return {"text": call_job(dev, CMD_INFO).decode(errors="replace")}
+    if method == "device.security":
+        return decode_security(call_job(dev, CMD_SECURITY))
+    # recovery flows run on the device's screen and buttons; nothing secret comes back
+    if method == "device.showPhrase":
+        call_job(dev, CMD_SHOW_PHRASE, wait=900)
+        return {"shown": True}
+    if method == "device.restore":
+        call_job(dev, CMD_RESTORE, wait=3600)
+        return {"restored": True}
+    if method == "device.wipe":
+        call_job(dev, CMD_WIPE, wait=900)
+        return {"wiped": True}
+    if method == "device.passphrase":
+        p = call_job(dev, CMD_PASSPHRASE, wait=1800)
+        return {"passphrase": bool(p[:1] == b"\x01")}
     if method == "device.pubkey":
         p = call_job(dev, CMD_PUBKEY, path(params))
         return {"pkSeed": "0x" + p[:32].hex(), "pkRoot": "0x" + p[32:64].hex()}
@@ -265,8 +309,17 @@ def api(dev, method, params):
         used, remaining, rot = struct.unpack(">IIB", call_job(dev, CMD_STATUS, path(params)))
         return {"used": used, "remaining": remaining, "rotateRecommended": bool(rot)}
     if method == "device.signTx":
-        engine = int(params.get("engine", 2))
-        p = call_job(dev, CMD_SIGN_TX, path(params) + bytes([engine]) + unhex(params["preimage"]))
+        engine = int(params.get("engine", 2)) & 0x7F
+        hints = b""
+        if params.get("tokens"):
+            # token symbol + decimals the app read on chain; the device shows them as "from the app"
+            h = bytes([len(params["tokens"])])
+            for t in params["tokens"]:
+                sym = str(t["symbol"]).encode()[:11]
+                h += unhex(t["address"]) + bytes([int(t["decimals"]), len(sym)]) + sym
+            engine |= 0x80
+            hints = struct.pack(">H", len(h)) + h
+        p = call_job(dev, CMD_SIGN_TX, path(params) + bytes([engine]) + hints + unhex(params["preimage"]))
         counter, vh, ms = struct.unpack(">III", p[:12])
         return {"counter": counter, "verifyHashes": vh, "ms": ms, "sigHash": "0x" + p[12:44].hex(),
                 "signature": "0x" + p[44:44 + SIG_LEN].hex()}
@@ -368,7 +421,7 @@ def run_window(dev, screen, status, title):
     flash = {"text": "", "until": 0}
 
     def press(approve):
-        if screen.get("kind") != 1:
+        if screen.get("kind") not in (1, 3, 4):  # approval, PIN, other input
             return
         try:
             st, p = dev.call(CMD_DISPLAY_INPUT, struct.pack(">IB", screen["id"], 1 if approve else 0))
@@ -390,12 +443,13 @@ def run_window(dev, screen, status, title):
                 elif reject_rect.collidepoint(ev.pos):
                     press(False)
             if ev.type == pygame.KEYDOWN:
-                if ev.key in (pygame.K_RIGHT, pygame.K_RETURN, pygame.K_KP_ENTER):
+                if ev.key in (pygame.K_RIGHT, pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_1, pygame.K_KP1):
                     press(True)
-                elif ev.key in (pygame.K_LEFT, pygame.K_ESCAPE):
+                elif ev.key in (pygame.K_LEFT, pygame.K_ESCAPE, pygame.K_0, pygame.K_KP0):
                     press(False)
 
         approval = screen.get("kind") == 1
+        live_input = screen.get("kind") in (3, 4)
         # device body: a dark enclosure around the panel
         win.fill((14, 15, 18))
         body = pygame.Rect(16, 16, W - 32, H - 70)
@@ -415,17 +469,19 @@ def run_window(dev, screen, status, title):
 
         # the two hardware buttons
         mouse = pygame.mouse.get_pos()
-        for rect, text, col in ((reject_rect, "REJECT", (255, 74, 74)), (approve_rect, "APPROVE", (46, 224, 122))):
-            live = approval
+        names = (("LEFT  0", (200, 204, 212)), ("RIGHT  1", (200, 204, 212))) if live_input else \
+            (("REJECT", (255, 74, 74)), ("APPROVE", (46, 224, 122)))
+        for rect, (text, col) in zip((reject_rect, approve_rect), names):
+            live = approval or live_input
             base = col if live else (70, 74, 82)
             fill = tuple(v // 4 for v in base) if not (live and rect.collidepoint(mouse)) else tuple(v // 3 for v in base)
             pygame.draw.rect(win, fill, rect, border_radius=12)
             pygame.draw.rect(win, base, rect, width=2, border_radius=12)
             t = label.render(text, True, base)
             win.blit(t, t.get_rect(center=rect.center))
-        keys = small.render("Left / Esc", True, (110, 114, 124))
+        keys = small.render("Left / Esc / 0", True, (110, 114, 124))
         win.blit(keys, keys.get_rect(midtop=(reject_rect.centerx, reject_rect.bottom + 6)))
-        keys = small.render("Right / Enter", True, (110, 114, 124))
+        keys = small.render("Right / Enter / 1", True, (110, 114, 124))
         win.blit(keys, keys.get_rect(midtop=(approve_rect.centerx, approve_rect.bottom + 6)))
         dot = (46, 224, 122) if screen.get("connected") else (255, 74, 74)
         pygame.draw.circle(win, dot, (W - 40, 30), 5)

@@ -10,8 +10,12 @@
 //!   framebuffer is read over USB by `tools/quazar_display.py` (only the rows that changed,
 //!   run-length encoded), which only maps palette indices to pixels in a window and sends the Approve / Reject presses back (`DISPLAY_POLL` /
 //!   `DISPLAY_INPUT`). Development stand-in: the laptop could fake the window or the presses.
+//! * `panel` (cargo feature): the ST7789 on the board and two buttons (`panel.rs`) show the
+//!   same framebuffer and press the same inputs.
 //! * none: without a display the device refuses every signing request (never auto-approves).
-//!   A real OLED backend sends the same framebuffer to the panel and reads physical buttons.
+//!
+//! Input screens ([`Ui::ask_button`]) take the two buttons as bits: left = 0, right = 1 (PIN
+//! digits, next / back, word-by-word entry).
 
 use crate::screen::{self, Frame, Screen, Tone};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -25,6 +29,10 @@ pub const RESULT_TIME: Duration = Duration::from_secs(4);
 pub const KIND_IDLE: u8 = 0;
 pub const KIND_APPROVAL: u8 = 1;
 pub const KIND_RESULT: u8 = 2;
+/// A PIN entry screen (left = 0, right = 1).
+pub const KIND_PIN: u8 = 3;
+/// Any other screen waiting for a button (recovery words, confirmations, word entry).
+pub const KIND_INPUT: u8 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
@@ -54,9 +62,11 @@ struct State {
 
 impl State {
     fn show(&mut self, screen: Screen) {
-        let kind = match screen {
+        let kind = match &screen {
             Screen::Approval(_) => KIND_APPROVAL,
             Screen::Result { .. } => KIND_RESULT,
+            Screen::Input(i) if i.pin => KIND_PIN,
+            Screen::Input(_) => KIND_INPUT,
             _ => KIND_IDLE,
         };
         self.seq = self.seq.wrapping_add(1);
@@ -150,8 +160,56 @@ pub struct Snapshot {
 }
 
 impl Ui {
+    /// A screen with buttons exists: the virtual display or the panel on the board.
     pub const fn enabled() -> bool {
-        cfg!(feature = "vdisplay")
+        cfg!(any(feature = "vdisplay", feature = "panel"))
+    }
+
+    /// Show an input screen and wait for a button: `Some(true)` right (1), `Some(false)` left
+    /// (0), `None` after `timeout` (or without a display). The screen stays until the caller
+    /// shows the next one.
+    pub fn ask_button(&self, screen: Screen, timeout: Option<Duration>) -> Option<bool> {
+        if !Self::enabled() {
+            return None;
+        }
+        let mut s = self.state.lock().unwrap();
+        s.decision = None;
+        s.show(screen);
+        let id = s.id;
+        let deadline = timeout.map(|t| Instant::now() + t);
+        loop {
+            if let Some((did, right)) = s.decision.take() {
+                if did == id {
+                    return Some(right);
+                }
+            }
+            match deadline {
+                Some(d) => {
+                    let now = Instant::now();
+                    if now >= d {
+                        return None;
+                    }
+                    s = self.cv.wait_timeout(s, d - now).unwrap().0;
+                }
+                None => s = self.cv.wait(s).unwrap(),
+            }
+        }
+    }
+
+    /// A physical button (the panel build): right = 1 / Approve, left = 0 / Reject, on
+    /// whatever screen is shown now.
+    #[cfg_attr(not(feature = "panel"), allow(dead_code))]
+    pub fn press(&self, right: bool) -> bool {
+        let id = self.state.lock().unwrap().id;
+        self.input(id, right).is_some()
+    }
+
+    /// The current frame and its sequence number (for the panel).
+    #[cfg_attr(not(feature = "panel"), allow(dead_code))]
+    pub fn frame(&self) -> (u32, Frame) {
+        let mut s = self.state.lock().unwrap();
+        s.tick();
+        (s.seq, s.render())
     }
 
     /// Set the screen shown when nothing needs a decision.
@@ -166,8 +224,8 @@ impl Ui {
 
     /// Show a short result screen (`word` large in the tone's colour); idle returns after
     /// RESULT_TIME.
-    pub fn show_result(&self, tone: Tone, word: &'static str, lines: Vec<String>) {
-        self.state.lock().unwrap().show(Screen::Result { tone, word, lines });
+    pub fn show_result(&self, tone: Tone, word: impl Into<std::borrow::Cow<'static, str>>, lines: Vec<String>) {
+        self.state.lock().unwrap().show(Screen::Result { tone, word: word.into(), lines });
     }
 
     /// Show an approval screen and block until the user decides or `timeout` passes.
@@ -193,7 +251,7 @@ impl Ui {
             if now >= deadline {
                 s.show(Screen::Result {
                     tone: Tone::Warn,
-                    word: "TIMED OUT",
+                    word: "TIMED OUT".into(),
                     lines: vec!["No decision in 60 s".into(), "Nothing was signed".into()],
                 });
                 return Decision::Timeout;
@@ -228,19 +286,29 @@ impl Ui {
     /// display reacts immediately) and returns the new frame; `None` if that screen is gone.
     pub fn input(&self, id: u32, approve: bool) -> Option<Snapshot> {
         let mut s = self.state.lock().unwrap();
-        if s.kind != KIND_APPROVAL || s.id != id {
+        if s.id != id {
+            return None;
+        }
+        if s.kind == KIND_PIN || s.kind == KIND_INPUT {
+            // the flow waiting in ask_button decides the next screen
+            s.decision = Some((id, approve));
+            self.cv.notify_all();
+            let frame = s.update(None);
+            return Some(Snapshot { seq: s.seq, id: s.id, kind: s.kind, left: 0, frame: Some(frame) });
+        }
+        if s.kind != KIND_APPROVAL {
             return None;
         }
         s.decision = Some((id, approve));
         if approve {
             s.show(Screen::Result {
                 tone: Tone::Good,
-                word: "APPROVED",
+                word: "APPROVED".into(),
                 lines: vec!["Signing on the chip".into(), "SPHINCS- C12".into()],
             });
             s.result_until = None; // stays until the signer shows its result
         } else {
-            s.show(Screen::Result { tone: Tone::Bad, word: "REJECTED", lines: vec!["Nothing was signed".into()] });
+            s.show(Screen::Result { tone: Tone::Bad, word: "REJECTED".into(), lines: vec!["Nothing was signed".into()] });
         }
         self.cv.notify_all();
         let frame = s.update(None);

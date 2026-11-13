@@ -16,6 +16,10 @@
 //!   collide, and the QuazarAccount contract checks ERC-1271 signatures the same way.
 //! * **Verify-gas guard.** A transaction signature whose on-chain verification would cost
 //!   more than the policy allows is discarded and re-made with the next counter value.
+//! * **Fault checks.** [`quazar_c12::sign`] signs twice, compares, and verifies with the
+//!   signing backend. With [`Policy::cpu_check`] the signature is verified once more with the
+//!   software Keccak on the CPU, so a faulty or glitched hash engine (the Baochip's combohash
+//!   or BIO core) can't release a signature the honest public key doesn't accept.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -23,11 +27,11 @@
 pub mod digest;
 
 use hmac::{Hmac, Mac};
-use quazar_c12::{params::SIG_LEN, Ctx, Permutation, PublicKey, SecretKey};
+use quazar_c12::{params::SIG_LEN, Ctx, Permutation, PublicKey, SecretKey, SoftKeccak};
 use sha2::Sha512;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-pub use bip39::Mnemonic;
+pub use bip39::{Language, Mnemonic};
 pub use digest::FrameTxSigHash;
 
 /// C12 signatures per key with ~128-bit security (2^14).
@@ -57,11 +61,14 @@ pub struct Policy {
     pub max_verify_hashes: u32,
     /// Signing attempts per request before giving up on the gas guard.
     pub max_attempts: u8,
+    /// Verify every signature again with the software Keccak (`SoftKeccak`), independent of
+    /// the signing backend, before releasing it.
+    pub cpu_check: bool,
 }
 
 impl Default for Policy {
     fn default() -> Self {
-        Self { budget: DEFAULT_BUDGET, warn_at: DEFAULT_BUDGET / 4 * 3, max_verify_hashes: 1_550, max_attempts: 4 }
+        Self { budget: DEFAULT_BUDGET, warn_at: DEFAULT_BUDGET / 4 * 3, max_verify_hashes: 1_550, max_attempts: 4, cpu_check: true }
     }
 }
 
@@ -228,6 +235,13 @@ impl<P: Permutation, C: CounterStore> Signer<P, C> {
         Self { ctx: Ctx::new(perm), seed, counters, policy, cached: None }
     }
 
+    /// Switch to another seed (a restored phrase, a passphrase wallet, a fresh seed after a
+    /// wipe). The counter store stays: counts only go up.
+    pub fn replace_seed(&mut self, seed: Seed) {
+        self.seed = seed;
+        self.cached = None;
+    }
+
     pub fn policy(&self) -> Policy {
         self.policy
     }
@@ -330,6 +344,10 @@ impl<P: Permutation, C: CounterStore> Signer<P, C> {
             if gas_guard && info.verify_hashes > policy.max_verify_hashes {
                 out.fill(0);
                 continue;
+            }
+            if policy.cpu_check && !quazar_c12::verify(&mut Ctx::new(SoftKeccak), &sk.public_key(), &digest, out) {
+                out.fill(0);
+                return Err(Error::Fault);
             }
             return Ok(Signed {
                 digest,

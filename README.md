@@ -11,14 +11,26 @@ See [PLAN.md](PLAN.md) for the architecture, decisions and milestones, and
 
 Everything runs through `make` (`make help` lists every command). For the full guide (setup
 from scratch on the emulator or the board, what each step does, and which cryptography runs
-on which part of the Baochip) read **[walkthrough.md](walkthrough.md)**.
+on which part of the Baochip) read **[walkthrough.md](walkthrough.md)**. How the wallet uses
+the Baochip's hardware and its verifiability for security:
+**[HARDWARE_SECURITY.md](HARDWARE_SECURITY.md)**.
+
+**With Claude Code:** open this folder in Claude Code and ask Claude to **run `/setup`**. It sets
+the wallet up for you: checks the tools, starts the devnet (or reuses a running one) and
+deploys the contracts, builds and flashes the firmware to the Dabao (hold PROG while plugging
+it in when it asks), then starts the bridge, the device window and the wallet website. When
+it's done, open http://localhost:5173 and set the signing PIN on the device. `/setup emu` does
+the same on the emulator; `/setup fresh` starts a new chain. (The skill is in
+`.claude/skills/setup/`.)
+
 
 ```bash
 git clone --recursive https://github.com/SoarinSkySagar/quazar-wallet && cd quazar-wallet
 make install      # Rust, Foundry, Node (+ what to run for Docker/Kurtosis), submodules, npm, venv, Xous toolchain
 make devnet       # Hegota devnet + Dora explorer, contracts deployed, companion configured
 make flash        # build + flash the Dabao (hold PROG while plugging it in); its screen opens
-make web          # bridge + device window + wallet website (http://localhost:5173): pair here
+make web          # bridge + device window + wallet website (http://localhost:5173): set the
+                  # signing PIN on the device, then create the wallet
 ```
 
 `make install` installs what needs no root (Rust via rustup, Foundry, Node via nvm) and prints
@@ -31,8 +43,9 @@ Ctrl+C stops everything a command started. The Chrome extension: `make extension
 **Device screen:** `SCREEN=virtual` (the default for now) shows the screen and its Approve /
 Reject buttons in a window on the laptop; `SCREEN=panel` builds the firmware for the display
 wired to the board and runs the bridge without a window, e.g. `make flash SCREEN=panel`.
-It applies to `firmware*`, `flash`, `boot`, `emu`, `web*` and `bridge`. The ST7789 driver is
-still to come, so a panel build refuses to sign for now; then the default switches to `panel`.
+It applies to `firmware*`, `flash`, `boot`, `emu`, `web*` and `bridge`. The ST7789 driver
+(`src/panel.rs`) is written but hasn't run on hardware yet; once the panel is wired and
+checked, the default switches to `panel`.
 
 Tests: `make test` (unit tests, no devnet), `make test-emu` (the whole wallet on a fresh
 emulator: send, reject, messages + ERC-1271, sponsorship, key switch, multisig; the script

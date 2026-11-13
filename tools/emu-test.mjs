@@ -37,13 +37,23 @@ const { QuazarWallet, DEFAULT_CONFIG, hashMessage, hashTypedData, encodeFunction
 
 // ---------------------------------------------------------------- device screen driver
 
+/** The signing PIN this test sets on the fresh emulator and enters whenever the device asks.
+ *  `pinQueue` overrides it for the next 8-digit entries (a wrong PIN, a PIN change). */
+let TEST_PIN = 0b1011_0010;
+const pinQueue = [];
+let currentPin = TEST_PIN;
+
+const framed = (body) => {
+  const head = Buffer.alloc(4);
+  head.writeUInt32BE(body.length);
+  return Buffer.concat([head, body]);
+};
+
 function frame(cmd, payload = Buffer.alloc(0)) {
   return new Promise((resolve, reject) => {
     const s = net.createConnection(BRIDGE, "127.0.0.1");
-    const body = Buffer.concat([Buffer.from([0x51, cmd]), payload]);
-    const head = Buffer.alloc(4);
-    head.writeUInt32BE(body.length);
     let buf = Buffer.alloc(0);
+    // the screen and the buttons need no app key (the device window uses them)
     s.on("data", (d) => {
       buf = Buffer.concat([buf, d]);
       if (buf.length >= 4 && buf.length >= 4 + buf.readUInt32BE(0)) {
@@ -52,31 +62,38 @@ function frame(cmd, payload = Buffer.alloc(0)) {
       }
     });
     s.on("error", reject);
-    s.write(Buffer.concat([head, body]));
+    s.write(framed(Buffer.concat([Buffer.from([0x51, cmd]), payload])));
   });
 }
 
-/** What the "finger" does when an approval screen appears. */
+/** What the "finger" does: on approval screens (kind 1) `decision`; on PIN screens (kind 3)
+ *  the next digit of TEST_PIN; on other input screens (kind 4) `inputs` (right = 1). */
 let decision = "approve";
+let inputs = "right";
 let screens = 0;
+let pinDigits = 0;
 let stop = false;
+let lastId = -1;
 (async function presser() {
   while (!stop) {
     try {
       const r = await frame(0x30); // DISPLAY_POLL
       const id = r.readUInt32BE(6);
       const kind = r[10];
-      if (kind === 1) {
+      if (id !== lastId && (kind === 1 || kind === 3 || kind === 4)) {
         const p = Buffer.alloc(5);
         p.writeUInt32BE(id);
-        p[4] = decision === "approve" ? 1 : 0;
+        if (kind === 3 && pinDigits % 8 === 0) currentPin = pinQueue.length ? pinQueue.shift() : TEST_PIN;
+        p[4] =
+          kind === 1 ? (decision === "approve" ? 1 : 0) : kind === 3 ? (currentPin >> (7 - (pinDigits++ % 8))) & 1 : inputs === "right" ? 1 : 0;
+        lastId = id;
         await frame(0x31, p); // DISPLAY_INPUT
         screens++;
       }
     } catch {
       // bridge busy or restarting: try again
     }
-    await new Promise((r) => setTimeout(r, 300));
+    await new Promise((r) => setTimeout(r, 150));
   }
 })();
 
@@ -124,6 +141,70 @@ async function ready(w, label) {
   return `${label} ${st.address}`;
 }
 
+// a personal_sign through the bridge (needs no deployed account)
+const signHello = (w) =>
+  w.bridge("device.signMessage", { account: 0, generation: 0, engine: 0, chainId: 1, address: "0x" + "11".repeat(20), kind: "personal", data: "0x68656c6c6f" });
+
+await step("no signing without a PIN: refused before anything is shown", async () => {
+  const e = await signHello(w0).catch((e) => e);
+  expect(e?.code === 13, `expected no PIN (13), got ${e?.code} ${e?.message}`);
+  return "status 13";
+});
+
+await step("set the signing PIN on the device (the companion's first-time setup)", async () => {
+  await w0.deviceSetPin();
+  const sec = await w0.deviceSecurity();
+  expect(sec.pinSet === true && sec.pinTriesLeft === 5, JSON.stringify(sec));
+  return "8 digits, twice";
+});
+
+await step("wrong PIN after Approve: nothing signed, one try used; the right PIN resets", async () => {
+  pinQueue.push(0b0000_0001);
+  const e = await signHello(w0).catch((e) => e);
+  expect(e?.code === 9 && /wrong PIN/i.test(e.message), `expected wrong PIN, got ${e?.code} ${e?.message}`);
+  expect((await w0.deviceSecurity()).pinTriesLeft === 4, "one try used");
+  await signHello(w0);
+  expect((await w0.deviceSecurity()).pinTriesLeft === 5, "tries back to 5");
+  return "4 tries left, then 5";
+});
+
+await step("change PIN: the current one, then the new one twice", async () => {
+  const NEW = 0b0110_1001;
+  pinQueue.push(TEST_PIN, NEW, NEW);
+  await w0.deviceSetPin();
+  TEST_PIN = NEW;
+  await signHello(w0);
+  return "signed with the new PIN";
+});
+
+await step("device security report: emulator, host-file seed, PIN set", async () => {
+  const sec = await w0.deviceSecurity();
+  if (!sec) throw new Error("the firmware has no security report");
+  if (sec.chip || sec.developerMode || sec.seedStorage !== "hostfile" || !sec.firmware) throw new Error(JSON.stringify(sec));
+  expect(sec.pinSet === true && sec.pinTriesLeft === 5 && sec.passphrase === false, JSON.stringify(sec));
+  if (!/fault checks: .*CPU/.test(info)) throw new Error("info doesn't list the CPU fault check");
+  return `PIN set, ${sec.pinTriesLeft} tries; firmware ${sec.firmware}`;
+});
+
+await step("recovery words: PIN again, then 4 pages on the device", async () => {
+  const before = screens;
+  await w0.deviceShowPhrase();
+  // 8 PIN digits + the warning + 4 pages
+  expect(screens - before >= 13, `only ${screens - before} screens answered`);
+  const sec = await w0.deviceSecurity();
+  expect(sec.pinTriesLeft === 5, "a right PIN keeps all tries");
+  return `${screens - before} screens`;
+});
+
+await step("erase cancelled on the device: same wallet", async () => {
+  const k = await w0.deviceKey();
+  inputs = "left"; // KEEP
+  const e = await w0.deviceWipe().catch((e) => e);
+  inputs = "right";
+  expect(e?.code === 9, `expected cancelled (9), got ${e?.code} ${e?.message}`);
+  expect((await w0.deviceKey()).pkSeed === k.pkSeed, "the device key changed");
+  return "KEEP: nothing erased";
+});
 await step("account 1 deployed and funded", () => ready(w0, "Account 1"));
 await step("account 2 deployed and funded", () => ready(w1, "Account 2"));
 

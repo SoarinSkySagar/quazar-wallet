@@ -31,6 +31,7 @@ import argparse, json, os, secrets, socket, struct, subprocess, sys, time
 
 MSG = 0x51
 CMD_VERSION, CMD_PUBKEY, CMD_SIGN_TEST, CMD_STATUS, CMD_INFO = 1, 2, 3, 4, 5
+CMD_SECURITY = 9
 CMD_KECCAK_PROBE, CMD_KECCAK_BENCH, CMD_RESULT = 0x10, 0x11, 0x20
 PENDING, BUSY = 7, 8
 JOBS = {0: "idle", 1: "public key", 2: "sign", 3: "status", 4: "keccak probe", 5: "keccak bench", 6: "boot key derivation",
@@ -83,6 +84,10 @@ def words_to_lanes(w, high_first, bswap):
 SIG_LEN = 6512
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CLI = os.path.join(ROOT, "target", "release", "quazar-c12")
+
+
+def req(cmd, payload=b""):
+    return bytes([MSG, cmd]) + payload
 
 
 class TcpTransport:
@@ -153,15 +158,15 @@ def show_progress(resp, label):
 def call(t, cmd, payload=b""):
     """Send a request; follow PENDING/BUSY with live progress until the real answer arrives.
     A permutation count that stops moving means the device is stuck, not slow."""
-    resp = t.exchange(bytes([MSG, cmd]) + payload)
+    resp = t.exchange(req(cmd, payload))
     while len(resp) >= 11 and resp[0] == MSG and resp[1] == BUSY:
         # a previous job (e.g. from a client that went away) is still running: wait it out
         show_progress(resp, "device busy with an earlier job")
         time.sleep(1)
-        r = t.exchange(bytes([MSG, CMD_RESULT]))
+        r = t.exchange(req(CMD_RESULT))
         if r[1] not in (PENDING, BUSY):
             sys.stderr.write("\n  earlier job finished, sending our request\n")
-            resp = t.exchange(bytes([MSG, cmd]) + payload)
+            resp = t.exchange(req(cmd, payload))
         else:
             resp = r
     last, stalled = -1, 0
@@ -172,7 +177,7 @@ def call(t, cmd, payload=b""):
         if stalled == 10:
             sys.stderr.write("\n  WARNING: no progress for 10 s, the device may be stuck\n")
         time.sleep(1)
-        resp = t.exchange(bytes([MSG, CMD_RESULT]))
+        resp = t.exchange(req(CMD_RESULT))
     if last >= 0:
         sys.stderr.write("\n")
     if len(resp) < 2 or resp[0] != MSG:
@@ -231,7 +236,7 @@ def main():
     p.add_argument("--hid", action="store_true", help="talk to the dabao over USB HID")
     p.add_argument("--port", type=int, default=int(os.environ.get("QUAZAR_PORT", 7620)),
                    help="TCP port: 7620 = quazar_display.py bridge (default), 7610 = emulator directly")
-    p.add_argument("command", choices=["version", "pubkey", "status", "sign-test", "bench", "keccak-probe", "keccak-bench", "compare", "info"])
+    p.add_argument("command", choices=["version", "pubkey", "status", "sign-test", "bench", "keccak-probe", "keccak-bench", "compare", "info", "security"])
     p.add_argument("--hw", action="store_true", help="sign with the combohash Keccak engine")
     p.add_argument("--parallel", action="store_true", help="hardware + CPU on paired hashes")
     p.add_argument("--bio", action="store_true", help="use a BIO core instead of the combohash engine")
@@ -250,6 +255,20 @@ def main():
         print(call(t, CMD_VERSION).decode())
     elif a.command == "info":
         print(call(t, CMD_INFO).decode())
+    elif a.command == "security":
+        r = call(t, CMD_SECURITY)
+        attacks, = struct.unpack(">I", r[5:9])
+        yn = lambda b: "yes" if b else "no"
+        print(f"chip               {'Baochip-1x' if r[1] else 'emulator'}\n"
+              f"developer mode     {yn(r[2])}\n"
+              f"paranoid mode      {yn(r[3])}\n"
+              f"PQ boot required   {yn(r[4])}\n"
+              f"possible attacks   {attacks}\n"
+              f"seed storage       {['plain keystore slots', 'wrapped with the chip key', 'host file'][r[9]] if r[9] < 3 else r[9]}")
+        if r[0] >= 2:
+            print(f"PIN                {'set, ' + str(r[11]) + ' wrong tries left' if r[10] else 'not set'}\n"
+                  f"wallet             {'passphrase' if r[12] else 'standard'}")
+        print(f"firmware           {r[(13 if r[0] >= 2 else 10):].decode(errors='replace')}")
     elif a.command == "pubkey":
         seed, root = pubkey(t, a)
         print(f"pkSeed {seed}\npkRoot {root}")

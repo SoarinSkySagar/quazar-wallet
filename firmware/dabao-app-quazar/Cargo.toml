@@ -41,6 +41,9 @@ bao1x-hal = { path = "../../xous-core/libs/bao1x-hal", optional = true, features
 # OLED + buttons). On by default for now; build with `./build.sh ... --vdisplay=false` to drop it.
 default = ["vdisplay"]
 vdisplay = []
+# The ST7789 panel and two buttons on the board (`src/panel.rs`): the screen and the presses
+# stay on the device. Build with `./build.sh device --vdisplay=false --panel`.
+panel = []
 board-dabao = ["usb-bao1x", "bao1x-api", "keystore-api", "xous-ipc", "bao1x-hal", "utralib/std"]
 bao1x = ["utralib/bao1x"]
 

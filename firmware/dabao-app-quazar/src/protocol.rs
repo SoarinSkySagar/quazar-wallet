@@ -14,17 +14,28 @@
 //! | 0x02 | GET_PUBLIC_KEY | account u32, generation u32       | pkSeed (32) or pkRoot (32), as the account contract's bytes32 words |
 //! | 0x03 | SIGN_TEST      | account u32, generation u32, hash (32) [, engine u8] | counter u32, verify_hashes u32, sign_ms u32, digest (32), signature (6,512) over the digest = keccak256(0x19 "quazar test hash" 0x00 \|\| hash): never valid on chain |
 //! | 0x04 | GET_STATUS     | account u32, generation u32       | used u32, remaining u32, rotate_recommended u8 |
-//! | 0x06 | SIGN_TX        | account u32, generation u32, engine u8, unsigned frame tx (sig-hash preimage) | counter u32, verify_hashes u32, sign_ms u32, sig_hash (32), signature (6,512) |
+//! | 0x06 | SIGN_TX        | account u32, generation u32, engine u8 (bit 7: token hints follow: length u16, count u8, then per token address (20), decimals u8, symbol length u8, symbol), unsigned frame tx (sig-hash preimage) | counter u32, verify_hashes u32, sign_ms u32, sig_hash (32), signature (6,512) |
 //! | 0x07 | SIGN_MESSAGE   | account u32, generation u32, engine u8, chain u64, account addr (20), kind u8 (0 personal, 1 EIP-712), data | counter u32, sign_ms u32, digest (32), signature (6,512) |
 //! | 0x08 | SIGN_SPONSOR   | account u32, generation u32, engine u8, sponsored tx length u32, sponsored frame tx (sig-hash preimage), approval frame tx (sig-hash preimage) | counter u32, verify_hashes u32, sign_ms u32, approval sig_hash (32), signature (6,512) of the approval tx |
-//! | 0x05 | GET_INFO       | -                                 | UTF-8: seed origin, counter storage, budget, engine |
+//! | 0x05 | GET_INFO       | -                                 | UTF-8: seed origin, counter storage, budget, engine, chip security state |
+//! | 0x09 | GET_SECURITY   | -                                 | version u8 (2), chip u8, developer u8, paranoid u8, require_pq u8, possible_attacks u32, seed storage u8 (0 plain, 1 wrapped with the chip key, 2 host file), pin_set u8, pin_tries_left u8, passphrase u8, firmware id (UTF-8 `git describe`) |
+//! | 0x0A | SHOW_PHRASE    | -                                 | "shown": the PIN again, then the 24 words on the device screen (never sent to the host) |
+//! | 0x0B | RESTORE        | -                                 | "restored": 24 words entered on the device replace the seed |
+//! | 0x0C | WIPE           | -                                 | "wiped": seed and PIN erased (two confirmations), a new seed made (then SET_PIN) |
+//! | 0x0D | PASSPHRASE     | -                                 | passphrase_active u8: a passphrase entered on the device selects that wallet until restart |
+//! | 0x0E | SET_PIN        | -                                 | "PIN set": choose the signing PIN on the device (twice), or change it (the current PIN first) |
+//! | 0x0F | RESET_PIN      | -                                 | "PIN set": forgot it: this wallet's 24 words on the device, then a new PIN |
+//!
+//! **Signing PIN.** Every signature (SIGN_*) asks for the 8-bit PIN on the device after
+//! Approve; NO_PIN (13) before one is set, PIN_LOCKED (14) after 5 wrong in a row.
 //! | 0x10 | KECCAK_PROBE   | opt3 u32, 50 x u32 (LE) segment words | 64 x u32 (LE) HOUT words after one engine run |
 //! | 0x11 | KECCAK_BENCH   | engine u8 (0 software, 1 hardware), count u32 | micros u32, matches_software u8 |
 //!
 //! | 0x30 | DISPLAY_POLL   | [since_seq u32]                   | snapshot (below); the frame only if it changed since `since_seq` |
 //! | 0x31 | DISPLAY_INPUT  | screen id u32, decision u8 (1 approve, 0 reject) | snapshot with the new frame (error if that screen is gone) |
 //!
-//! Snapshot: `seq u32, screen id u32, kind u8 (0 idle, 1 approval, 2 result), seconds left u8,
+//! Snapshot: `seq u32, screen id u32, kind u8 (0 idle, 1 approval, 2 result, 3 PIN entry,
+//! 4 other input: left = 0, right = 1), seconds left u8,
 //! vdisplay u8, has_frame u8, [frame: 1,024 bytes]`. The frame is the device-rendered 128x64
 //! 1-bit screen in SSD1306 page layout (byte page*128+x = pixels x, page*8..+7, LSB on top).
 //! | 0x20 | RESULT         | -                                 | the pending job's response, or PENDING again |
@@ -37,7 +48,7 @@
 //! the host then polls RESULT until it gets the real response. A new command while a job
 //! runs is refused with BUSY (8) and the same progress payload. Jobs: 1 public key,
 //! 2 sign, 3 status, 4 keccak probe, 5 keccak bench, 6 boot key derivation, 8 waiting for
-//! approval on the device. Signing first shows an approval screen (`ui.rs`): REJECTED (9) on
+//! approval on the device, 11 a flow on the device (PIN, words, restore, wipe, passphrase). Signing first shows an approval screen (`ui.rs`): REJECTED (9) on
 //! reject or a 60 s timeout, NO_APPROVAL_UI (10) in a build without a display.
 //!
 //! All integers big-endian. SIGN_TEST is a development command: it signs a host-chosen
@@ -55,6 +66,13 @@ pub const CMD_GET_INFO: u8 = 0x05;
 pub const CMD_SIGN_TX: u8 = 0x06;
 pub const CMD_SIGN_MESSAGE: u8 = 0x07;
 pub const CMD_SIGN_SPONSOR: u8 = 0x08;
+pub const CMD_GET_SECURITY: u8 = 0x09;
+pub const CMD_SHOW_PHRASE: u8 = 0x0A;
+pub const CMD_RESTORE: u8 = 0x0B;
+pub const CMD_WIPE: u8 = 0x0C;
+pub const CMD_PASSPHRASE: u8 = 0x0D;
+pub const CMD_SET_PIN: u8 = 0x0E;
+pub const CMD_RESET_PIN: u8 = 0x0F;
 pub const CMD_KECCAK_PROBE: u8 = 0x10;
 pub const CMD_KECCAK_BENCH: u8 = 0x11;
 pub const CMD_RESULT: u8 = 0x20;
@@ -75,6 +93,10 @@ pub enum Status {
     Busy = 8,
     Rejected = 9,
     NoApprovalUi = 10,
+    /// No signing PIN set yet.
+    NoPin = 13,
+    /// 5 wrong PINs in a row: signing is locked until the PIN is reset with the words.
+    PinLocked = 14,
 }
 
 pub fn frame(body: &[u8]) -> Vec<u8> {
