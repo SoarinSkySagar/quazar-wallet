@@ -24,8 +24,10 @@
 //     someone else's transaction) no signature is checked. Instead this account must have
 //     recorded the sig hash beforehand, with a C12-signed tx calling recordSponsor(sigHash) on
 //     the SENDER's account (the validation prefix may only read tx.sender's storage), and the
-//     pay frame asks the sender's account sponsoredBy(sigHash, this). ~10k gas, so a C12
-//     sender + sponsor fit a 300k verify budget.
+//     pay frame asks the sender's account sponsoredBy(sigHash, this). The sender must run this
+//     same account code (EXTCODEHASH equal to the sponsor's): any other contract could answer
+//     "yes" and make the sponsor pay for its transactions. ~10k gas, so a C12 sender + sponsor
+//     fit a 300k verify budget.
 //   publicKey() -> (bytes32 pkSeed, bytes32 pkRoot)
 //   verifier()  -> address
 //   rotateKey(bytes32 pkSeed, bytes32 pkRoot)   only from the account itself (SENDER frame)
@@ -73,6 +75,10 @@ object "QuazarAccount" {
                 let scope := verbatim_2i_1o(hex"b3", fi, 0x06)        // FRAMEPARAM_ALLOWED_SCOPE
                 if eq(scope, 1) {                                     // pay frame: recorded at the sender
                     let sender := verbatim_1i_1o(hex"b0", 0x02)       // TXPARAM_SENDER
+                    // Only a sender running this same QuazarAccount code answers sponsoredBy
+                    // honestly (entries keyed by the caller of recordSponsor). Any other sender
+                    // could return true and make this account pay for its transactions.
+                    if iszero(eq(extcodehash(sender), extcodehash(address()))) { revert(0, 0) }
                     mstore(0x00, shl(224, 0x03582670))                // sponsoredBy(bytes32,address)
                     mstore(0x04, verbatim_1i_1o(hex"b0", 0x08))       // TXPARAM_SIG_HASH
                     mstore(0x24, address())
@@ -120,6 +126,7 @@ object "QuazarAccount" {
             }
             case 0xb08a9066 { // rotateKey(bytes32,bytes32)
                 if iszero(eq(caller(), address())) { revert(0, 0) }
+                if iszero(eq(calldatasize(), 68)) { revert(0, 0) }  // exactly the form the device checks
                 let seed := calldataload(4)
                 let root := calldataload(0x24)
                 if or(or(and(seed, not(HIGH)), and(root, not(HIGH))), iszero(root)) { revert(0, 0) }
@@ -128,6 +135,7 @@ object "QuazarAccount" {
                 stop()
             }
             case 0x37f513d7 { // recordSponsor(bytes32 sigHash): the caller sponsors that tx
+                if iszero(eq(calldatasize(), 36)) { revert(0, 0) }
                 mstore(0x00, calldataload(4))
                 mstore(0x20, caller())
                 mstore(0x40, 0xf1387b0fef5d99326a7bd9a916c1a100f8d79a0496a0651420b7c67a76e7c900) // keccak("quazar.sponsorship")

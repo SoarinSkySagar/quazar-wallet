@@ -26,7 +26,20 @@ sponsored tx)` on that tx's sender, shows a SPONSOR screen (whose tx, what it do
 can cost) and signs the approval. The sponsor's pay frame then only asks the sender's account
 `sponsoredBy(sigHash, sponsor)` (~6k gas, since the validation prefix may only read the
 sender's storage), so a C12 sender plus a sponsor fit the 300k verify budget. Plain `SIGN_TX`
-refuses `recordSponsor` calls, so an approval can never be signed blind.
+refuses `recordSponsor` calls, so an approval can never be signed blind. The pay frame trusts
+`sponsoredBy` only from a sender running the same QuazarAccount code (equal `EXTCODEHASH`):
+any other contract could answer "yes" and make the sponsor pay for its transactions.
+
+**What the screen shows, and what the device refuses** (`src/calls.rs`, `src/keypolicy.rs`):
+one call per transaction (batches are refused, so nothing hides behind the first call); plain
+sends show the recipient and amount; ERC-20 `transfer` / `approve` show the recipient or
+spender and the amount (UNLIMITED approvals called out); multisig propose / approve / execute /
+revoke show what they do. Anything the device can't decode (an unknown function's arguments,
+contract code, EIP-712 fields, the end of a long message, binary data) gets an amber
+**BLIND** heading. `rotateKey` is signed only as the exact single call to this account's next
+key; any other call to it is refused. `SIGN_TEST` (benchmarks) signs
+`keccak256(0x19 "quazar test hash" 0x00 || hash)`, never the host's value, so a test
+signature is never valid for a transaction or message.
 
 **PROG button:** on the Dabao, pressing PROG during an approval screen approves it, exactly like
 Approve on the screen (`src/prog.rs`, polls PC13 through the bao1x HAL server, 60 ms debounce,

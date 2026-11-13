@@ -34,6 +34,12 @@ pub fn approval_target(calls: &[&Frame], sender: [u8; 20]) -> Option<[u8; 32]> {
     Some(f.head[4..36].try_into().unwrap())
 }
 
+/// Does any call change the account's key? Only the exact single-call form checked by
+/// `rotation_target` may be signed; anything else (a batch, extra call data) is refused.
+pub fn rotates_key(calls: &[&Frame]) -> bool {
+    calls.iter().any(|f| f.selector == Some(ROTATE_KEY))
+}
+
 /// Does any call approve a sponsorship (to be refused outside SIGN_SPONSOR)?
 pub fn approves_sponsorship(calls: &[&Frame]) -> bool {
     calls.iter().any(|f| f.selector == Some(RECORD_SPONSOR))
@@ -104,6 +110,18 @@ mod tests {
         assert_eq!(approval_target(&[&other], sender), None, "recorded on another account");
         assert!(approves_sponsorship(&[&other]), "still refused through plain SIGN_TX");
         assert_eq!(approval_target(&[&frame(sender, data, 1)], sender), None, "carries value");
+    }
+
+    #[test]
+    fn non_canonical_rotation_is_flagged() {
+        let me = [7u8; 20];
+        let mut data = ROTATE_KEY.to_vec();
+        data.extend([1u8; 32]);
+        data.extend([2u8; 32]);
+        data.push(0); // one extra byte: not the checked form
+        let f = frame(me, data, 0);
+        assert_eq!(rotation_target(&tx(me), &[&f]), None);
+        assert!(rotates_key(&[&f]), "so sign_tx refuses it instead of showing a generic call");
     }
 
     #[test]

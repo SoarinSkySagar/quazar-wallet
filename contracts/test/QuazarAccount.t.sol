@@ -104,6 +104,19 @@ contract QuazarAccountTest is Test {
         assertTrue(a.sponsoredBy(h, sponsor));
     }
 
+    /// The device checks rotateKey only in its exact 68-byte form: anything longer must fail.
+    function test_rotateKeyAndRecordSponsorRejectExtraCalldata() public {
+        (IQuazarAccount a,,) = deploy(0);
+        (bytes32 s1, bytes32 r1,,) = vec(1);
+        vm.prank(address(a));
+        (bool ok,) = address(a).call(abi.encodePacked(abi.encodeCall(IQuazarAccount.rotateKey, (s1, r1)), bytes1(0)));
+        assertFalse(ok, "rotateKey with trailing bytes");
+        (bool ok2,) = address(a).call(abi.encodePacked(abi.encodeCall(IQuazarAccount.recordSponsor, (bytes32(uint256(1)))), bytes1(0)));
+        assertFalse(ok2, "recordSponsor with trailing bytes");
+        vm.prank(address(a));
+        a.rotateKey(s1, r1); // the exact form still works
+    }
+
     function test_rotateKeyOnlyBySelf() public {
         (IQuazarAccount a,,) = deploy(0);
         (bytes32 s1, bytes32 r1,,) = vec(1);

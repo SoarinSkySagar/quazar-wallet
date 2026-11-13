@@ -444,7 +444,10 @@ seven-segment digits, the **signatures left** on the current key and **Key N of 
    a hash signed that doesn't match what the screen shows.
 4. **The screen** shows the amount large, the full recipient address in four-character
    groups, which account is signing, the most it can cost in fees, the chain and nonce, and
-   a 60-second bar that turns amber, then red.
+   a 60-second bar that turns amber, then red. The device allows **one call per
+   transaction**, so nothing can hide behind the first one. Contract calls it knows (ERC-20
+   transfer and approve, multisig actions, key switches) are shown in full. Anything it can't
+   decode gets an amber **BLIND** heading.
 5. **You approve** (on-screen button, arrow key, or PROG).
 6. **Signing:**
    - **Counter first.** The key's **one-way counter** goes up by one before any signature
@@ -588,16 +591,28 @@ What each one covers:
 
 - **The seed stays on the chip.** It's made by the TRNG and kept in the keystore, and no
   command exports it.
-- **The device decides what it signs.** It decodes each transaction itself, shows the
-  details, and signs only after you approve.
-- **Signatures can't be repurposed.** Transaction and message signatures are
-  domain-separated, and messages are bound to one account on one chain.
-- **Key reuse can't happen.** The one-way counters stop a key being used past its budget
-  or rolled back.
-- **Key switches are checked.** The device only switches an account to its own next key,
-  and keeps a reserve so a key never locks its funds.
-- **Sponsor approvals are scoped.** Each covers one transaction, and an approval can only be
-  signed through the screen that shows what it pays for.
+- **The device decides what it signs.** It decodes each transaction itself, allows one call
+  per transaction, shows the details, and signs only after you approve. Anything it can't
+  show in full is labelled BLIND.
+- **Signatures can't be repurposed.** Transaction, message and test signatures are
+  domain-separated. A test signature is never valid on chain, and messages are bound to one
+  account on one chain.
+- **Key reuse can't happen.** The one-way counters stop a key being used past its budget or
+  rolled back.
+- **Key switches are checked.** The device switches an account only to its own next key
+  (any other `rotateKey` call is refused), and keeps a reserve so a key never locks its funds.
+- **Sponsor approvals are scoped.** Each covers one transaction, can only be signed through
+  the screen that shows what it pays for, and is honoured only for a sender that is itself
+  a QuazarAccount.
+
+A security review (2026-11-13) found and fixed four holes in these rules:
+1. **Free gas from anyone's account.** Any contract could pose as a sender and make a Quazar
+   account pay its gas. The pay frame now checks the sender's code.
+2. **Key-switch check bypass.** A `rotateKey` with extra call data, or inside a batch, got
+   past the device's check. It is now refused, and the contract requires the exact length.
+3. **Blind test signing.** Test signatures were valid on chain. They're now domain-separated.
+4. **Hidden content.** Batches hid calls after the first, and undecoded content wasn't marked.
+   Batches are now refused, common calls are decoded, and the rest is labelled BLIND.
 
 **Not done yet** (development build):
 
@@ -653,7 +668,8 @@ progress, and the client polls `RESULT` (0x20) until the job finishes.
 | 0x02 | GET_PUBLIC_KEY | C12 public key of (account, generation) |
 | 0x04 | GET_STATUS | used / remaining signatures, switch recommended |
 | 0x05 | GET_INFO | seed source, counters, budget, engines, approval UI |
-| 0x06 | SIGN_TX | decode + show + sign a frame transaction |
+| 0x03 | SIGN_TEST | benchmarks: signs a test digest of a host value, never valid on chain |
+| 0x06 | SIGN_TX | decode + show + sign a frame transaction (one call per transaction) |
 | 0x07 | SIGN_MESSAGE | personal_sign / EIP-712 for ERC-1271 |
 | 0x08 | SIGN_SPONSOR | show a sponsored tx + sign this account's approval |
 | 0x30 / 0x31 | DISPLAY_POLL / DISPLAY_INPUT | virtual display frames / button presses |

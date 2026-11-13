@@ -12,7 +12,7 @@
 //! |------|----------------|-----------------------------------|------------------|
 //! | 0x01 | GET_VERSION    | -                                 | UTF-8 version, e.g. `quazar 0.1.0 (test seed)` |
 //! | 0x02 | GET_PUBLIC_KEY | account u32, generation u32       | pkSeed (32) or pkRoot (32), as the account contract's bytes32 words |
-//! | 0x03 | SIGN_TEST      | account u32, generation u32, hash (32) | counter u32, verify_hashes u32, sign_ms u32, signature (6,512) |
+//! | 0x03 | SIGN_TEST      | account u32, generation u32, hash (32) [, engine u8] | counter u32, verify_hashes u32, sign_ms u32, digest (32), signature (6,512) over the digest = keccak256(0x19 "quazar test hash" 0x00 \|\| hash): never valid on chain |
 //! | 0x04 | GET_STATUS     | account u32, generation u32       | used u32, remaining u32, rotate_recommended u8 |
 //! | 0x06 | SIGN_TX        | account u32, generation u32, engine u8, unsigned frame tx (sig-hash preimage) | counter u32, verify_hashes u32, sign_ms u32, sig_hash (32), signature (6,512) |
 //! | 0x07 | SIGN_MESSAGE   | account u32, generation u32, engine u8, chain u64, account addr (20), kind u8 (0 personal, 1 EIP-712), data | counter u32, sign_ms u32, digest (32), signature (6,512) |

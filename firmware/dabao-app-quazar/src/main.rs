@@ -13,6 +13,7 @@
 mod biokeccak;
 #[cfg(target_os = "xous")]
 mod hwkeccak;
+mod calls;
 mod keypolicy;
 #[cfg(all(target_os = "xous", feature = "board-dabao"))]
 mod prog;
@@ -266,7 +267,10 @@ impl App {
         }
     }
 
-    /// Development command: sign a host-chosen 32-byte value as a frame-tx sig hash.
+    /// Development command (benchmarks, engine checks): sign a host-chosen 32-byte value.
+    /// The signature covers `keccak256(0x19 "quazar test hash" 0x00 || hash)`, never the value
+    /// itself, so it can't be a valid transaction (0x06 preimage) or message (0x19 0x51)
+    /// signature, whatever the host sends. The reply carries that digest.
     fn sign_test(&mut self, payload: &[u8]) -> Vec<u8> {
         let (Some(path), true) = (Self::path(payload), payload.len() == 40 || payload.len() == 41) else {
             return protocol::error(Status::BadRequest, "expected account u32, generation u32, hash (32) [, engine u8]");
@@ -278,22 +282,26 @@ impl App {
         }
         let left = self.signer.status(path).map(|st| st.remaining).unwrap_or(0);
         let code = format!("{:02X}{:02X}-{:02X}{:02X}", hash[0], hash[1], hash[2], hash[3]);
+        let mut pre = b"\x19quazar test hash\x00".to_vec();
+        pre.extend_from_slice(&hash);
+        let digest = quazar_c12::hash::keccak256(&mut SoftKeccak, &pre);
         let screen = screen::Approval {
             tag: "TEST",
             heading: "Sign a test hash",
             big: Some((code, "")),
             rows: vec![
-                Row::Warn("Blind: host-chosen hash".into()),
+                Row::Warn("Test only: not valid on chain".into()),
                 Row::Hex("Hash", hash.to_vec()),
                 Row::Kv("Signatures left", left.to_string()),
             ],
         };
-        match self.approve_and_sign(path, engine, screen, SignWhat::Tx(FrameTxSigHash::from_host_unverified(hash))) {
+        match self.approve_and_sign(path, engine, screen, SignWhat::Tx(FrameTxSigHash::from_host_unverified(digest))) {
             Ok((s, ms)) => {
-                let mut out = Vec::with_capacity(12 + SIG_LEN);
+                let mut out = Vec::with_capacity(44 + SIG_LEN);
                 out.extend_from_slice(&s.counter.to_be_bytes());
                 out.extend_from_slice(&s.verify_hashes.to_be_bytes());
                 out.extend_from_slice(&ms.to_be_bytes());
+                out.extend_from_slice(&digest);
                 out.extend_from_slice(&self.sig[..]);
                 protocol::response(Status::Ok, &out)
             }
@@ -330,8 +338,16 @@ impl App {
         if keypolicy::approves_sponsorship(&calls) {
             return protocol::error(Status::BadRequest, "sponsorship approvals are signed with SIGN_SPONSOR only");
         }
-        // key rotation: only to this account's own next key on this device
+        // one call per transaction: the screen shows every detail of that call
+        if calls.len() > 1 {
+            return protocol::error(Status::BadRequest, "batches of calls are not supported: the device can only show one call per transaction");
+        }
+        // key rotation: only to this account's own next key on this device, and only in the
+        // exact form checked here (anything else that calls rotateKey is refused)
         let rotation = keypolicy::rotation_target(&tx, &calls);
+        if rotation.is_none() && keypolicy::rotates_key(&calls) {
+            return protocol::error(Status::BadRequest, "rotateKey must be the only call, exactly rotateKey(next key): refused");
+        }
         if let Some((seed, root)) = rotation {
             if path.generation + 1 >= storage::MAX_GENERATIONS {
                 return protocol::error(Status::BadRequest, "this is the account's last key: there is no next key to switch to");
@@ -344,30 +360,26 @@ impl App {
         if !keypolicy::reserve_allows(remaining, path.generation, storage::MAX_GENERATIONS, rotation.is_some(), &calls) {
             return self.reserve_refusal(remaining);
         }
+        let mut rows = Vec::new();
+        let mut big_value = true;
         let (tag, heading) = match first {
-            Some(f) if calls.len() == 1 && f.data_len == 0 => ("SEND", "Send"),
-            Some(f) if calls.len() == 1 && f.target.is_none() => ("DEPLOY", "Deploy a contract"),
-            Some(_) if calls.len() == 1 => ("CALL", "Contract call"),
-            Some(_) => ("BATCH", "Batch of calls"),
+            Some(f) if f.target.is_some() && f.data_len == 0 => {
+                rows.push(Row::Addr("To", f.target.unwrap()));
+                ("SEND", "Send")
+            }
+            Some(f) if f.target.is_none() => {
+                rows.push(Row::Kv("Code", format!("{} bytes", f.data_len)));
+                ("DEPLOY", "BLIND: deploy a contract")
+            }
+            // a contract call: decoded where the device knows it, marked BLIND where not
+            Some(f) => {
+                let v = calls::describe(f);
+                big_value = v.big_value || total > 0;
+                rows.extend(v.rows);
+                (v.tag, v.heading)
+            }
             None => ("TX", "Approve only"),
         };
-        let mut rows = Vec::new();
-        if let Some(f) = first {
-            match f.target {
-                Some(t) => rows.push(Row::Addr("To", t)),
-                None => rows.push(Row::Kv("Code", format!("{} bytes", f.data_len))),
-            }
-            if f.target.is_some() {
-                if let Some(sel) = f.selector {
-                    rows.push(Row::Kv("Function", format!("0x{}", hex(&sel))));
-                } else if f.data_len > 0 {
-                    rows.push(Row::Kv("Data", format!("{} bytes", f.data_len)));
-                }
-            }
-        }
-        if calls.len() > 1 {
-            rows.push(Row::Warn(format!("{} calls in total", calls.len())));
-        }
         // which of the seed's accounts signs (the companion names them Account 1..8)
         rows.push(Row::Kv("From", format!("Account {}", path.account + 1)));
         match frametx::sponsor_of(&tx) {
@@ -379,7 +391,7 @@ impl App {
             None => rows.push(Row::Kv("Max network fee", format!("{} ETH", frametx::eth(tx.max_fee)))),
         }
         rows.push(Row::Kv("Chain / nonce", format!("{} / {}", tx.chain_id, tx.nonce_seq)));
-        let screen = screen::Approval { tag, heading, big: Some((frametx::eth(total), "ETH")), rows };
+        let screen = screen::Approval { tag, heading, big: big_value.then(|| (frametx::eth(total), "ETH")), rows };
         let screen = if rotation.is_some() {
             let gens = storage::MAX_GENERATIONS;
             screen::Approval {
@@ -500,11 +512,19 @@ impl App {
         let chain = Row::Kv("Chain", chain_id.to_string());
         let (screen, what) = match kind {
             0 => {
-                let body = match core::str::from_utf8(data) {
-                    Ok(t) if t.chars().all(|c| !c.is_control() || c == '\n') => Row::Text(t.replace('\n', " ")),
-                    _ => Row::Hex("Raw bytes", data[..data.len().min(32)].to_vec()),
+                // the whole message must be on the screen, or the screen says it isn't
+                let (body, heading) = match core::str::from_utf8(data) {
+                    Ok(t) if t.chars().all(|c| !c.is_control() || c == '\n') => {
+                        let flat = t.replace('\n', " ");
+                        let whole = screen::text_fits(&flat);
+                        (Row::Text(flat), if whole { "Sign a message" } else { "BLIND: only the start shown" })
+                    }
+                    _ => (
+                        Row::Hex("Raw bytes", data[..data.len().min(32)].to_vec()),
+                        if data.len() <= 32 { "Sign binary data" } else { "BLIND: binary, start shown" },
+                    ),
                 };
-                let screen = screen::Approval { tag: "MESSAGE", heading: "Sign a message", big: None, rows: vec![body, who, addr, chain] };
+                let screen = screen::Approval { tag: "MESSAGE", heading, big: None, rows: vec![body, who, addr, chain] };
                 (screen, SignWhat::Personal { chain_id, account, message: data.to_vec() })
             }
             1 if data.len() == 64 => {
@@ -512,7 +532,8 @@ impl App {
                 let structh: [u8; 32] = data[32..].try_into().unwrap();
                 let screen = screen::Approval {
                     tag: "TYPED DATA",
-                    heading: "Sign typed data (EIP-712)",
+                    // the device gets only the two EIP-712 hashes, not the fields
+                    heading: "BLIND: EIP-712, hashes only",
                     big: None,
                     rows: vec![Row::Hex("Domain hash", domain.to_vec()), Row::Hex("Message hash", structh.to_vec()), who, addr, chain],
                 };

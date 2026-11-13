@@ -239,6 +239,11 @@ fn divider(f: &mut Frame, y: i32) {
     fill(f, M, y, WIDTH as i32 - 2 * M, 1, LINE);
 }
 
+/// Does a message fit completely in a Text row (5 lines of 30 characters)?
+pub fn text_fits(s: &str) -> bool {
+    wrap(s, 30).len() <= 5
+}
+
 /// Wrap `s` to lines of at most `cols` characters, breaking at spaces where possible.
 fn wrap(s: &str, cols: usize) -> Vec<String> {
     let mut out = Vec::new();
@@ -456,14 +461,16 @@ fn address(f: &mut Frame, a: &[u8; 20], y: i32) {
 fn approval(f: &mut Frame, a: &Approval, left: u8, timeout: u8) {
     navbar(f, a.tag);
     let need = |row: &Row| match row {
-        Row::Addr(..) => 42,
+        Row::Addr(..) => 41,
         Row::Hex(..) => 36,
-        Row::Text(t) => 15 * wrap(t, 32).len().clamp(1, 5) as i32 + 2,
+        Row::Text(t) => 15 * wrap(t, 30).len().clamp(1, 5) as i32 + 2,
         _ => 15,
     };
     let limit = BAR_Y - 6;
     let mut y = NAV_H + 8;
-    text_at(f, a.heading, &FONT_7X13, MUTED, M, y, Alignment::Left);
+    // a heading starting with BLIND warns that the screen can't show everything being signed
+    let heading_color = if a.heading.starts_with("BLIND") { AMBER } else { MUTED };
+    text_at(f, a.heading, &FONT_7X13, heading_color, M, y, Alignment::Left);
     y += 18;
     if let Some((value, unit)) = &a.big {
         // the amount gets the height the rows leave, within 18..=44 px
@@ -496,7 +503,7 @@ fn approval(f: &mut Frame, a: &Approval, left: u8, timeout: u8) {
                 text_at(f, v, &FONT_7X13, INK, WIDTH as i32 - M, y, Alignment::Right);
             }
             Row::Text(t) => {
-                let lines = wrap(t, 32);
+                let lines = wrap(t, 30);
                 fill(f, M, y, 2, 15 * lines.len().clamp(1, 5) as i32 - 2, LINE);
                 for (i, l) in lines.iter().take(5).enumerate() {
                     let l = if i == 4 && lines.len() > 5 { format!("{}...", &l[..l.len().min(26)]) } else { l.clone() };
@@ -653,7 +660,7 @@ mod tests {
         };
         let typed = Approval {
             tag: "TYPED DATA",
-            heading: "Sign typed data (EIP-712)",
+            heading: "BLIND: EIP-712, hashes only",
             big: None,
             rows: vec![
                 Row::Hex("Domain hash", (0..32).collect()),
@@ -667,7 +674,7 @@ mod tests {
             tag: "TEST",
             heading: "Sign a test hash",
             big: Some(("AB12-CD34".into(), "")),
-            rows: vec![Row::Warn("Blind: host-chosen hash".into()), Row::Hex("Hash", (0..32).collect()), Row::Kv("Signatures left", "8182".into())],
+            rows: vec![Row::Warn("Test only: not valid on chain".into()), Row::Hex("Hash", (0..32).collect()), Row::Kv("Signatures left", "8182".into())],
         };
         let shots = [
             ("1-idle", Screen::Idle { account: 0, generation: 0, left: 8182, budget: 8192 }, 0),
@@ -713,6 +720,57 @@ mod tests {
                 51,
             ),
         ];
+        // the call screens SIGN_TX builds (calls.rs), with the rows sign_tx adds
+        let call_screen = |data: Vec<u8>, value: u128| {
+            let f = crate::frametx::Frame {
+                mode: 2,
+                flags: 0,
+                target: Some([0xa0; 20]),
+                value,
+                data_len: data.len(),
+                selector: (data.len() >= 4).then(|| data[..4].try_into().unwrap()),
+                head: data[..data.len().min(68)].to_vec(),
+            };
+            let v = crate::calls::describe(&f);
+            let mut rows = v.rows;
+            rows.push(Row::Kv("From", "Account 1".into()));
+            rows.push(Row::Kv("Max network fee", "0.0017 ETH".into()));
+            rows.push(Row::Kv("Chain / nonce", "3151908 / 9".into()));
+            Screen::Approval(Approval {
+                tag: v.tag,
+                heading: v.heading,
+                big: (v.big_value || value > 0).then(|| (crate::frametx::eth(value), "ETH")),
+                rows,
+            })
+        };
+        let word = |b: u8| -> Vec<u8> { let mut w = vec![0u8; 12]; w.extend([b; 20]); w };
+        let num = |n: u64| -> Vec<u8> { let mut w = vec![0u8; 24]; w.extend(n.to_be_bytes()); w };
+        let cat = |parts: &[&[u8]]| -> Vec<u8> { parts.concat() };
+        let shots: Vec<(&str, Screen, u8)> = shots
+            .into_iter()
+            .chain([
+                ("14-token-transfer", call_screen(cat(&[&[0xa9, 0x05, 0x9c, 0xbb], &word(0x9c), &num(1_500_000)]), 0), 50),
+                ("15-unlimited-approval", call_screen(cat(&[&[0x09, 0x5e, 0xa7, 0xb3], &word(0x77), &[0xff; 32]]), 0), 50),
+                ("16-multisig-propose", call_screen(cat(&[&[0x93, 0xba, 0x3f, 0x15], &word(0x5c), &num(100_000_000_000_000_000), &num(96), &num(0)]), 0), 50),
+                ("17-multisig-execute", call_screen(cat(&[&[0xfe, 0x0d, 0x94, 0xc1], &num(3)]), 0), 50),
+                ("18-blind-call", call_screen(cat(&[&[0x12, 0x34, 0x56, 0x78], &num(1), &num(2)]), 10_000_000_000_000_000), 50),
+                (
+                    "19-long-message",
+                    Screen::Approval(Approval {
+                        tag: "MESSAGE",
+                        heading: "BLIND: only the start shown",
+                        big: None,
+                        rows: vec![
+                            Row::Text("I agree to the terms of service of app.example.org, version 7, including the arbitration clause and the transfer of all my assets to the operator".into()),
+                            Row::Kv("From", "Account 1".into()),
+                            Row::Kv("Address", "0x421c48..b32c23".into()),
+                            Row::Kv("Chain", "3151908".into()),
+                        ],
+                    }),
+                    40,
+                ),
+            ])
+            .collect();
         for (name, sc, left) in shots {
             let f = render(&sc, left, 60);
             let mut ppm = format!("P6 {WIDTH} {HEIGHT} 255\n").into_bytes();

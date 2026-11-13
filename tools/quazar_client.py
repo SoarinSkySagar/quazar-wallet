@@ -217,11 +217,13 @@ def confirm_code(h):
 def sign_once(t, a, h):
     sys.stderr.write(f"  approve on the device screen: code {confirm_code(h)}\n")
     r = call(t, CMD_SIGN_TEST, path(a) + bytes.fromhex(h[2:]) + bytes([engine_of(a)]))
+    # the device signs keccak256(0x19 "quazar test hash" 0x00 || hash), never the hash itself,
+    # so a test signature is never valid on chain; it returns that digest
     counter, vhashes, ms = struct.unpack(">III", r[:12])
-    sig = r[12:]
+    digest, sig = "0x" + r[12:44].hex(), r[44:]
     if len(sig) != SIG_LEN:
         raise RuntimeError(f"signature is {len(sig)} bytes, expected {SIG_LEN}")
-    return counter, vhashes, ms, sig
+    return counter, vhashes, ms, sig, digest
 
 
 def main():
@@ -258,8 +260,9 @@ def main():
         seed, root = pubkey(t, a)
         h = a.hash or "0x" + secrets.token_hex(32)
         t0 = time.time()
-        counter, vhashes, ms, sig = sign_once(t, a, h)
+        counter, vhashes, ms, sig, digest = sign_once(t, a, h)
         print(f"hash        {h}")
+        print(f"signed      {digest}  (test digest of the hash: never valid on chain)")
         print(f"pkSeed      {seed}\npkRoot      {root}")
         print(f"counter     {counter}\nverify      {vhashes} keccak calls")
         print(f"engine      {ENGINE_NAMES[engine_of(a)]}")
@@ -268,7 +271,7 @@ def main():
         if a.out:
             open(a.out, "wb").write(sig)
             print(f"written     {a.out}")
-        v = rust_verify(seed, root, h, sig)
+        v = rust_verify(seed, root, digest, sig)
         if v is None:
             print("rust verify skipped (build it: cargo build --release -p quazar-c12-cli)")
         else:
@@ -278,7 +281,7 @@ def main():
         if a.rpc and a.verifier:
             out = subprocess.run(
                 ["cast", "call", "--rpc-url", a.rpc, a.verifier,
-                 "verify(bytes32,bytes32,bytes32,bytes)(bool)", seed, root, h, "0x" + sig.hex()],
+                 "verify(bytes32,bytes32,bytes32,bytes)(bool)", seed, root, digest, "0x" + sig.hex()],
                 capture_output=True, text=True, check=True).stdout.strip()
             print(f"on-chain    C12Verifier.verify -> {out}")
             if out != "true":
@@ -288,8 +291,8 @@ def main():
         times = []
         for i in range(a.n):
             h = "0x" + secrets.token_hex(32)
-            counter, vhashes, ms, sig = sign_once(t, a, h)
-            ok = rust_verify(seed, root, h, sig)
+            counter, vhashes, ms, sig, digest = sign_once(t, a, h)
+            ok = rust_verify(seed, root, digest, sig)
             times.append(ms)
             print(f"  #{counter}: {ms} ms, verify {vhashes} hashes, {'valid' if ok is None or ok['valid'] else 'INVALID'}")
         print(f"signing ({ENGINE_NAMES[engine_of(a)]}): min {min(times)} ms, avg {sum(times) // len(times)} ms, max {max(times)} ms")
@@ -299,8 +302,8 @@ def main():
         for hw, par, bio in ((False, False, False), (True, False, False), (True, True, False), (True, False, True), (True, True, True)):
             a.hw, a.parallel, a.bio = hw, par, bio
             h = "0x" + secrets.token_hex(32)
-            counter, vhashes, ms, sig = sign_once(t, a, h)
-            v = rust_verify(seed, root, h, sig)
+            counter, vhashes, ms, sig, digest = sign_once(t, a, h)
+            v = rust_verify(seed, root, digest, sig)
             rows.append((ENGINE_NAMES[engine_of(a)], ms, "VALID" if v is None or v["valid"] else "INVALID"))
         base = rows[0][1]
         print(f"\n{'Keccak engine':38s} {'sign time':>10s} {'speed-up':>9s}  result")

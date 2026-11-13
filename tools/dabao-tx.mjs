@@ -14,11 +14,10 @@
 // Note: the laptop still computes the sig hash, so the screen shows a confirmation code, not
 // the tx contents, until on-device frame-tx decoding lands (PLAN.md M2).
 import { execFileSync } from "node:child_process";
-import { readFileSync, mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { MODE, SCHEME, encode, hex, rpc, sigHash } from "./frametx.mjs";
+import { MODE, SCHEME, encode, hex, intToBytes, rpc, sigHash } from "./frametx.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const args = Object.fromEntries(
@@ -35,6 +34,7 @@ const TO = args.to || "0x000000000000000000000000000000000000a11c";
 const VALUE = BigInt(Math.round(Number(args["value-eth"] || "0.01") * 1e6)) * 10n ** 12n;
 const VERIFY_GAS = 280_000n;
 const PY = process.env.QUAZAR_PY || join(ROOT, "tools/.venv/bin/python");
+const BRIDGE = process.env.QUAZAR_BRIDGE || "http://127.0.0.1:7630";
 const CLIENT = join(ROOT, "tools/quazar_client.py");
 
 const sh = (cmd, a, opts = {}) => execFileSync(cmd, a, { encoding: "utf8", ...opts }).trim();
@@ -93,18 +93,21 @@ console.log(`sender  ${account}  nonce ${nonce}\nframes  VERIFY(account, approve
 console.log(`sig hash ${h}`);
 
 step("APPROVE on the device screen, then signing on the Dabao (SPHINCS- C12, combohash engine + CPU)");
-console.log(`confirmation code on the screen: ${h.slice(2, 6).toUpperCase()}-${h.slice(6, 10).toUpperCase()}`);
-const sigFile = join(mkdtempSync(join(tmpdir(), "quazar-")), "sig.bin");
-let signOut;
-try {
-  signOut = sh(PY, [CLIENT, "sign-test", "--hw", "--parallel", "--hash", h, "--out", sigFile], { stdio: ["ignore", "pipe", "inherit"] });
-} catch (e) {
-  console.log("\nnot signed (rejected on the device, timed out, or no device screen): nothing broadcast");
+// SIGN_TX: the device gets the sig-hash preimage, decodes and shows the transaction, hashes it
+// itself and signs that (never a hash chosen by this script)
+const preimage = hex(encode(tx, [{ scheme: SCHEME.ARBITRARY, signer: null, signature: intToBytes(6512) }]));
+const resp = await (await fetch(`${BRIDGE}/rpc`, {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({ method: "device.signTx", params: { account: 0, generation: 0, engine: 2, preimage } }),
+})).json();
+if (resp.error) {
+  console.log(`\nnot signed (${resp.error.message}): nothing broadcast`);
   process.exit(1);
 }
-for (const l of signOut.split("\n")) if (/counter|device time|engine|rust verify/.test(l)) console.log(l);
-if (!/rust verify VALID/.test(signOut)) throw new Error("device signature did not verify");
-const sig = new Uint8Array(readFileSync(sigFile));
+if (resp.result.sigHash !== h) throw new Error(`device hashed ${resp.result.sigHash}, expected ${h}`);
+console.log(`signed in ${resp.result.ms} ms on the device (counter ${resp.result.counter})`);
+const sig = Uint8Array.from(Buffer.from(resp.result.signature.slice(2), "hex"));
 
 step("broadcast");
 const raw = hex(encode(tx, [{ scheme: SCHEME.ARBITRARY, signer: null, signature: sig }]));

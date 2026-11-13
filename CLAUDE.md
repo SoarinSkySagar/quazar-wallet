@@ -92,7 +92,13 @@ addresses to `companion/packages/core/src/devnet.json`). Chain ID 3151908, endpo
   prefix may SLOAD only tx.sender storage; reading the sponsor's own storage fails with
   `StorageReadNonSender`). `--mempool.max-verify-gas` caps the SUM of all VERIFY frames.
   Device: SIGN_SPONSOR (0x08). ethrex drops a frame tx whose sender's state changed in the block
-  being built: the wallet re-sends in the next block.
+  being built: the wallet re-sends in the next block. The pay frame requires
+  `extcodehash(sender) == extcodehash(address())`: only a real QuazarAccount answers
+  `sponsoredBy` (a security review found any contract could otherwise make an account pay).
+- Device signing rules (security review, 2026-11-13): one call per tx (batches refused);
+  rotateKey only as the exact checked single call (contract also requires calldatasize 68,
+  recordSponsor 36); SIGN_TEST signs a domain-separated digest, never valid on chain; calls
+  decoded in `calls.rs`, anything undecodable shown with an amber BLIND heading.
 - usb-bao1x drops HID reports written before the host read the previous one (5 ms poll):
   replies are paced at 8 ms/report.
 - Keccak backends measured: CPU 70 us, combohash engine 81 us, BIO core 492 us per permutation;
