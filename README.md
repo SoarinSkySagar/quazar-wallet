@@ -9,7 +9,9 @@ See [PLAN.md](PLAN.md) for the architecture, decisions and milestones, and
 
 ## Quick start
 
-Everything runs through `make` (`make help` lists every command).
+Everything runs through `make` (`make help` lists every command). For the full guide (setup
+from scratch on the emulator or the board, what each step does, and which cryptography runs
+on which part of the Baochip) read **[walkthrough.md](walkthrough.md)**.
 
 ```bash
 git clone --recursive https://github.com/SoarinSkySagar/quazar-wallet && cd quazar-wallet
