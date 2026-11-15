@@ -6,7 +6,7 @@
 // Reads the devnet's endpoints and funded deployer key from funded.json (written by
 // `devnet/devnet.sh up`), keeps every contract already deployed at the address in
 // companion/packages/core/src/devnet.json (so accounts keep their addresses), deploys the rest
-// (C12Verifier, QuazarFactory with the account init code, QuazarMultisigFactory), and writes
+// (LeanSphincsVerifier, QuazarFactory with the account init code, QuazarMultisigFactory), and writes
 // the endpoints and addresses back to devnet.json. --force deploys everything again.
 // Needs `forge build` (contracts/out) and Foundry's `cast`.
 import { execFileSync } from "node:child_process";
@@ -47,18 +47,19 @@ const keep = (label, addr) => (console.log(`  kept     ${label.padEnd(22)} ${add
 
 console.log(`devnet ${RPC} (chain ${cast("chain-id", "--rpc-url", RPC)})`);
 const c = { ...config.contracts };
-c.c12Verifier = live(c.c12Verifier) ? keep("C12Verifier", c.c12Verifier) : deploy("C12Verifier", artifact("C12.sol/C12Verifier.json"));
+delete c.c12Verifier; // the SPHINCS- C12 verifier of earlier builds
+c.verifier = live(c.verifier) ? keep("LeanSphincsVerifier", c.verifier) : deploy("LeanSphincsVerifier", artifact("LeanSphincs.sol/LeanSphincsVerifier.json"));
 // a factory is only reused if it was built for this verifier and the current account code
 const accountInit = artifact("QuazarAccount.yul/QuazarAccount.json");
 const factoryOk =
   live(c.accountFactory) &&
-  cast("call", "--rpc-url", RPC, c.accountFactory, "verifier()(address)").toLowerCase() === c.c12Verifier.toLowerCase() &&
+  cast("call", "--rpc-url", RPC, c.accountFactory, "verifier()(address)").toLowerCase() === c.verifier.toLowerCase() &&
   cast("call", "--rpc-url", RPC, c.accountFactory, "initCodeHash()(bytes32)") === cast("keccak", accountInit);
 c.accountFactory = factoryOk
   ? keep("QuazarFactory", c.accountFactory)
   : deploy(
       "QuazarFactory",
-      artifact("QuazarFactory.sol/QuazarFactory.json") + cast("abi-encode", "constructor(address,bytes)", c.c12Verifier, accountInit).slice(2),
+      artifact("QuazarFactory.sol/QuazarFactory.json") + cast("abi-encode", "constructor(address,bytes)", c.verifier, accountInit).slice(2),
     );
 c.multisigFactory = live(c.multisigFactory)
   ? keep("QuazarMultisigFactory", c.multisigFactory)

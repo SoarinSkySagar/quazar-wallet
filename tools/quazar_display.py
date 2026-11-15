@@ -25,16 +25,17 @@ import argparse, json, os, signal, socket, struct, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MSG = 0x51
-CMD_PUBKEY, CMD_STATUS, CMD_INFO, CMD_SIGN_TX, CMD_SIGN_MESSAGE, CMD_RESULT = 0x02, 0x04, 0x05, 0x06, 0x07, 0x20
+CMD_VERSION, CMD_PUBKEY, CMD_INFO, CMD_SIGN_TX, CMD_SIGN_MESSAGE, CMD_RESULT = 0x01, 0x02, 0x05, 0x06, 0x07, 0x20
+CMD_SET_HOME = 0x13
 CMD_SIGN_SPONSOR, CMD_SECURITY = 0x08, 0x09
 CMD_SHOW_PHRASE, CMD_RESTORE, CMD_WIPE, CMD_PASSPHRASE = 0x0A, 0x0B, 0x0C, 0x0D
 CMD_SET_PIN, CMD_RESET_PIN = 0x0E, 0x0F
 CMD_DISPLAY_POLL, CMD_DISPLAY_INPUT = 0x30, 0x31
 PENDING, BUSY = 7, 8
-STATUS_TEXT = {1: "bad request", 2: "unknown command", 3: "signature budget exhausted", 4: "signing failed",
+STATUS_TEXT = {1: "bad request", 2: "unknown command", 3: "signature budget exhausted (old firmware)", 4: "signing failed",
                5: "counter store failed", 6: "no hardware engine", 9: "rejected", 10: "no approval UI",
                13: "no PIN", 14: "PIN locked"}
-SIG_LEN = 6512
+SIG_LEN = 7740
 SCALE = 2                  # 240x240 panel shown at 2x
 POLL_S = 0.1
 
@@ -305,9 +306,17 @@ def api(dev, method, params):
     if method == "device.pubkey":
         p = call_job(dev, CMD_PUBKEY, path(params))
         return {"pkSeed": "0x" + p[:32].hex(), "pkRoot": "0x" + p[32:64].hex()}
+    if method == "device.home":
+        # the home screen: balance + address; the device checks the address against its key
+        body = (struct.pack(">I", int(params["account"])) + int(params["balance"]).to_bytes(16, "big")
+                + unhex(params["address"]) + unhex(params["factory"]) + unhex(params["verifier"])
+                + unhex(params.get("initCode", "0x")))
+        p = call_job(dev, CMD_SET_HOME, body)
+        return {"addressChecked": {0: False, 1: True}.get(p[0]) if p else None}
     if method == "device.status":
-        used, remaining, rot = struct.unpack(">IIB", call_job(dev, CMD_STATUS, path(params)))
-        return {"used": used, "remaining": remaining, "rotateRecommended": bool(rot)}
+        # leanSPHINCS keys are stateless: no signature count, just "is the device there"
+        call_job(dev, CMD_VERSION)
+        return {}
     if method == "device.signTx":
         engine = int(params.get("engine", 2)) & 0x7F
         hints = b""
@@ -320,25 +329,25 @@ def api(dev, method, params):
             engine |= 0x80
             hints = struct.pack(">H", len(h)) + h
         p = call_job(dev, CMD_SIGN_TX, path(params) + bytes([engine]) + hints + unhex(params["preimage"]))
-        counter, vh, ms = struct.unpack(">III", p[:12])
-        return {"counter": counter, "verifyHashes": vh, "ms": ms, "sigHash": "0x" + p[12:44].hex(),
-                "signature": "0x" + p[44:44 + SIG_LEN].hex()}
+        vh, ms = struct.unpack(">II", p[:8])
+        return {"verifyHashes": vh, "ms": ms, "sigHash": "0x" + p[8:40].hex(),
+                "signature": "0x" + p[40:40 + SIG_LEN].hex()}
     if method == "device.signSponsor":
         # pay the gas of someone else's frame tx: the device signs this account's approval tx
         engine = int(params.get("engine", 2))
         sponsored = unhex(params["sponsored"])  # the tx being paid for (shown on the device)
         body = path(params) + bytes([engine]) + struct.pack(">I", len(sponsored)) + sponsored + unhex(params["preimage"])
         p = call_job(dev, CMD_SIGN_SPONSOR, body)
-        counter, vh, ms = struct.unpack(">III", p[:12])
-        return {"counter": counter, "verifyHashes": vh, "ms": ms, "sigHash": "0x" + p[12:44].hex(),
-                "signature": "0x" + p[44:44 + SIG_LEN].hex()}
+        vh, ms = struct.unpack(">II", p[:8])
+        return {"verifyHashes": vh, "ms": ms, "sigHash": "0x" + p[8:40].hex(),
+                "signature": "0x" + p[40:40 + SIG_LEN].hex()}
     if method == "device.signMessage":
         engine = int(params.get("engine", 2))
         body = (path(params) + bytes([engine]) + struct.pack(">Q", int(params["chainId"])) + unhex(params["address"])
                 + bytes([1 if params.get("kind") == "typed" else 0]) + unhex(params["data"]))
         p = call_job(dev, CMD_SIGN_MESSAGE, body)
-        counter, ms = struct.unpack(">II", p[:8])
-        return {"counter": counter, "ms": ms, "digest": "0x" + p[8:40].hex(), "signature": "0x" + p[40:40 + SIG_LEN].hex()}
+        ms, = struct.unpack(">I", p[:4])
+        return {"ms": ms, "digest": "0x" + p[4:36].hex(), "signature": "0x" + p[36:36 + SIG_LEN].hex()}
     raise DeviceError(1, f"unknown method {method}")
 
 

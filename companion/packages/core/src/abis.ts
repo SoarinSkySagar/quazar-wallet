@@ -3,6 +3,7 @@ import { parseAbi } from "viem";
 export const accountFactoryAbi = parseAbi([
   "function getAddress(bytes32 pkSeed, bytes32 pkRoot, uint256 salt) view returns (address)",
   "function createAccount(bytes32 pkSeed, bytes32 pkRoot, uint256 salt) returns (address)",
+  "function codeStore() view returns (address)",
 ]);
 
 export const accountAbi = parseAbi([

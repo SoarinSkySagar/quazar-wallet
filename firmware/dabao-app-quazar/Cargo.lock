@@ -253,6 +253,7 @@ dependencies = [
  "keystore-api",
  "log",
  "quazar-c12",
+ "quazar-lean-sphincs",
  "quazar-signer",
  "sha2",
  "usb-bao1x",
@@ -807,12 +808,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "quazar-lean-sphincs"
+version = "0.1.0"
+dependencies = [
+ "quazar-c12",
+ "zeroize",
+]
+
+[[package]]
 name = "quazar-signer"
 version = "0.1.0"
 dependencies = [
  "bip39",
  "hmac",
  "quazar-c12",
+ "quazar-lean-sphincs",
  "sha2",
  "zeroize",
 ]

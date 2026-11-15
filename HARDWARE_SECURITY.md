@@ -26,7 +26,6 @@ what is not protected yet. The setup steps are in [walkthrough.md](walkthrough.m
 |---|---|---|
 | Seed made on the chip | **TRNG** (true random number generator) | weak or host-chosen keys |
 | Seed sealed to the chip | **key store**: AES key wrap under a master key derived inside the chip | reading the seed out of storage; copying it to another chip |
-| Signature budget | **one-way counters** (hardware, can only go up) | re-using a hash-based key past its safe limit, even after a crash or a rollback |
 | Signing PIN attempts | **one-way counter** advanced before each check | guessing the PIN by cutting the power between tries |
 | Signing | **combohash engine** (Keccak) + CPU in parallel; **BIO core** | slow signing on a microcontroller (4.2 s instead of 6.1 s) |
 | Fault-attack defence | engine and CPU cross-check each signature | glitched or faulty hashing leaking key material |
@@ -93,8 +92,7 @@ Sources: [bunnie's Baochip-1x post](https://www.bunniestudios.com/blog/2026/baoc
 - **Developer mode, recorded for good.** The first time a chip boots developer-signed code,
   boot0 **erases the chip's secret-key area** and sets the `DEVELOPER_MODE` counter
   permanently. Quazar reads that counter and the key store's own developer-mode check at
-  boot, and shows the result:
-  - on the device's home screen (amber *Developer mode: seed not safe*);
+  boot, and reports the result:
   - in the companion (a notice, and Settings → Device check);
   - in `make security`.
 
@@ -132,16 +130,27 @@ are in developer mode; [section 9](#9-what-is-not-protected-yet) spells out what
 
 ## 4. Signing with the chip's hardware
 
-**Signature scheme.** SPHINCS- C12 is a hash-based, post-quantum signature over Keccak: about
-36,600 Keccak permutations per signature, 6,512 bytes, about 200k gas to verify on chain. The
-work runs on several parts of the chip:
+**Signature scheme.** leanSPHINCS (SLH-DSA on Keccak-256 with WOTS+C one-time keys, the
+scheme specified in ethereum/EthLib) is a hash-based, post-quantum signature: 225k–268k Keccak
+permutations per signing pass, 7,740 bytes, a constant 515 permutations (~137k gas) to verify
+on chain, 2^30 signatures per key. A key's top tree (271k permutations) is built once per key
+and kept in memory. The work runs on several parts of the chip:
 
-| Engine | Role | Per Keccak-f[1600] | Per hardened signature |
-|---|---|---|---|
-| CPU (RISC-V) | software Keccak | 70 µs | 6.07 s alone |
-| **combohash engine** | the chip's SHA-3 hardware, used as a bare Keccak-f permutation | 81 µs | |
-| **engine + CPU in parallel** | the signer hashes two independent inputs at once, one on each | | **4.16 s (1.46× faster)** |
-| **BIO core** (PicoRV32) | Keccak in C on a separate small core, a second, independent piece of silicon | 492 µs | |
+| Engine | Role | Per Keccak-f[1600] |
+|---|---|---|
+| CPU (RISC-V) | software Keccak | 70 µs |
+| **combohash engine** | the chip's SHA-3 hardware, used as a bare Keccak-f permutation | 81 µs |
+| **engine + CPU in parallel** | the signer hashes two independent inputs at once, one on each | ~57 µs effective (1.46× faster) |
+| **BIO core** (PicoRV32) | Keccak in C on a separate small core, a second, independent piece of silicon | 492 µs |
+
+Measured on the board (2026-11-15): a hardened signature (two passes, compared, verified on the
+engine and on the CPU) takes **25.5 s** with the engine and the CPU in parallel; building a key's
+top tree at boot takes **22.5 s** on the CPU (~12,000 permutations/s). The per-permutation
+figures above were measured with the earlier SPHINCS- C12 signer and carry over. The device starts signing as soon as a request arrives, behind the approval and PIN
+screens, and releases the signature only after Approve and the right PIN (a reject, a timeout
+or a wrong PIN cancels the work), so the reading and pressing time counts toward the 25.5 s. Measured
+on the board: reading the approval for 8 s and entering the PIN took 22 s, and the signature
+came 4.5 s after the last press (25.7 s of signing in all).
 
 **Fault-attack defences.** A glitch during hash-based signing can produce a faulty signature,
 and faulty signatures can leak key material. Every signature therefore:
@@ -156,17 +165,14 @@ checks, but not the third one. On any mismatch the signature is wiped and the sc
 **FAULT: Signature withheld**. A unit test proves the third check catches a consistently wrong
 engine that the first two miss.
 
-**One-way counters for the signature budget.** A hash-based key is safe for a limited number
-of signatures. Each key has its own **hardware one-way counter** (counters 200–231: 8 accounts
-× 4 key generations).
-- The counter goes up **before** a signature exists: a crash wastes a slot but can never
-  reuse one, and no software, reflash or restore can move it back.
-- The device allows 8,192 signatures per key, under both C12's limit and the counters' write
-  endurance, and keeps the last 16 for switching to the next key.
+**Stateless keys: nothing to count.** leanSPHINCS allows 2^30 signatures per key, centuries
+of signing at the board's speed, so the device keeps no signature counter: there is no
+signing state that a crash, a reflash or a restored seed could roll back into reusing a key.
+(The SPHINCS- C12 firmware before it counted every signature in one-way counters 200–231 and
+capped each key at 8,192; those counters are no longer touched.)
 
-**Verify-gas guard.** A signature whose on-chain verification would need more than 1,550
-Keccak calls is discarded and re-made with the next counter value. Every released signature
-fits the chain's verify budget.
+**Constant verify cost.** Every leanSPHINCS signature verifies in exactly 515 permutations, so
+every released signature fits the chain's verify budget (a VERIFY frame uses ~137k of 300k).
 
 ## 5. What you approve is decided on the device
 
@@ -229,7 +235,7 @@ own memory.
 
 ## 8. On chain: the account checks too
 
-- The QuazarAccount's VERIFY frame checks the C12 signature against the transaction's own
+- The QuazarAccount's VERIFY frame checks the leanSPHINCS signature against the transaction's own
   sig hash (`TXPARAM`) before it APPROVEs.
 - ERC-1271 messages use a digest that can't collide with a transaction's.
 - `rotateKey` and `recordSponsor` accept only their exact calldata length.
@@ -259,15 +265,16 @@ them.
 - **Open bridge.** Any program on the laptop can talk to the device through the bridge: read
   addresses, or put requests on the screen. Signing still needs Approve and the PIN on the
   device.
-- **Unaudited cryptography.** SPHINCS- C12 and its verifier are research code, not a NIST
-  parameter set. Devnet funds only.
+- **Unaudited cryptography.** leanSPHINCS is a proposal (not a NIST parameter set) whose
+  specification is still being proven; this implementation and its verifier are research code,
+  checked against the specification's test vectors. Devnet funds only.
 
 ## 10. Check it yourself
 
 | Command | What it shows |
 |---|---|
 | `make security` | what the running firmware reads from the chip: developer mode, paranoid, PQ boot required, glitch alarms, seed storage, PIN state, firmware revision |
-| `make info` | the above plus the engines, the counters, the budget and the fault checks |
+| `make info` | the above plus the scheme, the engines and the fault checks |
 | `make audit` | boot1's own report on a board in its bootloader: boot0 / boot1 hashes against Baochip's published references, lifecycle counters, revoked keys, which key signed the loader (read-only) |
 | `firmware/dabao-app-quazar/target/firmware-hashes.txt` | the source revision and image hashes of your build |
 | IRIS | photograph the die through its back at about 1050 nm and compare with the published layout ([the IRIS paper](https://arxiv.org/abs/2303.07406)) |

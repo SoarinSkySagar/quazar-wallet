@@ -1,7 +1,7 @@
-//! Quazar on the dabao, first stage ("hello C12").
+//! Quazar on the dabao.
 //!
-//! Proves post-quantum signing on the Baochip-1x: a SPHINCS- C12 signer (`quazar-signer`
-//! over `quazar-c12`, software Keccak) answering a host over USB HID, or over TCP in the
+//! Proves post-quantum signing on the Baochip-1x: a leanSPHINCS signer (`quazar-signer`
+//! over `quazar-lean-sphincs`) answering a host over USB HID, or over TCP in the
 //! emulator. See `protocol.rs` for the commands.
 //!
 //! **Development build:** the key comes from the public BIP-39 test phrase below, the
@@ -35,8 +35,8 @@ mod ui;
 use flows::Io;
 use protocol::{Status, MSG_TYPE};
 use screen::{Row, Tone};
-use quazar_c12::{params::SIG_LEN, Permutation, SoftKeccak};
-use quazar_signer::{mnemonic_from_entropy, Error, FrameTxSigHash, KeyPath, Policy, Seed, Signer};
+use quazar_c12::{Permutation, SoftKeccak};
+use quazar_signer::{mnemonic_from_entropy, Error, FrameTxSigHash, KeyPath, Policy, Seed, Signer, SIG_LEN};
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -45,15 +45,13 @@ use std::time::{Duration, Instant};
 pub(crate) static PERMS: AtomicU32 = AtomicU32::new(0);
 /// Current job (see protocol.rs), 0 when idle.
 static JOB: AtomicU8 = AtomicU8::new(0);
+/// Set to stop signing that runs behind an approval screen (rejected, timed out, wrong PIN).
+static CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Log progress to the serial console every this many permutations.
 const LOG_EVERY: u32 = 5_000;
 
 pub const VERSION: &str = concat!("quazar ", env!("CARGO_PKG_VERSION"));
 
-#[cfg(target_os = "xous")]
-type Counters = storage::OwcCounters;
-#[cfg(not(target_os = "xous"))]
-type Counters = storage::HostFile;
 /// Seed slots, PIN record and PIN counter.
 #[cfg(target_os = "xous")]
 type Store = storage::Keystore;
@@ -110,9 +108,17 @@ impl Keccak {
     }
 }
 
+/// While signing runs behind the approval and PIN screens, give the other threads (USB, the
+/// screen, the buttons) the CPU this often, so presses are answered at once instead of after
+/// the signer's time slice.
+const YIELD_EVERY: u32 = 16;
+
 impl Permutation for Keccak {
     fn permute(&mut self, state: &mut [u64; 25]) {
         let n = PERMS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n % YIELD_EVERY == 0 {
+            std::thread::yield_now();
+        }
         if n % LOG_EVERY == 0 {
             log::info!("job {}: {n} keccak permutations ({})", JOB.load(Ordering::Relaxed), if self.use_hw { "hw" } else { "sw" });
         }
@@ -132,6 +138,9 @@ impl Permutation for Keccak {
     /// CPU and combohash engine in parallel: the engine permutes `a` while the CPU permutes `b`.
     fn permute2(&mut self, a: &mut [u64; 25], b: &mut [u64; 25]) {
         let n = PERMS.fetch_add(2, Ordering::Relaxed) + 2;
+        if n % YIELD_EVERY < 2 {
+            std::thread::yield_now();
+        }
         if n % LOG_EVERY < 2 {
             log::info!("job {}: {n} keccak permutations (pairs)", JOB.load(Ordering::Relaxed));
         }
@@ -158,6 +167,10 @@ impl Permutation for Keccak {
         self.permute(a);
         self.permute(b);
     }
+
+    fn cancelled(&self) -> bool {
+        CANCEL.load(Ordering::Relaxed)
+    }
 }
 
 enum SignWhat {
@@ -167,7 +180,7 @@ enum SignWhat {
 }
 
 struct App {
-    signer: Signer<Keccak, Counters>,
+    signer: Signer<Keccak>,
     sig: Box<[u8; SIG_LEN]>,
     origin: storage::SeedOrigin,
     security: security::State,
@@ -179,9 +192,37 @@ struct App {
     entropy: zeroize::Zeroizing<[u8; 32]>,
     /// The account the idle screen shows.
     idle_path: KeyPath,
+    /// What the app last sent for the home screen (account, balance, address, check).
+    home: Option<(u32, screen::Home)>,
 }
 
+/// Keccak-f[1600] permutations of one signing pass (225k..268k, depending on the WOTS+C
+/// counter searches), for the signing screen's bar.
+const SIGN_PERMS: u32 = 245_000;
+
 impl App {
+    /// The public key of `path`, building its key first if needed (a key generation: the
+    /// 1,024-leaf top tree, ~271k permutations on the CPU), with a working screen meanwhile.
+    fn key(&mut self, path: KeyPath) -> quazar_signer::PublicKey {
+        if let Some(pk) = self.signer.known_public_key(path) {
+            return pk;
+        }
+        // accounts and keys are numbered from 1, as in the companion
+        let which = if path.generation == 0 {
+            format!("Account {}", path.account + 1)
+        } else {
+            format!("Account {}, key {}", path.account + 1, path.generation + 1)
+        };
+        ui::ui().show_working(
+            "KEY",
+            vec![format!("Preparing {which}"), "Once per account, per start".into()],
+            quazar_lean_sphincs::KEYGEN_PERMUTATIONS,
+        );
+        let pk = self.signer.public_key(path);
+        ui::ui().end_working();
+        pk
+    }
+
     fn path(payload: &[u8]) -> Option<KeyPath> {
         protocol::key_path(payload).map(|(a, g)| KeyPath::new(a, g))
     }
@@ -191,7 +232,7 @@ impl App {
             return protocol::error(Status::BadRequest, "expected account u32, generation u32");
         };
         let t = Instant::now();
-        let pk = self.signer.public_key(path);
+        let pk = self.key(path);
         log::info!("public key {:?} derived in {} ms", path, t.elapsed().as_millis());
         let mut out = Vec::with_capacity(64);
         out.extend_from_slice(&pk.seed_word());
@@ -226,54 +267,87 @@ impl App {
                 return Err(e);
             }
         }
+        if !ui::Ui::enabled() {
+            return Err(protocol::error(Status::NoApprovalUi, "no display in this build: refusing to sign"));
+        }
+        // Sign while the approval and PIN screens are up: the signature is computed in the
+        // background and released only after Approve and the right PIN; a reject, a timeout or
+        // a wrong PIN cancels it (nothing leaves the device). Deterministic signing means the
+        // work is the same whether it starts now or after the PIN.
         JOB.store(8, Ordering::Relaxed);
-        log::info!("waiting for approval: {}", screen.heading);
-        let decision = ui::ui().ask(screen::Screen::Approval(screen), ui::APPROVAL_TIMEOUT);
+        log::info!("waiting for approval (signing meanwhile): {}", screen.heading);
+        CANCEL.store(false, Ordering::Relaxed);
+        let how = ["the CPU", "the Keccak engine", "Keccak engine + CPU", "a BIO core", "BIO core + CPU"][engine.min(4) as usize];
+        let start = PERMS.load(Ordering::Relaxed);
+        let expect = if self.signer.is_ready(path) { 0 } else { quazar_lean_sphincs::KEYGEN_PERMUTATIONS }
+            + 2 * SIGN_PERMS
+            + quazar_lean_sphincs::VERIFY_PERMUTATIONS;
+        let (signer, sig, store) = (&mut self.signer, &mut self.sig, &mut self.store);
+        let (decision, pin, r, ms) = std::thread::scope(|sc| {
+            let person = sc.spawn(move || {
+                let decision = ui::ui().ask(screen::Screen::Approval(screen), ui::APPROVAL_TIMEOUT);
+                let pin = (decision == ui::Decision::Approve)
+                    .then(|| flows::check_pin(&mut flows::DeviceIo, store, "Your PIN, to sign"));
+                if pin == Some(flows::PinOk::Right) {
+                    // the bar continues from the work already done behind the screens
+                    ui::ui().show_working_since("SIGNING", vec!["leanSPHINCS on the chip".into(), how.into()], start, expect);
+                } else {
+                    CANCEL.store(true, Ordering::Relaxed);
+                }
+                (decision, pin)
+            });
+            // the key is built on the CPU, before switching to a hash engine: the public key
+            // the signature is checked against never comes from the engine
+            let t = Instant::now();
+            let r = signer.prepare(path).and_then(|()| {
+                let k = signer.perm_mut();
+                k.use_hw = engine >= 1;
+                k.use_bio = engine == 3 || engine == 4;
+                k.parallel = engine == 2 || engine == 4;
+                let r = match what {
+                    SignWhat::Tx(h) => signer.sign_frame_tx(path, h, sig),
+                    SignWhat::Personal { chain_id, account, message } => {
+                        signer.sign_personal_message(path, chain_id, account, &message, sig)
+                    }
+                    SignWhat::Typed { chain_id, account, domain, structh } => {
+                        signer.sign_typed_data(path, chain_id, account, &domain, &structh, sig)
+                    }
+                };
+                let k = signer.perm_mut();
+                k.use_hw = false;
+                k.use_bio = false;
+                k.parallel = false;
+                r
+            });
+            let ms = t.elapsed().as_millis() as u32;
+            let (decision, pin) = person.join().expect("approval thread");
+            (decision, pin, r, ms)
+        });
+        CANCEL.store(false, Ordering::Relaxed);
         JOB.store(2, Ordering::Relaxed);
         match decision {
-            ui::Decision::Approve => {
-                log::info!("approved on the device");
-                // then the PIN: 8 presses (a wrong one counts toward the lock)
-                match flows::check_pin(&mut flows::DeviceIo, &mut self.store, "Your PIN, to sign") {
-                    flows::PinOk::Right => {}
-                    r => return Err(Self::pin_failure(r)),
+            ui::Decision::Approve => match pin {
+                Some(flows::PinOk::Right) => log::info!("approved on the device, PIN right"),
+                Some(p) => {
+                    self.sig.fill(0);
+                    return Err(Self::pin_failure(p));
                 }
+                None => unreachable!("a PIN is asked after every approval"),
+            },
+            // the screen already shows REJECTED / TIMED OUT; the background work was dropped
+            ui::Decision::Reject => {
+                self.sig.fill(0);
+                return Err(protocol::error(Status::Rejected, "rejected on the device"));
             }
-            // the screen already shows REJECTED / TIMED OUT
-            ui::Decision::Reject => return Err(protocol::error(Status::Rejected, "rejected on the device")),
             ui::Decision::Timeout => {
+                self.sig.fill(0);
                 return Err(protocol::error(Status::Rejected, "no decision within 60 s: rejected"));
             }
             ui::Decision::Unavailable => {
+                self.sig.fill(0);
                 return Err(protocol::error(Status::NoApprovalUi, "no display in this build: refusing to sign"));
             }
         }
-        // derive (cached) the key on the CPU, before timing and before switching to a hash
-        // engine: the public key the signature is checked against never comes from the engine
-        self.signer.public_key(path);
-        let k = self.signer.perm_mut();
-        k.use_hw = engine >= 1;
-        k.use_bio = engine == 3 || engine == 4;
-        k.parallel = engine == 2 || engine == 4;
-        // the signing screen: two signing passes plus the engine's verification
-        let expect = 2 * quazar_c12::params::SIGN_HASHES as u32 + 1_100;
-        let how = ["the CPU", "the Keccak engine", "Keccak engine + CPU", "a BIO core", "BIO core + CPU"][engine.min(4) as usize];
-        ui::ui().show_working("SIGNING", vec!["SPHINCS- C12 on the chip".into(), how.into()], expect);
-        let t = Instant::now();
-        let r = match what {
-            SignWhat::Tx(h) => self.signer.sign_frame_tx(path, h, &mut self.sig),
-            SignWhat::Personal { chain_id, account, message } => {
-                self.signer.sign_personal_message(path, chain_id, account, &message, &mut self.sig)
-            }
-            SignWhat::Typed { chain_id, account, domain, structh } => {
-                self.signer.sign_typed_data(path, chain_id, account, &domain, &structh, &mut self.sig)
-            }
-        };
-        let ms = t.elapsed().as_millis() as u32;
-        let k = self.signer.perm_mut();
-        k.use_hw = false;
-        k.use_bio = false;
-        k.parallel = false;
         match r {
             Ok(s) => {
                 ui::ui().show_result(
@@ -281,21 +355,16 @@ impl App {
                     "SIGNED",
                     vec![
                         if ms < 1000 { format!("{ms} ms on the chip") } else { format!("{:.1} s on the chip", ms as f32 / 1000.0) },
-                        format!("{} signatures left", s.remaining),
+                        "Checked twice before release".into(),
                     ],
                 );
                 self.refresh_idle(path);
                 log::info!(
-                    "signed in {ms} ms ({} keccak): counter {}, verify hashes {}",
+                    "signed in {ms} ms ({} keccak): verify hashes {}",
                     ["software", "combohash", "combohash+cpu", "bio", "bio+cpu"][engine.min(4) as usize],
-                    s.counter,
                     s.verify_hashes
                 );
                 Ok((s, ms))
-            }
-            Err(Error::BudgetExhausted) => {
-                ui::ui().show_result(Tone::Bad, "NO BUDGET", vec!["Rotate to a new key".into()]);
-                Err(protocol::error(Status::BudgetExhausted, "signature budget exhausted"))
             }
             Err(Error::Fault) => {
                 // the signature disagreed with itself or with the CPU check: wiped, not sent
@@ -303,14 +372,10 @@ impl App {
                 log::error!("fault detected while signing: signature wiped");
                 Err(protocol::error(Status::SigningFailed, "fault detected while signing: the signature was withheld"))
             }
-            Err(Error::Store(e)) => {
-                log::warn!("signature counter: {e:?}");
-                Err(protocol::error(Status::StoreFailed, &format!("signature counter: {e:?} (key not signed)")))
-            }
-            Err(e) => {
-                ui::ui().show_result(Tone::Bad, "FAILED", vec![format!("{e:?}")]);
-                log::warn!("signing failed: {e:?}");
-                Err(protocol::error(Status::SigningFailed, "signing failed"))
+            Err(Error::Cancelled) => {
+                // only a reject cancels, and that returned above
+                ui::ui().show_result(Tone::Bad, "FAILED", vec!["Signing was cancelled".into()]);
+                Err(protocol::error(Status::SigningFailed, "signing was cancelled"))
             }
         }
     }
@@ -325,10 +390,6 @@ impl App {
         };
         let hash: [u8; 32] = payload[8..40].try_into().unwrap();
         let engine = payload.get(40).copied().unwrap_or(0);
-        if let Some(refusal) = self.check_reserve(path) {
-            return refusal;
-        }
-        let left = self.signer.status(path).map(|st| st.remaining).unwrap_or(0);
         let code = format!("{:02X}{:02X}-{:02X}{:02X}", hash[0], hash[1], hash[2], hash[3]);
         let mut pre = b"\x19quazar test hash\x00".to_vec();
         pre.extend_from_slice(&hash);
@@ -340,14 +401,12 @@ impl App {
             rows: vec![
                 Row::Warn("Test only: not valid on chain".into()),
                 Row::Hex("Hash", hash.to_vec()),
-                Row::Kv("Signatures left", left.to_string()),
             ],
         };
         match self.approve_and_sign(path, engine, screen, SignWhat::Tx(FrameTxSigHash::from_host_unverified(digest))) {
             Ok((s, ms)) => {
-                let mut out = Vec::with_capacity(44 + SIG_LEN);
-                out.extend_from_slice(&s.counter.to_be_bytes());
-                out.extend_from_slice(&s.verify_hashes.to_be_bytes());
+                let mut out = Vec::with_capacity(40 + SIG_LEN);
+                                out.extend_from_slice(&s.verify_hashes.to_be_bytes());
                 out.extend_from_slice(&ms.to_be_bytes());
                 out.extend_from_slice(&digest);
                 out.extend_from_slice(&self.sig[..]);
@@ -383,17 +442,13 @@ impl App {
         };
         // our signature entry: ARBITRARY (0) with the C12 length elided
         if !tx.signatures.iter().any(|&(scheme, len)| scheme == 0 && len == SIG_LEN as u64) {
-            return protocol::error(Status::BadRequest, "no ARBITRARY signature slot of 6,512 bytes for the C12 signature");
+            return protocol::error(Status::BadRequest, "no ARBITRARY signature slot of 7,740 bytes for the leanSPHINCS signature");
         }
         let hash = quazar_c12::hash::keccak256(&mut SoftKeccak, preimage);
         let calls: Vec<&frametx::Frame> =
             tx.frames.iter().filter(|f| f.mode != frametx::MODE_VERIFY).collect();
         let total: u128 = calls.iter().map(|f| f.value).sum();
         let first = calls.first();
-        let remaining = match self.signer.status(path) {
-            Ok(s) => s.remaining,
-            Err(_) => return protocol::error(Status::StoreFailed, "signature counter"),
-        };
         // a sponsorship approval only through SIGN_SPONSOR, which shows what it pays for
         if keypolicy::approves_sponsorship(&calls) {
             return protocol::error(Status::BadRequest, "sponsorship approvals are signed with SIGN_SPONSOR only");
@@ -412,13 +467,10 @@ impl App {
             if path.generation + 1 >= storage::MAX_GENERATIONS {
                 return protocol::error(Status::BadRequest, "this is the account's last key: there is no next key to switch to");
             }
-            let next = self.signer.public_key(KeyPath::new(path.account, path.generation + 1));
+            let next = self.key(KeyPath::new(path.account, path.generation + 1));
             if next.seed_word() != seed || next.root_word() != root {
                 return protocol::error(Status::BadRequest, "rotateKey to a key that is not this account's next key on this device: refused");
             }
-        }
-        if !keypolicy::reserve_allows(remaining, path.generation, storage::MAX_GENERATIONS, rotation.is_some(), &calls) {
-            return self.reserve_refusal(remaining);
         }
         let mut rows = Vec::new();
         let mut big_value = true;
@@ -461,7 +513,6 @@ impl App {
                 rows: vec![
                     Row::Kv("Account", format!("Account {}", path.account + 1)),
                     Row::Kv("Current key", format!("Key {} of {gens}", path.generation + 1)),
-                    Row::Kv("Signatures left", remaining.to_string()),
                     Row::Kv("New key", format!("Key {} of {gens}", path.generation + 2)),
                     Row::Kv("Checked", "key from this device".into()),
                     Row::Kv("Max network fee", format!("{} ETH", frametx::eth(tx.max_fee))),
@@ -473,9 +524,8 @@ impl App {
         };
         match self.approve_and_sign(path, engine, screen, SignWhat::Tx(FrameTxSigHash::from_host_unverified(hash))) {
             Ok((s, ms)) => {
-                let mut out = Vec::with_capacity(44 + SIG_LEN);
-                out.extend_from_slice(&s.counter.to_be_bytes());
-                out.extend_from_slice(&s.verify_hashes.to_be_bytes());
+                let mut out = Vec::with_capacity(40 + SIG_LEN);
+                                out.extend_from_slice(&s.verify_hashes.to_be_bytes());
                 out.extend_from_slice(&ms.to_be_bytes());
                 out.extend_from_slice(&hash);
                 out.extend_from_slice(&self.sig[..]);
@@ -513,10 +563,7 @@ impl App {
             return protocol::error(Status::BadRequest, "the sponsored tx has no pay frame for this account");
         }
         if !a.signatures.iter().any(|&(scheme, len)| scheme == 0 && len == SIG_LEN as u64) {
-            return protocol::error(Status::BadRequest, "no ARBITRARY signature slot of 6,512 bytes for the C12 signature");
-        }
-        if let Some(refusal) = self.check_reserve(path) {
-            return refusal;
+            return protocol::error(Status::BadRequest, "no ARBITRARY signature slot of 7,740 bytes for the leanSPHINCS signature");
         }
         let a_hash = quazar_c12::hash::keccak256(&mut SoftKeccak, approval);
         let calls: Vec<&frametx::Frame> = s.frames.iter().filter(|f| f.mode != frametx::MODE_VERIFY).collect();
@@ -541,9 +588,8 @@ impl App {
         };
         match self.approve_and_sign(path, engine, screen, SignWhat::Tx(FrameTxSigHash::from_host_unverified(a_hash))) {
             Ok((st, ms)) => {
-                let mut out = Vec::with_capacity(44 + SIG_LEN);
-                out.extend_from_slice(&st.counter.to_be_bytes());
-                out.extend_from_slice(&st.verify_hashes.to_be_bytes());
+                let mut out = Vec::with_capacity(40 + SIG_LEN);
+                                out.extend_from_slice(&st.verify_hashes.to_be_bytes());
                 out.extend_from_slice(&ms.to_be_bytes());
                 out.extend_from_slice(&a_hash);
                 out.extend_from_slice(&self.sig[..]);
@@ -559,9 +605,6 @@ impl App {
         let (Some(path), true) = (Self::path(payload), payload.len() >= 8 + 1 + 8 + 20 + 1) else {
             return protocol::error(Status::BadRequest, "expected account u32, generation u32, engine u8, chain u64, account 20, kind u8, data");
         };
-        if let Some(refusal) = self.check_reserve(path) {
-            return refusal;
-        }
         let engine = payload[8];
         let chain_id = u64::from_be_bytes(payload[9..17].try_into().unwrap());
         let account: [u8; 20] = payload[17..37].try_into().unwrap();
@@ -603,8 +646,7 @@ impl App {
         };
         match self.approve_and_sign(path, engine, screen, what) {
             Ok((s, ms)) => {
-                let mut out = Vec::with_capacity(40 + SIG_LEN);
-                out.extend_from_slice(&s.counter.to_be_bytes());
+                let mut out = Vec::with_capacity(36 + SIG_LEN);
                 out.extend_from_slice(&ms.to_be_bytes());
                 out.extend_from_slice(&s.digest);
                 out.extend_from_slice(&self.sig[..]);
@@ -613,55 +655,63 @@ impl App {
             Err(reply) => reply,
         }
     }
-
-    /// The reserve: refuse anything but a key rotation in a key's last signatures.
-    fn check_reserve(&mut self, path: KeyPath) -> Option<Vec<u8>> {
-        let remaining = self.signer.status(path).ok()?.remaining;
-        (remaining <= keypolicy::RESERVE).then(|| self.reserve_refusal(remaining))
-    }
-
-    fn reserve_refusal(&mut self, remaining: u32) -> Vec<u8> {
-        ui::ui().show_result(
-            Tone::Warn,
-            "KEY LOW",
-            vec![format!("{remaining} signatures left"), "Kept for switching keys".into()],
-        );
-        protocol::error(
-            Status::BudgetExhausted,
-            &format!("only {remaining} signatures left on this key: they are kept for switching to the next key"),
-        )
-    }
-
-    fn get_status(&mut self, payload: &[u8]) -> Vec<u8> {
-        let Some(path) = Self::path(payload) else {
-            return protocol::error(Status::BadRequest, "expected account u32, generation u32");
-        };
-        match self.signer.status(path) {
-            Ok(s) => {
-                let mut out = Vec::with_capacity(9);
-                out.extend_from_slice(&s.used.to_be_bytes());
-                out.extend_from_slice(&s.remaining.to_be_bytes());
-                out.push(s.rotate_recommended as u8);
-                protocol::response(Status::Ok, &out)
-            }
-            Err(_) => protocol::error(Status::StoreFailed, "counter store"),
-        }
-    }
 }
 
 impl App {
+    /// SET_HOME: the app's view of an account (balance, address) for the home screen. The
+    /// address is checked against this device's own key when the key is known: CREATE2 by the
+    /// factory, salt `keccak(pkSeed, pkRoot, 0)`, init code + `abi.encode(verifier, pkSeed,
+    /// pkRoot)` (QuazarFactory.getAddress).
+    fn set_home(&mut self, p: &[u8]) -> Vec<u8> {
+        if p.len() < 80 {
+            return protocol::error(Status::BadRequest, "expected account u32, balance u128, address, factory, verifier, init code");
+        }
+        let account = u32::from_be_bytes(p[0..4].try_into().unwrap());
+        if account >= storage::MAX_ACCOUNTS {
+            return protocol::error(Status::BadRequest, "no such account");
+        }
+        let balance = u128::from_be_bytes(p[4..20].try_into().unwrap());
+        let address: [u8; 20] = p[20..40].try_into().unwrap();
+        let (factory, verifier, init) = (&p[40..60], &p[60..80], &p[80..]);
+        let address_ok = self.signer.known_public_key(KeyPath::new(account, 0)).filter(|_| !init.is_empty()).map(|pk| {
+            let (seed, root) = (pk.seed_word(), pk.root_word());
+            let mut args = [0u8; 96];
+            args[12..32].copy_from_slice(verifier);
+            args[32..64].copy_from_slice(&seed);
+            args[64..96].copy_from_slice(&root);
+            let k = |parts: &[&[u8]]| {
+                let mut perm = SoftKeccak;
+                let mut h = quazar_c12::hash::Keccak256::new(&mut perm);
+                for x in parts {
+                    h.update(x);
+                }
+                h.finalize()
+            };
+            let code_hash = k(&[init, &args]);
+            let salt = k(&[&seed, &root, &[0u8; 32]]);
+            let a = k(&[&[0xff], factory, &salt, &code_hash]);
+            a[12..] == address
+        });
+        if address_ok == Some(false) {
+            log::warn!("SET_HOME: the app's address for account {} is not this device's", account + 1);
+        }
+        self.home = Some((account, screen::Home { balance: Some(balance), address: Some(address), address_ok, app_seen: true }));
+        self.refresh_idle(KeyPath::new(account, self.idle_path.generation));
+        protocol::response(Status::Ok, &[address_ok.map_or(2, |ok| ok as u8)])
+    }
+
     fn refresh_idle(&mut self, path: KeyPath) {
         self.idle_path = path;
         self.security.pin_tries = storage::pin_tries_left(&mut self.store);
         self.security.pin_set = storage::pin_is_set(&mut self.store);
-        let st = self.signer.status(path).ok();
-        let left = st.as_ref().map(|st| st.remaining).unwrap_or(0);
-        let used = st.as_ref().map(|st| st.used).unwrap_or(0);
+        let home = match &self.home {
+            Some((a, h)) if *a == path.account => h.clone(),
+            Some(_) => screen::Home { app_seen: true, ..Default::default() },
+            None => screen::Home::default(),
+        };
         ui::ui().set_idle(screen::Screen::Idle {
             account: path.account,
-            generation: path.generation,
-            left: left as u32,
-            budget: (left + used) as u32,
+            home,
             trust: self.security.trust(),
             passphrase: self.security.passphrase,
         });
@@ -868,13 +918,13 @@ impl App {
     }
 
     fn info(&mut self) -> Vec<u8> {
-        let counters = if cfg!(target_os = "xous") {
-            format!("hardware one-way counters {}..={}", storage::OWC_BASE, storage::OWC_BASE + 31)
+        let state = if cfg!(target_os = "xous") {
+            format!("keystore slots, PIN attempts in one-way counter {}", storage::PIN_OWC)
         } else {
-            "host file (emulator, not one-way)".into()
+            "host file (emulator, not secret, not one-way)".into()
         };
         let text = format!(
-            "{VERSION}\nseed: {} (TRNG entropy, keystore slots {}..={})\ncounters: {counters}\nbudget: {} signatures per key\ncombohash engine: {}\nBIO keccak worker: {}\napproval: {}\nfault checks: each signature made twice and compared, verified by the signing engine, then again on the CPU (software Keccak)\n{}",
+            "{VERSION}\nseed: {} (TRNG entropy, keystore slots {}..={})\nstate: {state}\nscheme: leanSPHINCS, stateless (no signature counters)\ncombohash engine: {}\nBIO keccak worker: {}\napproval: {}\nfault checks: each signature made twice and compared, verified by the signing engine, then again on the CPU (software Keccak)\n{}",
             match self.origin {
                 storage::SeedOrigin::Created => "created on this boot",
                 storage::SeedOrigin::Loaded => "loaded from the keystore",
@@ -883,7 +933,6 @@ impl App {
             },
             storage::SEED_SLOT,
             storage::WRAP_SLOT + 1,
-            self.signer.policy().budget,
             if self.signer.perm_mut().has_hw() { "available" } else { "not available" },
             if self.signer.perm_mut().has_bio() { "running on a BIO core" } else { "not available" },
             if ui::Ui::enabled() {
@@ -986,7 +1035,6 @@ impl transport::Handler for App {
             protocol::CMD_SIGN_TX => self.sign_tx(payload),
             protocol::CMD_SIGN_MESSAGE => self.sign_message(payload),
             protocol::CMD_SIGN_SPONSOR => self.sign_sponsor(payload),
-            protocol::CMD_GET_STATUS => self.get_status(payload),
             protocol::CMD_GET_INFO => self.info(),
             protocol::CMD_GET_SECURITY => {
                 self.security.pin_tries = storage::pin_tries_left(&mut self.store);
@@ -1002,6 +1050,7 @@ impl transport::Handler for App {
             protocol::CMD_KECCAK_PROBE => self.keccak_probe(payload),
             protocol::CMD_KECCAK_BENCH => self.keccak_bench(payload),
             protocol::CMD_BIO_SELFTEST => Self::bio_selftest(),
+            protocol::CMD_SET_HOME => self.set_home(payload),
             _ => protocol::error(Status::UnknownCommand, "unknown command"),
         }
     }
@@ -1011,10 +1060,10 @@ fn job_of(cmd: u8) -> u8 {
     match cmd {
         protocol::CMD_GET_PUBLIC_KEY => 1,
         protocol::CMD_SIGN_TEST | protocol::CMD_SIGN_TX | protocol::CMD_SIGN_MESSAGE | protocol::CMD_SIGN_SPONSOR => 2,
-        protocol::CMD_GET_STATUS => 3,
         protocol::CMD_KECCAK_PROBE => 4,
         protocol::CMD_KECCAK_BENCH => 5,
         protocol::CMD_BIO_SELFTEST => 12,
+        protocol::CMD_SET_HOME => 3,
         protocol::CMD_GET_INFO | protocol::CMD_GET_SECURITY => 7,
         protocol::CMD_SHOW_PHRASE
         | protocol::CMD_RESTORE
@@ -1120,9 +1169,9 @@ fn main() -> ! {
         .spawn(move || {
             // Seed: TRNG entropy kept in keystore app slots (host file in the emulator).
             #[cfg(target_os = "xous")]
-            let (mut slots, counters) = (storage::Keystore::open(), storage::OwcCounters(storage::Keystore::open()));
+            let mut slots = storage::Keystore::open();
             #[cfg(not(target_os = "xous"))]
-            let (mut slots, counters) = (storage::HostFile::open(), storage::HostFile::open());
+            let mut slots = storage::HostFile::open();
             // the device keeps the seed wrapped under the chip's master key (storage.rs)
             #[cfg(target_os = "xous")]
             let mut chip_key = storage::Keystore::open();
@@ -1140,11 +1189,7 @@ fn main() -> ! {
                 storage::SeedOrigin::Restored => {}
             }
             let seed = Seed::from_bytes(mnemonic_from_entropy(&entropy).to_seed_normalized(""));
-            let policy = Policy {
-                budget: storage::DEVICE_BUDGET,
-                warn_at: storage::DEVICE_BUDGET / 4 * 3,
-                ..Policy::default()
-            };
+            let policy = Policy::default();
             #[cfg(target_os = "xous")]
             let security = security::read(&slots, protection);
             #[cfg(not(target_os = "xous"))]
@@ -1154,7 +1199,7 @@ fn main() -> ! {
                 t => log::warn!("chip: {t:?}: {}", security.describe().replace('\n', "; ")),
             }
             let mut app = App {
-                signer: Signer::new(Keccak::new(), seed, counters, policy),
+                signer: Signer::new(Keccak::new(), seed, policy),
                 sig: Box::new([0u8; SIG_LEN]),
                 origin,
                 security,
@@ -1163,10 +1208,11 @@ fn main() -> ! {
                 chip_key,
                 entropy,
                 idle_path: KeyPath::new(0, 0),
+                home: None,
             };
             JOB.store(6, Ordering::Relaxed);
             let t = Instant::now();
-            let pk = app.signer.public_key(KeyPath::new(0, 0));
+            let pk = app.key(KeyPath::new(0, 0));
             log::info!(
                 "account 0 key: pkSeed 0x{} pkRoot 0x{} ({} ms, {} permutations)",
                 hex(&pk.seed),

@@ -1,66 +1,57 @@
 //! # quazar-signer
 //!
-//! The wallet's signing policy on top of [`quazar_c12`]:
+//! The wallet's signing policy on top of [`quazar_lean_sphincs`] (leanSPHINCS: SLH-DSA on
+//! Keccak-256 with WOTS+C and an 8/8/10 hypertree):
 //!
 //! * **Seeds and keys.** A BIP-39 mnemonic (24 words = 32 bytes of TRNG entropy) gives a
-//!   64-byte seed; each account and key generation gets its own C12 key
-//!   ([`KeyPath`], [`derive_secret_key`]). Rotating a key = moving to the next generation.
-//! * **Signature budget.** C12 is stateless but few-time: ~128-bit security up to ~2^14
-//!   signatures per key. Every signature consumes one slot of a persistent per-key counter
-//!   ([`CounterStore`]); the counter is written *before* a signature is released, and
-//!   signing is refused once the budget is spent.
+//!   64-byte seed; each account and key generation gets its own leanSPHINCS key
+//!   ([`KeyPath`], [`derive_signing_key`]). Rotating a key = moving to the next generation.
+//! * **Stateless.** leanSPHINCS allows `2^30` signatures per key (centuries of continuous
+//!   signing on the device), so the signer keeps no per-key state: no counters, no budget.
 //! * **Domain separation.** The signer never signs a bare 32-byte value chosen by the host.
 //!   Transactions sign the EIP-8141 sig hash; messages sign
 //!   `keccak256(0x19 0x51 | chainId | account | hash)` where `hash` is the EIP-191 or
 //!   EIP-712 hash, computed here from the message parts ([`digest`]). The two spaces cannot
 //!   collide, and the QuazarAccount contract checks ERC-1271 signatures the same way.
-//! * **Verify-gas guard.** A transaction signature whose on-chain verification would cost
-//!   more than the policy allows is discarded and re-made with the next counter value.
-//! * **Fault checks.** [`quazar_c12::sign`] signs twice, compares, and verifies with the
-//!   signing backend. With [`Policy::cpu_check`] the signature is verified once more with the
+//! * **Constant verify cost.** Every signature verifies in 491 keccak256 calls (515
+//!   permutations), ~130k gas in the shared verifier: there is no gas guard to re-sign for.
+//! * **Fault checks.** A glitched hash in a FORS or lower tree can give a signature that
+//!   verifies while a one-time key signs a second value (the "grafting trees" attack), so
+//!   with [`Policy::double_sign`] every signature is made twice and compared. It is then
+//!   verified with the signing backend and, with [`Policy::cpu_check`], once more with the
 //!   software Keccak on the CPU, so a faulty or glitched hash engine (the Baochip's combohash
 //!   or BIO core) can't release a signature the honest public key doesn't accept.
 
 #![no_std]
 #![forbid(unsafe_code)]
 
+extern crate alloc;
+
 pub mod digest;
 
 use hmac::{Hmac, Mac};
-use quazar_c12::{params::SIG_LEN, Ctx, Permutation, PublicKey, SecretKey, SoftKeccak};
+pub use quazar_lean_sphincs::{PublicKey, SigningKey, SIG_LEN, VERIFY_HASHES};
+use quazar_lean_sphincs::{verify, Ctx, Permutation, SoftKeccak};
 use sha2::Sha512;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub use bip39::{Language, Mnemonic};
 pub use digest::FrameTxSigHash;
 
-/// C12 signatures per key with ~128-bit security (2^14).
-pub const DEFAULT_BUDGET: u32 = 1 << 14;
+/// Full VERIFY-frame gas of a QuazarAccount (account + shared LeanSphincsVerifier): the same
+/// for every signature. Measured in the Foundry account tests (verifier ~130k + account and
+/// call overhead); the devnet run refines it.
+pub const VERIFY_FRAME_GAS: u64 = 150_000;
 
-/// Full VERIFY-frame gas of a QuazarAccount (account + shared C12Verifier), as a function
-/// of the signature's verify keccak count `h`: `VERIFY_GAS_BASE + h * VERIFY_GAS_PER_HASH_X10 / 10`.
-/// Measured on the ethrex bogota-devnet-2 devnet (five receipts, 929..1055 hashes).
-pub const VERIFY_GAS_BASE: u64 = 75_700;
-/// Gas per verify keccak call, times ten (134.5).
-pub const VERIFY_GAS_PER_HASH_X10: u64 = 1_345;
-
-/// Estimated VERIFY-frame gas for a signature that takes `verify_hashes` keccak calls.
-pub const fn estimate_verify_frame_gas(verify_hashes: u32) -> u64 {
-    VERIFY_GAS_BASE + verify_hashes as u64 * VERIFY_GAS_PER_HASH_X10 / 10
-}
+/// Keys kept built (~33 KiB each): the account in use and one more (e.g. the next
+/// generation during a rotation).
+pub const KEY_CACHE: usize = 2;
 
 /// Signing policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Policy {
-    /// Signatures allowed per key; signing is refused at this count.
-    pub budget: u32,
-    /// From this many used signatures on, [`KeyStatus::rotate_recommended`] is set.
-    pub warn_at: u32,
-    /// Transaction signatures needing more verify keccak calls are re-made (gas guard).
-    /// 1,550 ≈ 284k VERIFY-frame gas, under a 290k frame limit and the 300k cap.
-    pub max_verify_hashes: u32,
-    /// Signing attempts per request before giving up on the gas guard.
-    pub max_attempts: u8,
+    /// Make every signature twice and compare (against the grafting-trees fault attack).
+    pub double_sign: bool,
     /// Verify every signature again with the software Keccak (`SoftKeccak`), independent of
     /// the signing backend, before releasing it.
     pub cpu_check: bool,
@@ -68,7 +59,7 @@ pub struct Policy {
 
 impl Default for Policy {
     fn default() -> Self {
-        Self { budget: DEFAULT_BUDGET, warn_at: DEFAULT_BUDGET / 4 * 3, max_verify_hashes: 1_550, max_attempts: 4, cpu_check: true }
+        Self { double_sign: true, cpu_check: true }
     }
 }
 
@@ -114,140 +105,90 @@ pub fn mnemonic_from_entropy(entropy: &[u8; 32]) -> Mnemonic {
     Mnemonic::from_entropy(entropy).expect("32 bytes is a valid BIP-39 entropy length")
 }
 
-/// Derive the C12 key for `path`:
+/// Derive the leanSPHINCS key for `path`:
 ///
 /// ```text
-/// root    = HMAC-SHA512(key = "quazar/c12/v1", seed)
-/// x       = HMAC-SHA512(key = root, label | account_be32 | generation_be32)[..16]
-///           for label in "sk_seed", "sk_prf", "pk_seed"
+/// root    = HMAC-SHA512(key = "quazar/leansphincs/v1", seed)
+/// SK.seed = HMAC-SHA512(key = root, "sk_seed" | account_be32 | generation_be32)[..32]
 /// ```
-/// Costs one C12 keygen (5,791 keccak calls) to compute the public root.
-pub fn derive_secret_key<P: Permutation>(ctx: &mut Ctx<P>, seed: &Seed, path: KeyPath) -> SecretKey {
+/// Costs one leanSPHINCS key generation (271,361 permutations, the top tree, kept in the key).
+pub fn derive_signing_key<P: Permutation>(ctx: &mut Ctx<P>, seed: &Seed, path: KeyPath) -> SigningKey {
+    try_derive_signing_key(ctx, seed, path).expect("key generation cancelled")
+}
+
+/// [`derive_signing_key`], or `None` if the backend cancels the work midway.
+pub fn try_derive_signing_key<P: Permutation>(ctx: &mut Ctx<P>, seed: &Seed, path: KeyPath) -> Option<SigningKey> {
+    let mut sk_seed = derive_sk_seed(seed, path);
+    let key = SigningKey::try_new(ctx, &sk_seed);
+    sk_seed.zeroize();
+    key
+}
+
+/// The 32-byte `SK.seed` of `path` (see [`derive_signing_key`]).
+pub fn derive_sk_seed(seed: &Seed, path: KeyPath) -> [u8; 32] {
     let mut root = {
-        let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(b"quazar/c12/v1").expect("any key length");
+        let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(b"quazar/leansphincs/v1").expect("any key length");
         mac.update(&seed.0);
         let mut r = [0u8; 64];
         r.copy_from_slice(&mac.finalize().into_bytes());
         r
     };
-    let part = |label: &[u8]| -> [u8; 16] {
-        let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(&root).expect("any key length");
-        mac.update(label);
-        mac.update(&path.account.to_be_bytes());
-        mac.update(&path.generation.to_be_bytes());
-        let out = mac.finalize().into_bytes();
-        let mut v = [0u8; 16];
-        v.copy_from_slice(&out[..16]);
-        v
-    };
-    let (sk_seed, sk_prf, pk_seed) = (part(b"sk_seed"), part(b"sk_prf"), part(b"pk_seed"));
+    let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(&root).expect("any key length");
+    mac.update(b"sk_seed");
+    mac.update(&path.account.to_be_bytes());
+    mac.update(&path.generation.to_be_bytes());
+    let mut out = mac.finalize().into_bytes();
+    let mut v = [0u8; 32];
+    v.copy_from_slice(&out[..32]);
+    out.zeroize();
     root.zeroize();
-    SecretKey::from_seeds(ctx, sk_seed, sk_prf, pk_seed)
-}
-
-/// Persistent per-key signature counter: the number of signatures already made with a key.
-/// On the device this lives in one-way counters / protected storage; it must never go
-/// backwards (a restored seed on a new device should start from a recorded count).
-pub trait CounterStore {
-    type Error;
-    fn load(&mut self, path: KeyPath) -> Result<u32, Self::Error>;
-    /// Persist `used` for `path`. Must be durable before returning.
-    fn store(&mut self, path: KeyPath, used: u32) -> Result<(), Self::Error>;
-}
-
-/// Fixed-capacity in-memory counter store (host tools, tests, the emulator).
-#[derive(Clone, Debug)]
-pub struct MemoryCounters<const CAP: usize> {
-    entries: [Option<(KeyPath, u32)>; CAP],
-}
-
-impl<const CAP: usize> Default for MemoryCounters<CAP> {
-    fn default() -> Self {
-        Self { entries: [None; CAP] }
-    }
-}
-
-/// [`MemoryCounters`] is full.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CounterStoreFull;
-
-impl<const CAP: usize> CounterStore for MemoryCounters<CAP> {
-    type Error = CounterStoreFull;
-    fn load(&mut self, path: KeyPath) -> Result<u32, Self::Error> {
-        Ok(self.entries.iter().flatten().find(|(p, _)| *p == path).map_or(0, |(_, n)| *n))
-    }
-    fn store(&mut self, path: KeyPath, used: u32) -> Result<(), Self::Error> {
-        if let Some(e) = self.entries.iter_mut().flatten().find(|(p, _)| *p == path) {
-            e.1 = used;
-            return Ok(());
-        }
-        let slot = self.entries.iter_mut().find(|e| e.is_none()).ok_or(CounterStoreFull)?;
-        *slot = Some((path, used));
-        Ok(())
-    }
+    v
 }
 
 /// Signing errors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error<E> {
-    /// The counter store failed; nothing was signed.
-    Store(E),
-    /// The key has used its whole signature budget: rotate to the next generation.
-    BudgetExhausted,
-    /// Every attempt produced a signature over the verify-gas limit.
-    GasGuard,
+pub enum Error {
     /// A fault was detected while signing; the output was wiped.
     Fault,
+    /// The backend cancelled the work ([`Permutation::cancelled`]); nothing was produced.
+    Cancelled,
 }
 
-/// Budget state of one key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct KeyStatus {
-    pub used: u32,
-    pub remaining: u32,
-    pub rotate_recommended: bool,
-}
-
-/// A produced signature's metadata (the 6,512 bytes are written to the caller's buffer).
+/// A produced signature's metadata (the 7,740 bytes are written to the caller's buffer).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Signed {
-    /// The 32 bytes the C12 signature covers.
+    /// The 32 bytes the signature covers.
     pub digest: [u8; 32],
-    /// Counter value used for this signature (also the C12 R input).
-    pub counter: u32,
-    /// keccak calls to verify it; `estimate_verify_frame_gas` turns this into gas.
+    /// keccak256 calls to verify it ([`VERIFY_HASHES`] for every signature).
     pub verify_hashes: u32,
-    /// Signatures left on this key after this one.
-    pub remaining: u32,
 }
 
-/// The wallet signer: seed, counter store, policy and a hashing backend.
-pub struct Signer<P: Permutation, C: CounterStore> {
+/// The wallet signer: seed, policy and a hashing backend.
+pub struct Signer<P: Permutation> {
     ctx: Ctx<P>,
     seed: Seed,
-    counters: C,
     policy: Policy,
-    cached: Option<(KeyPath, SecretKey)>,
+    /// Built keys, most recently used first (at most [`KEY_CACHE`]).
+    cached: alloc::vec::Vec<(KeyPath, SigningKey)>,
+    /// The public key of every key built so far (32 bytes each, kept when its key is evicted).
+    pks: alloc::vec::Vec<(KeyPath, PublicKey)>,
 }
 
-impl<P: Permutation, C: CounterStore> Signer<P, C> {
-    pub fn new(perm: P, seed: Seed, counters: C, policy: Policy) -> Self {
-        Self { ctx: Ctx::new(perm), seed, counters, policy, cached: None }
+impl<P: Permutation> Signer<P> {
+    pub fn new(perm: P, seed: Seed, policy: Policy) -> Self {
+        Self { ctx: Ctx::new(perm), seed, policy, cached: alloc::vec::Vec::new(), pks: alloc::vec::Vec::new() }
     }
 
     /// Switch to another seed (a restored phrase, a passphrase wallet, a fresh seed after a
-    /// wipe). The counter store stays: counts only go up.
+    /// wipe).
     pub fn replace_seed(&mut self, seed: Seed) {
         self.seed = seed;
-        self.cached = None;
+        self.cached.clear();
+        self.pks.clear();
     }
 
     pub fn policy(&self) -> Policy {
         self.policy
-    }
-
-    pub fn counters(&self) -> &C {
-        &self.counters
     }
 
     /// The hashing backend (e.g. to switch a hardware/software Keccak at runtime).
@@ -255,38 +196,59 @@ impl<P: Permutation, C: CounterStore> Signer<P, C> {
         &mut self.ctx.perm
     }
 
-    fn key(&mut self, path: KeyPath) -> &SecretKey {
-        if self.cached.as_ref().map(|(p, _)| *p) != Some(path) {
-            let sk = derive_secret_key(&mut self.ctx, &self.seed, path);
-            self.cached = Some((path, sk));
+    /// The key of `path`, built on first use (a key generation) and kept until another path
+    /// or seed is used.
+    fn key(&mut self, path: KeyPath) -> Result<&SigningKey, Error> {
+        match self.cached.iter().position(|(p, _)| *p == path) {
+            Some(i) => {
+                let k = self.cached.remove(i);
+                self.cached.insert(0, k);
+            }
+            None => {
+                let sk = try_derive_signing_key(&mut self.ctx, &self.seed, path).ok_or(Error::Cancelled)?;
+                self.cached.truncate(KEY_CACHE - 1);
+                if !self.pks.iter().any(|(p, _)| *p == path) {
+                    self.pks.push((path, sk.public_key()));
+                }
+                self.cached.insert(0, (path, sk));
+            }
         }
-        &self.cached.as_ref().expect("just set").1
+        Ok(&self.cached[0].1)
     }
 
-    /// Public key of `path` (pkSeed / pkRoot words for the account contract).
+    /// Build `path`'s key now if it isn't built (a key generation), e.g. ahead of signing.
+    pub fn prepare(&mut self, path: KeyPath) -> Result<(), Error> {
+        self.key(path).map(|_| ())
+    }
+
+    /// The public key of `path` if it was built since the seed was set (no hashing).
+    pub fn known_public_key(&self, path: KeyPath) -> Option<PublicKey> {
+        self.pks.iter().find(|(p, _)| *p == path).map(|(_, k)| *k)
+    }
+
+    /// Public key of `path` (pkSeed / pkRoot words for the account contract): remembered, or
+    /// from a key generation.
     pub fn public_key(&mut self, path: KeyPath) -> PublicKey {
-        self.key(path).public_key()
+        if let Some(pk) = self.known_public_key(path) {
+            return pk;
+        }
+        self.key(path).expect("key generation cancelled").public_key()
     }
 
-    /// Budget state of `path`.
-    pub fn status(&mut self, path: KeyPath) -> Result<KeyStatus, Error<C::Error>> {
-        let used = self.counters.load(path).map_err(Error::Store)?;
-        Ok(KeyStatus {
-            used,
-            remaining: self.policy.budget.saturating_sub(used),
-            rotate_recommended: used >= self.policy.warn_at,
-        })
+    /// Whether `path`'s key is built (signing with it needs no key generation).
+    pub fn is_ready(&self, path: KeyPath) -> bool {
+        self.cached.iter().any(|(p, _)| *p == path)
     }
 
-    /// Sign an EIP-8141 frame transaction (its canonical sig hash), with the verify-gas
-    /// guard. The account's VERIFY frame checks this signature against `TXPARAM(SIG_HASH)`.
+    /// Sign an EIP-8141 frame transaction (its canonical sig hash). The account's VERIFY
+    /// frame checks this signature against `TXPARAM(SIG_HASH)`.
     pub fn sign_frame_tx(
         &mut self,
         path: KeyPath,
         sig_hash: FrameTxSigHash,
         out: &mut [u8; SIG_LEN],
-    ) -> Result<Signed, Error<C::Error>> {
-        self.sign_digest(path, sig_hash.0, true, out)
+    ) -> Result<Signed, Error> {
+        self.sign_digest(path, sig_hash.0, out)
     }
 
     /// `personal_sign` (EIP-191 version 0x45) of `message` for `account` on `chain_id`,
@@ -298,10 +260,10 @@ impl<P: Permutation, C: CounterStore> Signer<P, C> {
         account: [u8; 20],
         message: &[u8],
         out: &mut [u8; SIG_LEN],
-    ) -> Result<Signed, Error<C::Error>> {
+    ) -> Result<Signed, Error> {
         let hash = digest::eip191_hash(&mut self.ctx.perm, message);
         let d = digest::account_message_digest(&mut self.ctx.perm, chain_id, account, &hash);
-        self.sign_digest(path, d, false, out)
+        self.sign_digest(path, d, out)
     }
 
     /// EIP-712 typed data (`domainSeparator`, `hashStruct(message)`) for `account` on
@@ -314,49 +276,30 @@ impl<P: Permutation, C: CounterStore> Signer<P, C> {
         domain_separator: &[u8; 32],
         struct_hash: &[u8; 32],
         out: &mut [u8; SIG_LEN],
-    ) -> Result<Signed, Error<C::Error>> {
+    ) -> Result<Signed, Error> {
         let hash = digest::eip712_hash(&mut self.ctx.perm, domain_separator, struct_hash);
         let d = digest::account_message_digest(&mut self.ctx.perm, chain_id, account, &hash);
-        self.sign_digest(path, d, false, out)
+        self.sign_digest(path, d, out)
     }
 
-    fn sign_digest(
-        &mut self,
-        path: KeyPath,
-        digest: [u8; 32],
-        gas_guard: bool,
-        out: &mut [u8; SIG_LEN],
-    ) -> Result<Signed, Error<C::Error>> {
+    fn sign_digest(&mut self, path: KeyPath, digest: [u8; 32], out: &mut [u8; SIG_LEN]) -> Result<Signed, Error> {
         let policy = self.policy;
-        for _ in 0..policy.max_attempts.max(1) {
-            let used = self.counters.load(path).map_err(Error::Store)?;
-            if used >= policy.budget {
-                out.fill(0);
-                return Err(Error::BudgetExhausted);
-            }
-            // Consume the counter slot before any signature exists: a crash after this
-            // point wastes a slot but can never reuse one.
-            self.counters.store(path, used + 1).map_err(Error::Store)?;
-
-            self.key(path);
-            let (ctx, sk) = (&mut self.ctx, &self.cached.as_ref().expect("derived").1);
-            let info = quazar_c12::sign(ctx, sk, &digest, used, out).map_err(|_| Error::Fault)?;
-            if gas_guard && info.verify_hashes > policy.max_verify_hashes {
-                out.fill(0);
-                continue;
-            }
-            if policy.cpu_check && !quazar_c12::verify(&mut Ctx::new(SoftKeccak), &sk.public_key(), &digest, out) {
-                out.fill(0);
-                return Err(Error::Fault);
-            }
-            return Ok(Signed {
-                digest,
-                counter: used,
-                verify_hashes: info.verify_hashes,
-                remaining: policy.budget - (used + 1),
-            });
+        self.key(path)?;
+        let (ctx, sk) = (&mut self.ctx, &self.cached[0].1);
+        let mut ok = sk.sign_into(ctx, &digest, out);
+        if ok && policy.double_sign {
+            let mut again = alloc::boxed::Box::new([0u8; SIG_LEN]);
+            ok = sk.sign_into(ctx, &digest, &mut again) && again[..] == out[..];
         }
-        out.fill(0);
-        Err(Error::GasGuard)
+        let pk = sk.public_key();
+        ok = ok && verify(ctx, &pk, &digest, &out[..]);
+        if ok && policy.cpu_check {
+            ok = verify(&mut Ctx::new(SoftKeccak), &pk, &digest, &out[..]);
+        }
+        if !ok {
+            out.fill(0);
+            return Err(if ctx.perm.cancelled() { Error::Cancelled } else { Error::Fault });
+        }
+        Ok(Signed { digest, verify_hashes: VERIFY_HASHES })
     }
 }

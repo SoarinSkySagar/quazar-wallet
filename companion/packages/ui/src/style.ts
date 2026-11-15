@@ -102,8 +102,6 @@ html, body { margin: 0; background: #e3e6ea; }
 .qz-lcd-unit { font-weight: 700; font-size: 18px; color: var(--lcd-muted); letter-spacing: 0.06em; line-height: 1; padding-bottom: 2px; }
 .qz-lcd-foot { display: flex; justify-content: space-between; gap: 8px; font-size: 13px; color: var(--lcd-muted); }
 .qz-lcd-foot b { color: var(--lcd-ink); font-weight: 500; }
-.qz-budget { height: 3px; background: #2b2f36; margin: 8px 0 0; border-radius: 2px; overflow: hidden; }
-.qz-budget > i { display: block; height: 100%; background: var(--go-lcd); }
 .qz-lcd-error { color: var(--stop-lcd); font-size: 13.5px; margin-top: 6px; }
 
 /* first launch */

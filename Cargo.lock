@@ -161,12 +161,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "quazar-c12-cli"
+name = "quazar-lean-cli"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "quazar-lean-sphincs",
+ "quazar-signer",
+]
+
+[[package]]
+name = "quazar-lean-sphincs"
 version = "0.1.0"
 dependencies = [
  "hex",
  "quazar-c12",
- "quazar-signer",
+ "serde_json",
+ "zeroize",
 ]
 
 [[package]]
@@ -177,6 +187,7 @@ dependencies = [
  "hex",
  "hmac",
  "quazar-c12",
+ "quazar-lean-sphincs",
  "serde_json",
  "sha2",
  "tiny-keccak",

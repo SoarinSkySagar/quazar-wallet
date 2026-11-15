@@ -236,6 +236,24 @@ impl Ui {
         }
     }
 
+    /// Leave a Working screen for the idle screen (when no result follows, e.g. a key build).
+    pub fn end_working(&self) {
+        let mut s = self.state.lock().unwrap();
+        if s.work.is_some() {
+            let idle = s.idle.clone();
+            s.show(idle);
+        }
+    }
+
+    /// A Working screen whose bar counts from `start` (a `crate::PERMS` value taken when the
+    /// work began, e.g. behind the approval screen).
+    pub fn show_working_since(&self, word: &'static str, lines: Vec<String>, start: u32, expect: u32) {
+        let mut s = self.state.lock().unwrap();
+        s.show(Screen::Working { word, lines, permille: 0 });
+        s.result_until = None;
+        s.work = Some((start, expect));
+    }
+
     /// A signing screen whose bar follows the Keccak permutations done, out of `expect`.
     pub fn show_working(&self, word: &'static str, lines: Vec<String>, expect: u32) {
         let mut s = self.state.lock().unwrap();
@@ -326,7 +344,7 @@ impl Ui {
             s.show(Screen::Result {
                 tone: Tone::Good,
                 word: "APPROVED".into(),
-                lines: vec!["Signing on the chip".into(), "SPHINCS- C12".into()],
+                lines: vec!["Signing on the chip".into(), "leanSPHINCS".into()],
             });
             s.result_until = None; // stays until the signer shows its result
         } else {

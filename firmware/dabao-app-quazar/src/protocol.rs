@@ -12,12 +12,12 @@
 //! |------|----------------|-----------------------------------|------------------|
 //! | 0x01 | GET_VERSION    | -                                 | UTF-8 version, e.g. `quazar 0.1.0 (test seed)` |
 //! | 0x02 | GET_PUBLIC_KEY | account u32, generation u32       | pkSeed (32) or pkRoot (32), as the account contract's bytes32 words |
-//! | 0x03 | SIGN_TEST      | account u32, generation u32, hash (32) [, engine u8] | counter u32, verify_hashes u32, sign_ms u32, digest (32), signature (6,512) over the digest = keccak256(0x19 "quazar test hash" 0x00 \|\| hash): never valid on chain |
-//! | 0x04 | GET_STATUS     | account u32, generation u32       | used u32, remaining u32, rotate_recommended u8 |
-//! | 0x06 | SIGN_TX        | account u32, generation u32, engine u8 (bit 7: token hints follow: length u16, count u8, then per token address (20), decimals u8, symbol length u8, symbol), unsigned frame tx (sig-hash preimage) | counter u32, verify_hashes u32, sign_ms u32, sig_hash (32), signature (6,512) |
-//! | 0x07 | SIGN_MESSAGE   | account u32, generation u32, engine u8, chain u64, account addr (20), kind u8 (0 personal, 1 EIP-712), data | counter u32, sign_ms u32, digest (32), signature (6,512) |
-//! | 0x08 | SIGN_SPONSOR   | account u32, generation u32, engine u8, sponsored tx length u32, sponsored frame tx (sig-hash preimage), approval frame tx (sig-hash preimage) | counter u32, verify_hashes u32, sign_ms u32, approval sig_hash (32), signature (6,512) of the approval tx |
-//! | 0x05 | GET_INFO       | -                                 | UTF-8: seed origin, counter storage, budget, engine, chip security state |
+//! | 0x03 | SIGN_TEST      | account u32, generation u32, hash (32) [, engine u8] | verify_hashes u32, sign_ms u32, digest (32), signature (7,740) over the digest = keccak256(0x19 "quazar test hash" 0x00 \|\| hash): never valid on chain |
+//! | 0x06 | SIGN_TX        | account u32, generation u32, engine u8 (bit 7: token hints follow: length u16, count u8, then per token address (20), decimals u8, symbol length u8, symbol), unsigned frame tx (sig-hash preimage) | verify_hashes u32, sign_ms u32, sig_hash (32), signature (7,740) |
+//! | 0x07 | SIGN_MESSAGE   | account u32, generation u32, engine u8, chain u64, account addr (20), kind u8 (0 personal, 1 EIP-712), data | sign_ms u32, digest (32), signature (7,740) |
+//! | 0x08 | SIGN_SPONSOR   | account u32, generation u32, engine u8, sponsored tx length u32, sponsored frame tx (sig-hash preimage), approval frame tx (sig-hash preimage) | verify_hashes u32, sign_ms u32, approval sig_hash (32), signature (7,740) of the approval tx |
+//! | 0x05 | GET_INFO       | -                                 | UTF-8: seed origin, scheme, engines, chip security state |
+//! | 0x13 | SET_HOME       | account u32, balance u128 (wei), address (20), factory (20), verifier (20), account init code | - (the home screen shows the balance and the address; the device recomputes the address from its own key when it knows it, and refuses to show one that differs) |
 //! | 0x09 | GET_SECURITY   | -                                 | version u8 (2), chip u8, developer u8, paranoid u8, require_pq u8, possible_attacks u32, seed storage u8 (0 plain, 1 wrapped with the chip key, 2 host file), pin_set u8, pin_tries_left u8, passphrase u8, firmware id (UTF-8 `git describe`) |
 //! | 0x0A | SHOW_PHRASE    | -                                 | "shown": the PIN again, then the 24 words on the device screen (never sent to the host) |
 //! | 0x0B | RESTORE        | -                                 | "restored": 24 words entered on the device replace the seed |
@@ -62,7 +62,6 @@ pub const MAX_LEN: usize = 16 * 1024;
 pub const CMD_GET_VERSION: u8 = 0x01;
 pub const CMD_GET_PUBLIC_KEY: u8 = 0x02;
 pub const CMD_SIGN_TEST: u8 = 0x03;
-pub const CMD_GET_STATUS: u8 = 0x04;
 pub const CMD_GET_INFO: u8 = 0x05;
 pub const CMD_SIGN_TX: u8 = 0x06;
 pub const CMD_SIGN_MESSAGE: u8 = 0x07;
@@ -77,6 +76,7 @@ pub const CMD_RESET_PIN: u8 = 0x0F;
 pub const CMD_KECCAK_PROBE: u8 = 0x10;
 pub const CMD_KECCAK_BENCH: u8 = 0x11;
 pub const CMD_BIO_SELFTEST: u8 = 0x12;
+pub const CMD_SET_HOME: u8 = 0x13;
 pub const CMD_RESULT: u8 = 0x20;
 pub const CMD_DISPLAY_POLL: u8 = 0x30;
 pub const CMD_DISPLAY_INPUT: u8 = 0x31;
@@ -87,7 +87,7 @@ pub enum Status {
     Ok = 0,
     BadRequest = 1,
     UnknownCommand = 2,
-    BudgetExhausted = 3,
+    // 3 was BudgetExhausted (signature counters, earlier firmware)
     SigningFailed = 4,
     StoreFailed = 5,
     NoHardware = 6,

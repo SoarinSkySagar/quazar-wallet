@@ -3,7 +3,7 @@
 // with this script pressing Approve / Reject on the device screen (DISPLAY_INPUT).
 //
 //   make test-emu        (starts a fresh emulator + headless bridge, runs this, stops them)
-//   node tools/emu-test.mjs [--bridge 7620]   (against an emulator bridge you started)
+//   node tools/emu-test.mjs [--bridge 7620] [--http 7630]   (against an emulator bridge you started)
 //
 // Refuses to run against a real board: it would approve signatures on it. Needs the devnet
 // (make devnet) and companion/packages/core/src/devnet.json pointing at it.
@@ -115,7 +115,8 @@ const expect = (cond, msg) => {
   if (!cond) throw new Error(msg);
 };
 
-const cfg = { ...DEFAULT_CONFIG };
+const HTTP = Number(process.argv[process.argv.indexOf("--http") + 1] || 7630) || 7630;
+const cfg = { ...DEFAULT_CONFIG, bridgeUrl: `http://127.0.0.1:${HTTP}` };
 const w0 = new QuazarWallet(cfg, 0);
 const w1 = new QuazarWallet(cfg, 1);
 const RECIPIENT = "0x000000000000000000000000000000000000e2e7";
@@ -208,6 +209,25 @@ await step("erase cancelled on the device: same wallet", async () => {
 await step("account 1 deployed and funded", () => ready(w0, "Account 1"));
 await step("account 2 deployed and funded", () => ready(w1, "Account 2"));
 
+await step("home screen: balance and address, the address checked by the device", async () => {
+  const st = await w0.accountState();
+  const initCode = await w0.accountInitCode();
+  const home = (address) =>
+    w0.bridge("device.home", {
+      account: 0,
+      balance: st.balance.toString(),
+      address,
+      factory: cfg.contracts.accountFactory,
+      verifier: cfg.contracts.verifier,
+      initCode,
+    });
+  const bad = await home(OUTSIDER);
+  expect(bad.addressChecked === false, `a wrong address was accepted: ${JSON.stringify(bad)}`);
+  const ok = await home(st.address);
+  expect(ok.addressChecked === true, `the device did not confirm its own address: ${JSON.stringify(ok)}`);
+  return `address ${st.address.slice(0, 10)}... confirmed, a wrong one refused`;
+});
+
 await step("send 0.01 ETH (device approves)", async () => {
   const tx = await w0.send([{ to: RECIPIENT, value: parseEther("0.01") }]);
   expect(tx.success, `frames ${tx.frames.map((f) => f.status).join(", ")}`);
@@ -217,6 +237,7 @@ await step("send 0.01 ETH (device approves)", async () => {
 await step("send rejected on the device: nothing sent", async () => {
   const before = await nonceOf(a0);
   decision = "reject";
+  const t = Date.now();
   try {
     await w0.send([{ to: RECIPIENT, value: parseEther("0.01") }]);
     throw new Error("the send went through");
@@ -226,6 +247,7 @@ await step("send rejected on the device: nothing sent", async () => {
     decision = "approve";
   }
   expect((await nonceOf(a0)) === before, "nonce moved");
+  expect(Date.now() - t < 8000, `the reject took ${Date.now() - t} ms (background signing not cancelled?)`);
   return "device status 9, nonce unchanged";
 });
 
@@ -286,7 +308,10 @@ await step("multisig 2-of-3: create, fund, propose, approve, execute", async () 
   await w0.faucetFund(ms, "1");
   const p = await w1now.send([w1now.multisigCall(ms, "propose", [RECIPIENT, parseEther("0.1"), "0x"])]);
   expect(p.success, "propose failed");
+  // the other owner account finds it by itself (it didn't create it)
+  expect((await w0.discoverMultisigs()).some((m) => m.toLowerCase() === ms.toLowerCase()), "account 1 doesn't see the multisig");
   const info = await w0.multisigInfo(ms);
+  expect(info.proposals.length > 0, "account 1 doesn't see the proposal");
   const id = info.proposals[0].id;
   expect((await w0.send([w0.multisigCall(ms, "approve", [BigInt(id)])])).success, "approve failed");
   expect((await w0.send([w0.multisigCall(ms, "execute", [BigInt(id)])])).success, "execute failed");

@@ -1,0 +1,15 @@
+[package]
+name = "quazar-lean-sphincs"
+version = "0.1.0"
+edition = "2021"
+description = "leanSPHINCS (SLH-DSA on Keccak-256, WOTS+C, layered hypertree 8/8/10, 2^30 signatures): signer and verifier, no_std + alloc"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+# keccak256 on a swappable Keccak-f[1600] permutation (CPU, combohash engine, BIO core)
+quazar-c12 = { path = "../c12" }
+zeroize = { version = "1.8", default-features = false, features = ["derive", "alloc"] }
+
+[dev-dependencies]
+hex = "0.4"
+serde_json = "1"

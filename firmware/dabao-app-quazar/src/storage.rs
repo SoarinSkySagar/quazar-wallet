@@ -13,28 +13,25 @@
 //!   developer mode (to run firmware that could read it) the master key changes and the seed
 //!   can no longer be unwrapped. A plain seed from older firmware is wrapped on the next boot
 //!   and its slots are wiped.
-//! * **Signature counters**: one hardware **one-way counter** per key (RRAM, can only be
-//!   incremented, survives power loss). Counter index = `OWC_BASE + account * 4 + generation` (8 accounts x 4 key generations).
-//!   `quazar-signer` increments it before a signature is produced, so a slot is never reused,
-//!   even across reboots or a crash mid-signing. Each counter line endures ~10k increments,
-//!   so the device's per-key budget is `DEVICE_BUDGET` (2^13).
+//! * **No signature counters**: leanSPHINCS is stateless (2^30 signatures per key), so
+//!   signing writes nothing. The one-way counters `OWC_BASE..OWC_BASE + 32` once counted
+//!   signatures (SPHINCS- C12, earlier firmware) and are left as they are; the PIN-attempt
+//!   counter stays right after them (`PIN_OWC`).
 //!
 //! The emulator keeps both in host files instead (not secret, not one-way).
 
-use quazar_signer::{CounterStore, KeyPath};
+
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 pub const MAGIC: &[u8; 8] = b"QUAZAR01";
 /// Keystore application slots for the seed (burner uses 132..=133, BIO config 0..=123).
 pub const SEED_SLOT: usize = 300;
-/// First one-way counter for Quazar keys (application counters are 128..=255).
+/// First one-way counter of Quazar (application counters are 128..=255); the 32 from here
+/// were per-key signature counters in earlier firmware, now unused.
 pub const OWC_BASE: usize = 200;
 pub const MAX_ACCOUNTS: u32 = 8;
 pub const MAX_GENERATIONS: u32 = 4;
-/// Per-key signature budget on the device: under the ~10k increment endurance of a counter
-/// line and under C12's 2^14 full-security budget.
-pub const DEVICE_BUDGET: u32 = 1 << 13;
 
 pub type Slot = [u8; 32];
 
@@ -219,18 +216,11 @@ pub fn fresh_entropy() -> Zeroizing<[u8; 32]> {
     Zeroizing::new(h.finalize().into())
 }
 
-/// One-way counter index for a key, if it has one.
-pub fn owc_index(path: KeyPath) -> Option<usize> {
-    (path.account < MAX_ACCOUNTS && path.generation < MAX_GENERATIONS)
-        .then(|| OWC_BASE + (path.account * MAX_GENERATIONS + path.generation) as usize)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CounterError {
-    /// No counter for this key (account >= 8 or generation >= 4).
+    /// No such counter (the emulator's host file).
+    #[cfg_attr(target_os = "xous", allow(dead_code))]
     NoCounter,
-    /// The store would have to go backwards or skip: refused.
-    NotMonotonic,
     /// The keystore / counter hardware failed (e.g. a worn-out counter line).
     Hardware,
 }
@@ -500,34 +490,6 @@ impl SeedWrap for Keystore {
     }
 }
 
-/// Signature counters on the chip's one-way counters.
-#[cfg(target_os = "xous")]
-pub struct OwcCounters(pub Keystore);
-
-#[cfg(target_os = "xous")]
-impl CounterStore for OwcCounters {
-    type Error = CounterError;
-    fn load(&mut self, path: KeyPath) -> Result<u32, CounterError> {
-        self.0.owc_get(owc_index(path).ok_or(CounterError::NoCounter)?)
-    }
-    fn store(&mut self, path: KeyPath, used: u32) -> Result<(), CounterError> {
-        let i = owc_index(path).ok_or(CounterError::NoCounter)?;
-        let now = self.0.owc_get(i)?;
-        if used == now {
-            return Ok(());
-        }
-        if used != now + 1 {
-            return Err(CounterError::NotMonotonic);
-        }
-        self.0.owc_inc(i)?;
-        // the hardware reports an increment that didn't happen as an error; double-check
-        if self.0.owc_get(i)? != used {
-            return Err(CounterError::Hardware);
-        }
-        Ok(())
-    }
-}
-
 // ---------------------------------------------------------------- emulator
 
 /// Emulator: seed slots and counters in a host file (`QUAZAR_STATE` or
@@ -608,24 +570,6 @@ impl Owc for HostFile {
         let mut d = self.data();
         let v = u32::from_le_bytes(d[o..o + 4].try_into().unwrap()) + 1;
         d[o..o + 4].copy_from_slice(&v.to_le_bytes());
-        if self.save(&d) { Ok(()) } else { Err(CounterError::Hardware) }
-    }
-}
-
-#[cfg(not(target_os = "xous"))]
-impl CounterStore for HostFile {
-    type Error = CounterError;
-    fn load(&mut self, path: KeyPath) -> Result<u32, CounterError> {
-        self.owc_get(owc_index(path).ok_or(CounterError::NoCounter)?)
-    }
-    fn store(&mut self, path: KeyPath, used: u32) -> Result<(), CounterError> {
-        let now = self.load(path)?;
-        if used < now {
-            return Err(CounterError::NotMonotonic);
-        }
-        let o = Self::counter_offset(owc_index(path).ok_or(CounterError::NoCounter)?).unwrap();
-        let mut d = self.data();
-        d[o..o + 4].copy_from_slice(&used.to_le_bytes());
         if self.save(&d) { Ok(()) } else { Err(CounterError::Hardware) }
     }
 }

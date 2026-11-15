@@ -1,9 +1,9 @@
 //! ERC-1271 vectors for the Solidity tests: messages signed by quazar-signer for an account
 //! at a fixed address on chain 31337 (Foundry's default).
 //!
-//!   cargo run --release -p quazar-signer --example emit_1271_vectors > contracts/test/fixtures/c12-1271.json
+//!   cargo run --release -p quazar-signer --example emit_1271_vectors > contracts/test/fixtures/lean-1271.json
 
-use quazar_c12::{params::SIG_LEN, SoftKeccak};
+use quazar_lean_sphincs::SoftKeccak;
 use quazar_signer::digest::{eip191_hash, eip712_hash};
 use quazar_signer::*;
 
@@ -14,7 +14,7 @@ const ACCOUNT: [u8; 20] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x
 const CHAIN_ID: u64 = 31337;
 
 fn main() {
-    let mut s = Signer::new(SoftKeccak, Seed::from_mnemonic(PHRASE, "").unwrap(), MemoryCounters::<4>::default(), Policy::default());
+    let mut s = Signer::new(SoftKeccak, Seed::from_mnemonic(PHRASE, "").unwrap(), Policy::default());
     let path = KeyPath::new(0, 0);
     let pk = s.public_key(path);
     let mut sig = Box::new([0u8; SIG_LEN]);

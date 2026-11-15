@@ -1,7 +1,9 @@
 import {
   createWalletClient,
+  decodeEventLog,
   decodeFunctionResult,
   defineChain,
+  encodeEventTopics,
   encodeFunctionData,
   hashDomain,
   hashStruct,
@@ -38,7 +40,6 @@ export interface SentTx {
   frames: FrameReceipt[];
   gasUsed: bigint;
   signMs: number;
-  deviceCounter: number;
   /** Which account of the device signed it. */
   account: number;
 }
@@ -113,19 +114,16 @@ export class QuazarError extends Error {
 }
 
 const VERIFY_GAS = 280_000n;
-/** A sponsored tx's prefix: the sender's C12 VERIFY plus the sponsor's pay frame, which only
+/** A sponsored tx's prefix: the sender's leanSPHINCS VERIFY plus the sponsor's pay frame, which only
  *  checks the sponsor's approval recorded at the sender (~10k). Together under the 300k budget
  *  (--mempool.max-verify-gas sums every VERIFY frame of the prefix). */
 const SPONSORED_VERIFY_GAS = 250_000n;
 const PAY_VERIFY_GAS = 40_000n;
 const STATE_GAS = 600_000n;
-/** Accounts the device can sign for from its one seed (one-way counter slots: 8 accounts x 4
- *  key generations, firmware storage.rs). */
+/** Accounts the device can sign for from its one seed (firmware storage.rs). */
 export const MAX_ACCOUNTS = 8;
 /** Keys per account (generations); the account contract switches between them (rotateKey). */
 export const MAX_GENERATIONS = 4;
-/** The device keeps each key's last signatures for switching keys (firmware keypolicy.rs). */
-export const KEY_RESERVE = 16;
 
 /** What a token is, for the device screen (sent with SIGN_TX, shown as "from the app"). */
 export interface TokenHint {
@@ -160,12 +158,13 @@ export interface DeviceSecurity {
   firmware: string;
 }
 
+/** Account init code per factory (public, read once from the chain). */
+const initCodes = new Map<string, Hex>();
+
 export interface KeyStatus {
-  /** Which of the account's keys signs now (0..MAX_GENERATIONS). */
+  /** Which of the account's keys signs now (0..MAX_GENERATIONS). leanSPHINCS keys are
+   *  stateless: there is no signature count. */
   generation: number;
-  used: number;
-  remaining: number;
-  rotateRecommended: boolean;
 }
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -224,9 +223,6 @@ export class QuazarWallet {
                   : /cancelled/.test(j.error.message)
                     ? "Cancelled on the device."
                     : "You rejected this on the device. Nothing was signed.",
-        3: /kept for switching/.test(j.error.message)
-          ? `${j.error.message.replace(/^.*?only/, "Only").replace(/:.*$/, "")}. They're kept for switching to the next key, so switch keys first.`
-          : "This key has no signatures left. Switch to the next key.",
         10: "The device firmware has no approval screen, so it refuses to sign.",
         13: "Set a signing PIN on the device first (Settings, Recovery, or the first-time setup).",
         14: "Signing is locked after 5 wrong PINs. Reset the PIN with your 24 recovery words (Settings, Recovery).",
@@ -294,11 +290,38 @@ export class QuazarWallet {
     }
   }
 
-  /** Budget of the key the account uses now. */
-  async deviceStatus(): Promise<KeyStatus> {
+  /** The key the account uses now; fails when the device can't be reached. With `home`
+   *  (the account's address and balance, read on chain), the device's home screen shows them;
+   *  the device checks the address against its own key. */
+  async deviceStatus(home?: { address: Address; balance: bigint }): Promise<KeyStatus> {
     const generation = await this.generation();
-    const st = await this.bridge<Omit<KeyStatus, "generation">>("device.status", { account: this.account, generation });
-    return { generation, ...st };
+    if (home) {
+      const factory = this.cfg.contracts.accountFactory;
+      await this.bridge("device.home", {
+        account: this.account,
+        balance: home.balance.toString(),
+        address: home.address,
+        factory,
+        verifier: this.cfg.contracts.verifier,
+        initCode: await this.accountInitCode(),
+      });
+    } else {
+      await this.bridge("device.status", { account: this.account, generation });
+    }
+    return { generation };
+  }
+
+  /** The QuazarAccount init code the factory deploys (from its code store, read once). */
+  async accountInitCode(): Promise<Hex> {
+    const factory = this.cfg.contracts.accountFactory;
+    let code = initCodes.get(factory);
+    if (!code) {
+      const store = await this.call<Address>(factory, accountFactoryAbi as Abi, "codeStore");
+      const runtime = await this.rpc<Hex>("eth_getCode", [store, "latest"]);
+      code = `0x${runtime.slice(4)}` as Hex; // the store's code is 0x00 | init code
+      initCodes.set(factory, code);
+    }
+    return code;
   }
 
   /** The device's public key for generation `generation` of this account. */
@@ -513,7 +536,7 @@ export class QuazarWallet {
   private async signAsSender(tx: FrameTx, onStatus?: (s: string) => void) {
     const tokens = await this.tokenHints(tx);
     onStatus?.("Approve on the Quazar device screen...");
-    const signed = await this.bridge<{ signature: Hex; sigHash: Hex; ms: number; counter: number }>("device.signTx", {
+    const signed = await this.bridge<{ signature: Hex; sigHash: Hex; ms: number }>("device.signTx", {
       account: this.account,
       generation: await this.generation(),
       engine: this.cfg.engine,
@@ -524,7 +547,7 @@ export class QuazarWallet {
     return signed;
   }
 
-  private async submit(tx: FrameTx, sigs: Hex[], signed: { ms: number; counter: number }, onStatus?: (s: string) => void): Promise<SentTx> {
+  private async submit(tx: FrameTx, sigs: Hex[], signed: { ms: number }, onStatus?: (s: string) => void): Promise<SentTx> {
     onStatus?.("Broadcasting...");
     const raw = encodeSigned(tx, sigs);
     const hash = await this.broadcast(raw);
@@ -541,7 +564,6 @@ export class QuazarWallet {
       frames,
       gasUsed: BigInt(rc.gasUsed),
       signMs: signed.ms,
-      deviceCounter: signed.counter,
       account: this.account,
     };
   }
@@ -590,7 +612,7 @@ export class QuazarWallet {
         { to: r.sender, data: encodeFunctionData({ abi: accountAbi, functionName: "recordSponsor", args: [hash] }) },
       ]);
       onStatus?.("Approve paying their gas on the Quazar device screen...");
-      const signed = await this.bridge<{ signature: Hex; ms: number; counter: number }>("device.signSponsor", {
+      const signed = await this.bridge<{ signature: Hex; ms: number }>("device.signSponsor", {
         account: this.account,
         generation: await this.generation(),
         engine: this.cfg.engine,
@@ -604,7 +626,7 @@ export class QuazarWallet {
       await this.nextBlock();
     }
     onStatus?.("Sending their transaction (you pay the gas)...");
-    return this.submit(tx, [r.senderSig], { ms: 0, counter: 0 }, onStatus);
+    return this.submit(tx, [r.senderSig], { ms: 0 }, onStatus);
   }
 
   private async broadcast(raw: Hex): Promise<Hex> {
@@ -682,6 +704,26 @@ export class QuazarWallet {
       { to: f, data: encodeFunctionData({ abi: multisigFactoryAbi, functionName: "create", args: [owners, BigInt(threshold), salt] }) },
     ]);
     return { address, tx };
+  }
+
+  /** Multisigs (from the configured factory) that list this account as an owner: every
+   *  owner account finds them, not only the one that created them. */
+  async discoverMultisigs(): Promise<Address[]> {
+    const me = (await this.accountAddress()).toLowerCase();
+    const topics = encodeEventTopics({ abi: multisigAbi, eventName: "MultisigCreated" } as any);
+    const logs = await this.rpc<{ data: Hex; topics: Hex[] }[]>("eth_getLogs", [
+      { address: this.cfg.contracts.multisigFactory, topics: [topics[0]], fromBlock: "0x0", toBlock: "latest" },
+    ]);
+    const found: Address[] = [];
+    for (const l of logs) {
+      try {
+        const ev = decodeEventLog({ abi: multisigAbi, data: l.data, topics: l.topics as [Hex, ...Hex[]] }) as any;
+        if ((ev.args.owners as Address[]).some((o) => o.toLowerCase() === me)) found.push(ev.args.multisig as Address);
+      } catch {
+        // not a MultisigCreated log
+      }
+    }
+    return found;
   }
 
   async multisigInfo(address: Address): Promise<MultisigInfo> {

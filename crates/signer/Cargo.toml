@@ -2,10 +2,11 @@
 name = "quazar-signer"
 version = "0.1.0"
 edition = "2021"
-description = "Quazar wallet signing policy over quazar-c12: BIP-39 seeds, per-account keys, signature budget, domain separation, verify-gas guard"
+description = "Quazar wallet signing policy over quazar-lean-sphincs: BIP-39 seeds, per-account keys, signature budget, domain separation, fault checks"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+quazar-lean-sphincs = { path = "../lean-sphincs" }
 quazar-c12 = { path = "../c12" }
 bip39 = { version = "2", default-features = false }
 hmac = { version = "0.12", default-features = false }

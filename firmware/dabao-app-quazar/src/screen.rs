@@ -7,7 +7,7 @@
 //!   USB; the laptop window only maps indices to the palette colours and shows the pixels;
 //! * later (real panel): the same frame goes to the TFT, each index expanded to RGB565.
 //!
-//! Numbers (amounts, the signature budget, test codes) use seven-segment digits like a digital
+//! Numbers (amounts, the account number, test codes) use seven-segment digits like a digital
 //! clock, drawn as polygons so they stay sharp at any size; text uses the X11 bitmap fonts.
 
 use embedded_graphics::{
@@ -232,10 +232,41 @@ pub struct Input {
     pub pin: bool,
 }
 
+/// What the home screen knows about the shown account, from the app (`SET_HOME`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Home {
+    /// Balance in wei, as the app read it on chain.
+    pub balance: Option<u128>,
+    /// The account's address, as the app sent it.
+    pub address: Option<[u8; 20]>,
+    /// `Some(true)`: the device computed the same address from its own key; `Some(false)`: it
+    /// did not (the address is not shown); `None`: not checked (the key isn't known yet).
+    pub address_ok: Option<bool>,
+    /// The app has sent the home screen at least once since the device started.
+    pub app_seen: bool,
+}
+
+/// `wei` as ETH with 4 decimals (truncated), for the seven-segment balance.
+pub fn eth4(wei: u128) -> String {
+    const E: u128 = 1_000_000_000_000_000_000;
+    format!("{}.{:04}", wei / E, (wei % E) / (E / 10_000))
+}
+
+/// EIP-55 mixed-case checksum of an address (without "0x").
+pub fn checksum_hex(a: &[u8; 20]) -> String {
+    let lower: String = a.iter().map(|b| format!("{b:02x}")).collect();
+    let h = quazar_c12::hash::keccak256(&mut quazar_c12::SoftKeccak, lower.as_bytes());
+    lower
+        .chars()
+        .enumerate()
+        .map(|(i, c)| if c.is_ascii_alphabetic() && (h[i / 2] >> (if i % 2 == 0 { 4 } else { 0 })) & 0xf >= 8 { c.to_ascii_uppercase() } else { c })
+        .collect()
+}
+
 #[derive(Clone, Debug)]
 pub enum Screen {
     Boot,
-    Idle { account: u32, generation: u32, left: u32, budget: u32, trust: crate::security::Trust, passphrase: bool },
+    Idle { account: u32, home: Home, trust: crate::security::Trust, passphrase: bool },
     Input(Input),
     Approval(Approval),
     Result { tone: Tone, word: std::borrow::Cow<'static, str>, lines: Vec<String> },
@@ -353,10 +384,6 @@ impl Seg {
         Seg { h, w: h * 11 / 20, t, gap: (t / 4).max(1), fixed: false }
     }
 
-    fn fixed(h: i32) -> Self {
-        Seg { fixed: true, ..Seg::new(h) }
-    }
-
     /// Horizontal advance of a character.
     fn adv(&self, c: char) -> i32 {
         match c {
@@ -448,41 +475,49 @@ fn fit_seg(s: &str, max_w: i32, sizes: &[i32]) -> Seg {
 
 // ------------------------------------------------------------------ screens
 
-fn idle(f: &mut Frame, account: u32, generation: u32, left: u32, budget: u32, trust: crate::security::Trust, passphrase: bool) {
-    navbar(f, "READY");
-    text_at(f, "Signatures left on this key", &FONT_6X10, MUTED, M, 38, Alignment::Left);
-    // the stateful-hash budget as a clock-style counter, unlit digits showing the full field
-    let seg = Seg::fixed(52);
-    let n = format!("{left:>4}");
-    let field: String = "8".repeat(n.chars().count());
-    let x = M;
-    seg.draw(f, &field, x, 56, GHOST, GHOST);
-    seg.draw(f, &n, x, 56, INK, BG);
-    let tone = if left * 10 < budget { AMBER } else { GREEN };
-    let full = WIDTH as i32 - 2 * M;
-    fill(f, M, 120, full, 4, LINE);
-    fill(f, M, 120, (full as i64 * left as i64 / budget.max(1) as i64) as i32, 4, tone);
-    text_at(f, &format!("of {budget}"), &FONT_6X10, MUTED, WIDTH as i32 - M, 130, Alignment::Right);
-
-    divider(f, 148);
+fn idle(f: &mut Frame, account: u32, home: &Home, trust: crate::security::Trust, passphrase: bool) {
+    navbar(f, "");
     // accounts are numbered from 1, as in the companion app
-    let third = if passphrase { ("Wallet", "Passphrase".to_string()) } else { ("Scheme", "SPHINCS- C12".to_string()) };
-    let rows = [("Account", (account + 1).to_string()), ("Key", format!("{} of {}", generation + 1, crate::storage::MAX_GENERATIONS)), third];
-    for (i, (k, v)) in rows.iter().enumerate() {
-        let y = 156 + i as i32 * 17;
-        text_at(f, k, &FONT_7X13, MUTED, M, y, Alignment::Left);
-        text_at(f, v, &FONT_7X13, INK, WIDTH as i32 - M, y, Alignment::Right);
-    }
-    // the chip's own security state (security.rs): green only for a secure-boot chip
-    use crate::security::Trust;
-    let (dot, color, line) = match trust {
-        Trust::Secure => (GREEN, MUTED, "Waiting for the Quazar app".to_string()),
-        Trust::Developer => (AMBER, AMBER, "Developer mode: seed not safe".to_string()),
-        Trust::Emulator => (AMBER, AMBER, "Emulator: not a real chip".to_string()),
-        Trust::Attacked(n) => (RED, RED, format!("{n} glitch/tamper alarm{}", if n == 1 { "" } else { "s" })),
+    text_at(f, &format!("Account {}", account + 1), &FONT_7X13, MUTED, M, 36, Alignment::Left);
+    // the balance, large, with its unit
+    let (s, on) = match home.balance {
+        Some(w) => (eth4(w), INK),
+        None => ("-.----".to_string(), MUTED),
     };
-    fill(f, M, 222, 6, 6, dot);
-    text_at(f, &line, &FONT_6X10, color, M + 12, 220, Alignment::Left);
+    let unit_w = 3 * 7 + 6;
+    let seg = fit_seg(&s, WIDTH as i32 - 2 * M - unit_w, &[52, 44, 36, 28]);
+    seg.draw(f, &s, M, 56, on, BG);
+    text_at(f, "ETH", &FONT_7X13, MUTED, M + seg.width(&s) + 6, 56 + seg.h - 13, Alignment::Left);
+
+    divider(f, 124);
+    text_at(f, "Address", &FONT_6X10, MUTED, M, 134, Alignment::Left);
+    match (home.address, home.address_ok) {
+        (Some(_), Some(false)) => {
+            text_at(f, "The app's address is not", &FONT_7X13, RED, M, 150, Alignment::Left);
+            text_at(f, "this device's account", &FONT_7X13, RED, M, 168, Alignment::Left);
+        }
+        (Some(a), _) => {
+            // 0x + 40 hex digits in groups of four, two lines
+            let hex = checksum_hex(&a);
+            let groups: Vec<&str> = (0..10).map(|i| &hex[4 * i..4 * i + 4]).collect();
+            text_at(f, &format!("0x{}", groups[..5].join(" ")), &FONT_7X13, INK, M, 150, Alignment::Left);
+            text_at(f, &format!("  {}", groups[5..].join(" ")), &FONT_7X13, INK, M, 168, Alignment::Left);
+        }
+        (None, _) => text_at(f, "-", &FONT_7X13, GHOST, M, 150, Alignment::Left),
+    }
+
+    // one status line, only when there is something to say
+    use crate::security::Trust;
+    let status = match trust {
+        Trust::Attacked(n) => Some((RED, format!("{n} glitch/tamper alarm{}", if n == 1 { "" } else { "s" }))),
+        _ if !home.app_seen => Some((MUTED, "Waiting for the Quazar app".to_string())),
+        _ if passphrase => Some((AMBER, "Passphrase wallet".to_string())),
+        _ => None,
+    };
+    if let Some((color, line)) = status {
+        fill(f, M, 222, 6, 6, color);
+        text_at(f, &line, &FONT_6X10, color, M + 12, 220, Alignment::Left);
+    }
 }
 
 fn boot(f: &mut Frame) {
@@ -717,8 +752,8 @@ pub fn render(screen: &Screen, left: u8, timeout: u8) -> Frame {
     let mut f = Frame::new();
     match screen {
         Screen::Boot => boot(&mut f),
-        Screen::Idle { account, generation, left, budget, trust, passphrase } => {
-            idle(&mut f, *account, *generation, *left, *budget, *trust, *passphrase)
+        Screen::Idle { account, home, trust, passphrase } => {
+            idle(&mut f, *account, home, *trust, *passphrase)
         }
         Screen::Input(i) => input(&mut f, i),
         Screen::Approval(a) => approval(&mut f, a, left, timeout),
@@ -731,6 +766,25 @@ pub fn render(screen: &Screen, left: u8, timeout: u8) -> Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn demo_home() -> Home {
+        Home {
+            balance: Some(1_234_567_000_000_000_000),
+            address: Some([0x5a, 0x0b, 0x54, 0xd5, 0xdc, 0x17, 0xe0, 0xaa, 0xdc, 0x38, 0x3d, 0x2d, 0xb4, 0x3b, 0x0a, 0x0d, 0x3e, 0x02, 0x9c, 0x4c]),
+            address_ok: Some(true),
+            app_seen: true,
+        }
+    }
+
+    #[test]
+    fn balances_and_checksums() {
+        assert_eq!(eth4(1_234_567_000_000_000_000), "1.2345");
+        assert_eq!(eth4(0), "0.0000");
+        assert_eq!(eth4(5 * 10u128.pow(14)), "0.0005");
+        // EIP-55 test vector
+        let a: [u8; 20] = [0x5a, 0xae, 0xb6, 0x05, 0x3f, 0x3e, 0x94, 0xc9, 0xb9, 0xa0, 0x9f, 0x33, 0x66, 0x94, 0x35, 0xe7, 0xef, 0x1b, 0xea, 0xed];
+        assert_eq!(checksum_hex(&a), "5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed");
+    }
 
     fn decode(enc: &[u8], n: usize) -> Vec<u8> {
         let mut out = Vec::new();
@@ -752,7 +806,7 @@ mod tests {
 
     #[test]
     fn rle_round_trip_and_diff() {
-        let a = render(&Screen::Idle { account: 0, generation: 0, left: 8182, budget: 8192, trust: crate::security::Trust::Secure, passphrase: false }, 0, 60);
+        let a = render(&Screen::Idle { account: 0, home: Home::default(), trust: crate::security::Trust::Secure, passphrase: false }, 0, 60);
         let enc = a.encode_rows(0, HEIGHT as usize);
         assert_eq!(decode(&enc, FRAME_LEN), a.0);
         assert!(enc.len() < 12_000, "idle frame is {} bytes", enc.len());
@@ -821,14 +875,14 @@ mod tests {
             rows: vec![Row::Warn("Test only: not valid on chain".into()), Row::Hex("Hash", (0..32).collect()), Row::Kv("Signatures left", "8182".into())],
         };
         let shots = [
-            ("1-idle", Screen::Idle { account: 0, generation: 0, left: 8182, budget: 8192, trust: crate::security::Trust::Secure, passphrase: false }, 0),
+            ("1-idle", Screen::Idle { account: 1, home: demo_home(), trust: crate::security::Trust::Secure, passphrase: false }, 0),
             ("2-send", Screen::Approval(send), 47),
             ("3-call", Screen::Approval(call), 15),
             ("4-message", Screen::Approval(msg), 8),
             ("5-typed", Screen::Approval(typed), 52),
             ("6-test", Screen::Approval(test), 33),
-            ("7-approved", Screen::Result { tone: Tone::Good, word: "APPROVED".into(), lines: vec!["Signing on the chip".into(), "SPHINCS- C12".into()] }, 0),
-            ("8-signed", Screen::Result { tone: Tone::Good, word: "SIGNED".into(), lines: vec!["4.2 s on the chip".into(), "8181 signatures left".into()] }, 0),
+            ("7-approved", Screen::Result { tone: Tone::Good, word: "APPROVED".into(), lines: vec!["Signing on the chip".into(), "leanSPHINCS".into()] }, 0),
+            ("8-signed", Screen::Result { tone: Tone::Good, word: "SIGNED".into(), lines: vec!["25.5 s on the chip".into(), "leanSPHINCS, stateless".into()] }, 0),
             ("9-rejected", Screen::Result { tone: Tone::Bad, word: "REJECTED".into(), lines: vec!["Nothing was signed".into()] }, 0),
             ("10-timeout", Screen::Result { tone: Tone::Warn, word: "TIMED OUT".into(), lines: vec!["No decision in 60 s".into(), "Nothing was signed".into()] }, 0),
             ("11-boot", Screen::Boot, 0),
@@ -915,7 +969,7 @@ mod tests {
                 ),
                 (
                     "20-idle-developer",
-                    Screen::Idle { account: 0, generation: 0, left: 8182, budget: 8192, trust: crate::security::Trust::Developer, passphrase: false },
+                    Screen::Idle { account: 0, home: Home::default(), trust: crate::security::Trust::Developer, passphrase: false },
                     0,
                 ),
                 (
@@ -977,12 +1031,12 @@ mod tests {
                 ),
                 (
                     "26-signing",
-                    Screen::Working { word: "SIGNING", lines: vec!["SPHINCS- C12 on the chip".into(), "Keccak engine + CPU".into()], permille: 620 },
+                    Screen::Working { word: "SIGNING", lines: vec!["leanSPHINCS on the chip".into(), "Keccak engine + CPU".into()], permille: 620 },
                     0,
                 ),
                 (
                     "21-idle-alarm",
-                    Screen::Idle { account: 0, generation: 0, left: 8182, budget: 8192, trust: crate::security::Trust::Attacked(3), passphrase: true },
+                    Screen::Idle { account: 0, home: demo_home(), trust: crate::security::Trust::Attacked(3), passphrase: true },
                     0,
                 ),
             ])

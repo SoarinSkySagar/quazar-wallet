@@ -17,9 +17,12 @@ goals, architecture and milestones; tick milestone boxes there as work lands.
 - `make help` lists the one-line commands (Makefile at the root); prefer them in docs.
 - Chip RTL: github.com/baochip/baochip-1x (`rtl/modules/crypto_hash/rtl/hashcore_sha3.sv`,
   `rtl/modules/crypto_top/rtl/combohasha.sv`).
-- C12 reference: github.com/lfglabs-dev/SPHINCS- (`legacy/src/SPHINCs-C12Asm.sol`,
-  `script/jardin_spx_signer.py`). **No licence file: never copy its code into this repo.**
-  Use it only to generate test vectors (`tools/gen_c12_vectors.py`) and to compare against.
+- leanSPHINCS specification: github.com/ethereum/EthLib (`EthLib/Cryptography/Sphincs/`, Lean 4,
+  CC0), pinned at commit b35d9e0. Its test vectors (with leanVM's known answer) are copied into
+  `crates/lean-sphincs/tests/vectors/` (see `NOTICE.md` there).
+- The wallet's earlier scheme, SPHINCS- C12 (`crates/c12`, lfglabs-dev/SPHINCS-, no licence
+  file: never copy its code), is no longer used for signing; `quazar-c12`'s `hash` module (the
+  `Permutation` trait, the keccak256 sponge) is still the hashing layer every crate builds on.
 
 ## Commands
 
@@ -31,13 +34,11 @@ Hardware security overview for users: `HARDWARE_SECURITY.md`.
 cargo test                                   # all tests
 cargo test -- --ignored                      # slow exhaustive tests
 cargo clippy --all-targets                   # must stay warning-free
-cargo build -p quazar-c12 -p quazar-signer --release --target riscv32imac-unknown-none-elf   # device target
+cargo build -p quazar-lean-sphincs -p quazar-signer --release --target riscv32imac-unknown-none-elf   # device target
 (cd contracts && forge test)                 # verifier, account, factory (needs fixtures below)
-cargo run --release -p quazar-c12 --example emit_vectors -- 32 > contracts/test/fixtures/c12-vectors.json
-cargo run --release -p quazar-signer --example emit_1271_vectors > contracts/test/fixtures/c12-1271.json
-cargo build --release -p quazar-c12-cli && node tools/m1-e2e.mjs --rpc <EL RPC>   # devnet e2e
-SPHINCS_MINUS_DIR=/path/to/SPHINCS- python3 tools/gen_c12_vectors.py \
-    > crates/c12/tests/vectors/c12-reference.json   # needs pycryptodome
+cargo run --release -p quazar-lean-sphincs --example emit_vectors -- 16 > contracts/test/fixtures/lean-vectors.json
+cargo run --release -p quazar-signer --example emit_1271_vectors > contracts/test/fixtures/lean-1271.json
+cargo build --release -p quazar-lean-cli && node tools/m1-e2e.mjs --rpc <EL RPC>   # devnet e2e
 ```
 
 Devnet: `make devnet` (runs `devnet/devnet.sh up` with `--mempool.max-verify-gas=300000`, then
@@ -45,24 +46,29 @@ Devnet: `make devnet` (runs `devnet/devnet.sh up` with `--mempool.max-verify-gas
 addresses to `companion/packages/core/src/devnet.json`). Chain ID 3151908, endpoints via
 `make devnet-info`, funded accounts in `devnet/funded.json`. `make devnet` restarts = wipes it.
 
-## C12 facts (do not change without updating vectors and the verifier)
+## leanSPHINCS facts (do not change without the EthLib vectors and the verifier agreeing)
 
-- n=16, h=20, d=5, h'=4, a=7, k=20, w=8, l1=42 (low 126 bits of the node), l2=3, l=45.
-- Signature 6,512 B = R word 32 (16 B value + 16 zero) | FORS 20×(16 + 7×16) | HT 5×(45×16 + 4×16).
-- Every 16-byte value enters keccak as a 32-byte word (value + 16 zeros); outputs are the first
-  16 bytes of the digest. ADRS 32 B: layer4 | tree8 | type4 | kp4 | ci4 | cp4 | ha4 (big-endian).
-- H_msg = keccak(seed32 | root32 | R32 | msg32 | 0xFF..FC), parsed LSB-first: md[t] = 7 bits at 7t,
-  tree = 16 bits at 140, leaf = 4 bits at 156.
-- On chain: `verify(bytes32 pkSeed, bytes32 pkRoot, bytes32 message, bytes sig)`; pk words have
-  the value in the high 16 bytes.
-- Costs: keygen 5,791 keccak calls; one signing pass 36,618 (37,504 permutations); hardened
-  `sign()` ~74k; verify ~990 on average. Full QuazarAccount VERIFY frame gas (devnet receipts)
-  ≈ 75.7k + 134.5 × verify hashes (`quazar_signer::estimate_verify_frame_gas`): 200k–218k
-  typical, ~225k worst in 5,000 samples. Our `C12.sol` alone averages ~202k.
-- Key derivation (quazar-signer): `root = HMAC-SHA512("quazar/c12/v1", bip39_seed)`,
-  `x = HMAC-SHA512(root, label | account_be32 | generation_be32)[..16]` for
-  `sk_seed`/`sk_prf`/`pk_seed`. `SecretKey::from_master` ("JARDIN" labels) is only for the
-  reference test vectors, never for real keys.
+- SLH-DSA (FIPS 205) on keccak256 truncated to n = 16 bytes. FORS k = 24 trees of height a = 10.
+  WOTS+C: v = 64 chains of 4 positions (w = 2), digit sum T = 128, a 4-byte counter instead of
+  a checksum (the least counter whose encoding is a codeword). Hypertree layers 8 / 8 / 10
+  (bottom to top), h = 26, 2^30 signatures per key (enforced by the caller).
+- PK 32 B = PK.seed 16 | PK.root 16. Signature 7,740 B = R 16 | 24 × (secret 16 | path 10×16) |
+  bottom, middle (counter 4 | 64×16 | 8×16) | top (counter 4 | 64×16 | 10×16).
+- Hash inputs are packed (16-byte values, no padding to words):
+  `Th(seed, ADRS, M) = keccak(seed16 | ADRS32 | M)[..16]`; `PRF = Th(seed, ADRS, SK.seed32)`.
+  ADRS 32 B: layer4 | tree12 (4 zero + u64) | type4 | kp4 | w2 4 | w3 4 (big-endian).
+- `PK.seed = keccak("leanSPHINCS" | SK.seed | 0x00)[..16]`, `SK.prf = keccak(... | 0x01)`.
+  Signing is deterministic (opt_rand = PK.seed).
+- On chain: `LeanSphincsVerifier.verify(bytes32 pkSeed, bytes32 pkRoot, bytes32 message, bytes sig)`;
+  pk words carry the value in the high 16 bytes (low half must be zero).
+- Costs: key generation 271,361 permutations (the top tree: `SigningKey` keeps all its levels,
+  ~33 KiB); one signing pass 225k–268k permutations (FORS ~74k, two 256-leaf trees ~68k each,
+  counter searches); the device signs twice and compares (grafting-trees fault defence, see
+  `quazar_signer` docs). Verify: a constant 515 permutations / 491 keccak256 calls; the
+  verifier alone ~130k gas, a full QuazarAccount VERIFY frame 136.7k (devnet receipt).
+- Key derivation (quazar-signer): `root = HMAC-SHA512("quazar/leansphincs/v1", bip39_seed)`,
+  `SK.seed = HMAC-SHA512(root, "sk_seed" | account_be32 | generation_be32)[..32]`
+  (pinned in `crates/signer/tests/derivation-pin.txt`).
 - Message digest (ERC-1271): `keccak256(0x19 0x51 | chainId(32) | account(20) | hash)`, built
   identically in `quazar_signer::digest` and `QuazarAccount.yul`.
 
@@ -100,15 +106,20 @@ addresses to `companion/packages/core/src/devnet.json`). Chain ID 3151908, endpo
   (developer/paranoid/PQ-boot/alarms) read at boot by `security.rs`, CMD_GET_SECURITY 0x09, shown
   on the idle screen and in the companion; every signature re-verified with SoftKeccak on the CPU
   (`Policy::cpu_check`). Boot1 tools: `make audit` (read-only), `make harden WHAT=...`
-  (IRREVERSIBLE, never run it unasked); one-way counter per key at
-  200 + account*4 + generation, 8 accounts x 4 generations (each line ~10k increments; budget 8,192/key). Every device
-  signature permanently advances a counter. Rotation: account contract `rotateKey` to the next
-  generation, only to this device's own next key; last 16 signatures per key reserved for it
-  (`keypolicy.rs`). The companion finds the current generation by matching the account's
+  (IRREVERSIBLE, never run it unasked). Signing is stateless (leanSPHINCS, 2^30 per key): no
+  signature counters, no budget, no GET_STATUS (0x04 is free; the old C12 firmware's per-key
+  counters 200..231 are left untouched, the PIN counter stays at 232). Rotation: account
+  contract `rotateKey` to the next generation, only to this device's own next key
+  (`keypolicy.rs`), optional (to retire a key). Signing runs behind the approval and PIN screens
+  (scoped thread; `CANCEL` flag via `Permutation::cancelled` stops it on reject/timeout/wrong
+  PIN). SET_HOME 0x13: the companion sends balance + address (+ factory, verifier, account init
+  code); the device recomputes the CREATE2 address from its own key and flags a mismatch. The
+  signer remembers every built key's public key, so GET_PUBLIC_KEY never rebuilds an evicted key.
+  `make test-emu` runs its own bridge on 7621/7631, so a board bridge on 7620/7630 can stay up. The companion finds the current generation by matching the account's
   on-chain `publicKey()` to the device's keys. PROG approves an approval screen (`prog.rs`).
 - Gas sponsorship: sponsored tx prefix = [VERIFY flags 2 sender 250k, VERIFY flags 1 sponsor
   40k]; the sponsor's account pays if `sender.sponsoredBy(sigHash, sponsor)`, set beforehand by
-  the sponsor's C12 tx calling `recordSponsor(sigHash)` on the sender (EIP-8141: the validation
+  the sponsor's leanSPHINCS tx calling `recordSponsor(sigHash)` on the sender (EIP-8141: the validation
   prefix may SLOAD only tx.sender storage; reading the sponsor's own storage fails with
   `StorageReadNonSender`). `--mempool.max-verify-gas` caps the SUM of all VERIFY frames.
   Device: SIGN_SPONSOR (0x08). ethrex drops a frame tx whose sender's state changed in the block
@@ -135,11 +146,11 @@ addresses to `companion/packages/core/src/devnet.json`). Chain ID 3151908, endpo
 
 ## Rules
 
-- `crates/c12` (and future device crates) stay `no_std`, no heap, `#![forbid(unsafe_code)]`
+- `crates/c12` and `crates/lean-sphincs` (and future device crates) stay `no_std` (lean-sphincs
+  uses `alloc` for the cached top tree), `#![forbid(unsafe_code)]`
   unless a hardware driver needs `unsafe` (keep that in the driver crate).
-- Device-side signing goes through `quazar-signer` (budget, counter persisted first, domain
-  separation, gas guard), which uses hardened `sign()`; `sign_unchecked()` only for host tools
-  and tests. Never add an API that signs a bare host-supplied 32-byte value.
+- Device-side signing goes through `quazar-signer` (domain separation, double signing and
+  CPU re-verification). Never add an API that signs a bare host-supplied 32-byte value.
 - Account contract opcodes: ethrex bogota-devnet-2 matches the EIP-8141 text (APPROVE 0xaa,
   TXPARAM 0xb0, FRAMEPARAM 0xb3, SIGPARAM 0xb4, SIGDATACOPY 0xb5; `verbatim` puts the first
   argument on top of the stack). Foundry's EVM lacks them: test VERIFY paths on the devnet.

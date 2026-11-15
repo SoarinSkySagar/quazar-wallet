@@ -1,24 +1,22 @@
 # dabao-app-quazar
 
-Quazar on the dabao, first stage ("hello C12"): a Xous app that signs with SPHINCS- C12
-(`quazar-signer` over `quazar-c12`, software Keccak) and answers a host over USB HID, or over
+Quazar on the dabao: a Xous app that signs with leanSPHINCS
+(`quazar-signer` over `quazar-lean-sphincs`, on the chip's Keccak hardware) and answers a host over USB HID, or over
 TCP in the emulator. Structure follows `ethereum-app/dabao-app-eth-burner`.
 
 **Seed and counters (on the device):** on first boot the app creates 32 bytes of entropy from
 the chip TRNG, has the keystore wrap it (AES-KWP under the chip's master key, which never leaves
 the keystore) and stores only the wrapped blob in keystore application slots 302/303; a plain seed
-from older firmware (slots 300/301) is wrapped on the next boot and its slots wiped. Each key
-has a hardware **one-way counter** (index 200 + account×4 + generation: 8 accounts × 4 key generations) that is incremented
-before every signature, so the budget (8,192 per key) survives reboots and can't be rolled back.
-Each signature permanently advances that counter. The emulator keeps both in a host file.
+from older firmware (slots 300/301) is wrapped on the next boot and its slots wiped. Signing is
+**stateless** (leanSPHINCS, 2^30 signatures per key): no signature counters and no budget. The
+PIN-attempt count lives in a hardware one-way counter. The emulator keeps both in a host file.
 
 **Accounts and key rotation:** every account (up to 8) and every key (4 per account) is derived
 on the chip from the one seed. An account's address comes from its first key; the account
 contract's `rotateKey(pkSeed, pkRoot)` switches it to the next key (same address and funds),
 signed by the current key. `src/keypolicy.rs` keeps that safe: the device signs a rotation only
 if the new key is this account's own next key on this device (a host can't move an account onto
-someone else's key), and it keeps each key's last 16 signatures for the switch (on the last key,
-for plain ETH transfers out). Messages and test hashes are refused in that reserve.
+someone else's key). Keys never run out, so a switch is only ever to retire a key.
 
 **Gas sponsorship (EIP-8141 `[only_verify, pay]`):** another Quazar account can pay a
 transaction's gas. The sender signs as usual (the screen adds "Gas paid by" and the fee the
@@ -27,7 +25,7 @@ approval tx: it decodes both, checks the approval's only call is `recordSponsor(
 sponsored tx)` on that tx's sender, shows a SPONSOR screen (whose tx, what it does, the most it
 can cost) and signs the approval. The sponsor's pay frame then only asks the sender's account
 `sponsoredBy(sigHash, sponsor)` (~6k gas, since the validation prefix may only read the
-sender's storage), so a C12 sender plus a sponsor fit the 300k verify budget. Plain `SIGN_TX`
+sender's storage), so a leanSPHINCS sender plus a sponsor fit the 300k verify budget. Plain `SIGN_TX`
 refuses `recordSponsor` calls, so an approval can never be signed blind. The pay frame trusts
 `sponsoredBy` only from a sender running the same QuazarAccount code (equal `EXTCODEHASH`):
 any other contract could answer "yes" and make the sponsor pay for its transactions.
@@ -60,7 +58,7 @@ display), the firmware refuses to sign.
 **The screen is rendered on the chip** (`src/screen.rs`, `embedded-graphics`) into a 240x240
 framebuffer with a 16-colour palette, laid out for the target panel: a **1.54" 240x240 ST7789
 IPS (SPI)**. Amounts and counters use seven-segment digits drawn as polygons; text uses the X11
-bitmap fonts. Screens: home (signatures left on the key), approval (send / contract call /
+bitmap fonts. Screens: home (account, ETH balance and address from the app, the address checked against the device's own key), approval (send / contract call /
 deploy / message / typed data / test hash: amount large, full recipient address, fee, chain +
 nonce, a countdown bar that turns amber then red), and results (APPROVED / SIGNED green,
 REJECTED / FAILED red, TIMED OUT amber). The "< REJECT" / "APPROVE >" labels at the bottom sit
@@ -106,9 +104,8 @@ wired as below (`src/panel.rs`). Compile-checked only so far: try it once the pa
 | Command (`tools/quazar_client.py`) | Does |
 |---|---|
 | `version` | app version |
-| `info` | seed origin, counter storage, budget, which Keccak engines are available |
+| `info` | seed origin, state storage, scheme, which Keccak engines are available |
 | `pubkey [--account N] [--generation N]` | pkSeed / pkRoot (the account contract's bytes32 words) |
-| `status [...]` | signatures used / remaining on that key |
 | `sign-test [--hash 0x..] [--rpc URL --verifier ADDR]` | signs, then verifies with the Rust verifier (and on chain if given) |
 | `bench [-n N]` | N signatures, timings |
 | `keccak-probe` | runs the combohash engine on a test state in every lane layout and reports which is Keccak-f[1600] |
@@ -119,7 +116,13 @@ wired as below (`src/panel.rs`). Compile-checked only so far: try it once the pa
 Long jobs answer `PENDING` with live progress (job, Keccak permutations, elapsed); the client
 polls and prints a progress line, and warns if the count stops moving.
 
-## Measured on a Dabao (2026-11-12)
+## Measured on a Dabao (2026-11-12, the earlier SPHINCS- C12 signer)
+
+The per-permutation costs carry over to leanSPHINCS, which needs ~6.6× the permutations of a
+hardened C12 signature (two passes of 225k–268k, against two of 37.5k) and builds each key's
+top tree (271k permutations, on the CPU) once per key and boot. Measured 2026-11-15 on the
+board: **25.5 s** per hardened leanSPHINCS signature (engine + CPU in parallel), **22.5 s** for
+the boot key (CPU), and the signature verifies in Rust and in the on-chain verifier.
 
 | | Keccak-f[1600] | Hardened C12 signature |
 |---|---|---|
@@ -188,7 +191,7 @@ Paths below assume `~/work/baochip/{quazar,xous-core}`.
 ### 0. One-time setup
 
 ```bash
-cd ~/work/baochip/quazar && cargo build --release -p quazar-c12-cli    # verifier used by the client
+cd ~/work/baochip/quazar && cargo build --release -p quazar-lean-cli    # verifier used by the client
 python3 -m venv tools/.venv && tools/.venv/bin/pip install -r tools/requirements.txt   # pygame + hidapi
 ```
 
@@ -267,11 +270,11 @@ With the devnet up (`./devnet.sh info` in pq-wallet gives the RPC):
 cd ~/work/baochip/quazar
 RPC=http://127.0.0.1:<EL RPC port>
 VERIFIER=$(cast send --rpc-url $RPC --private-key 0xbcdf20249abf0ed6d944c0288fad489e33f66b3960d9e6229c1cd214ed3bbe31 --json \
-  --create $(jq -r .bytecode.object contracts/out/C12.sol/C12Verifier.json) | jq -r .contractAddress)
+  --create $(jq -r .bytecode.object contracts/out/LeanSphincs.sol/LeanSphincsVerifier.json) | jq -r .contractAddress)
 python3 tools/quazar_client.py --hid sign-test --rpc $RPC --verifier $VERIFIER   # drop --hid for the emulator
 ```
 
-Expect `rust verify VALID` and `on-chain C12Verifier.verify -> true`.
+Expect `rust verify VALID` and `on-chain LeanSphincsVerifier.verify -> true`.
 
 ### Back to the eth-burner
 

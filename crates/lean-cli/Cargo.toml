@@ -1,0 +1,15 @@
+[package]
+name = "quazar-lean-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Host CLI around quazar-lean-sphincs: public keys, signatures, verification (for tools and tests)"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "quazar-lean"
+path = "src/main.rs"
+
+[dependencies]
+quazar-lean-sphincs = { path = "../lean-sphincs" }
+quazar-signer = { path = "../signer" }
+hex = "0.4"

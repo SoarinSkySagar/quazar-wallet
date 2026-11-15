@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { formatEther, isAddress, parseEther, type Address, type Hex } from "viem";
 import {
   DEFAULT_CONFIG,
-  KEY_RESERVE,
   MAX_ACCOUNTS,
   MAX_GENERATIONS,
   QuazarWallet,
@@ -285,7 +284,8 @@ function useAccount(wallet: QuazarWallet, tick: number): AccountView {
     (async () => {
       try {
         const st = await wallet.accountState();
-        const device = await wallet.deviceStatus().catch(() => null);
+        // also puts the balance and address on the device's home screen
+        const device = await wallet.deviceStatus(st).catch(() => null);
         if (live) setV({ address: st.address, deployed: st.deployed, balance: st.balance, device });
       } catch (e: any) {
         if (live) setV({ error: e?.message ?? String(e) });
@@ -375,7 +375,6 @@ async function rotate(wallet: QuazarWallet, store: Store, progress: (t: string) 
   return `${accountName(wallet.account)} now signs with key ${g + 2} of ${MAX_GENERATIONS}. Address and funds are unchanged.`;
 }
 
-/** Shown when the current key is running low (the device warns from 75% used). */
 // ------------------------------------------------------------ the chip's security state
 
 /** The device's security report, read once per device (it only changes on a reboot). */
@@ -557,33 +556,6 @@ function RecoverySection({ wallet, refresh, onWalletChanged }: { wallet: QuazarW
   );
 }
 
-function KeyNotice({ device, onRotate, busy }: { device: KeyStatus; onRotate: () => void; busy: boolean }) {
-  const low = device.rotateRecommended || device.remaining <= KEY_RESERVE;
-  if (!low) return null;
-  const last = device.generation + 1 >= MAX_GENERATIONS;
-  if (last)
-    return (
-      <div className="qz-notice bad" role="alert">
-        <b>Last key: {device.remaining} signatures left.</b> This account has no more keys. Move its funds to another account
-        while signatures remain. The last {KEY_RESERVE} only sign plain ETH transfers.
-      </div>
-    );
-  return (
-    <div className="qz-notice warn" role="alert">
-      <b>
-        Key {device.generation + 1} has {device.remaining} signatures left.
-      </b>{" "}
-      Switch to key {device.generation + 2} before it runs out. Your address and funds stay the same.
-      {device.remaining <= KEY_RESERVE && " Until you switch, the device only signs the switch."}
-      <div style={{ marginTop: 8 }}>
-        <button className="qz-btn small" disabled={busy} onClick={onRotate}>
-          Switch to key {device.generation + 2} on device
-        </button>
-      </div>
-    </div>
-  );
-}
-
 function DevicePanel({
   wallet,
   acct,
@@ -604,7 +576,6 @@ function DevicePanel({
   const { status, busy, run } = useTask();
   const [copied, setCopied] = useState(false);
   const balance = acct.balance !== undefined ? lcdEth(acct.balance) : "-.----";
-  const budget = acct.device ? acct.device.used + acct.device.remaining : 0;
   return (
     <section className="qz-device" aria-label="Quazar account">
       {switcher}
@@ -620,15 +591,10 @@ function DevicePanel({
         {acct.device ? (
           <>
             <div className="qz-lcd-foot">
-              <span>
-                <b>{acct.device.remaining}</b> signatures left
-              </span>
+              <span>leanSPHINCS, no signature limit</span>
               <span>
                 Key {acct.device.generation + 1} of {MAX_GENERATIONS}
               </span>
-            </div>
-            <div className="qz-budget" aria-hidden>
-              <i style={{ width: `${(100 * acct.device.remaining) / Math.max(budget, 1)}%` }} />
             </div>
           </>
         ) : (
@@ -640,19 +606,6 @@ function DevicePanel({
       </div>
 
       {acct.device && <SecurityNotice sec={security} />}
-      {acct.device && acct.deployed && (
-        <KeyNotice
-          device={acct.device}
-          busy={busy}
-          onRotate={() =>
-            run(async (p) => {
-              const done = await rotate(wallet, store, p);
-              refresh();
-              return done;
-            })
-          }
-        />
-      )}
       {acct.address && (
         <div className="qz-address">
           <Address value={acct.address} />
@@ -1065,10 +1018,25 @@ function Multisig({ wallet, store, me, refresh }: { wallet: QuazarWallet; store:
   const { status, busy, run } = useTask();
 
   useEffect(() => {
-    store.get<Address[]>(listKey).then((v) => setList(v ?? []));
+    let live = true;
     setSel(null);
     setInfo(null);
-  }, [store, listKey]);
+    (async () => {
+      const saved = (await store.get<Address[]>(listKey)) ?? [];
+      if (live) setList(saved);
+      // multisigs created by another owner (e.g. another account on this device) show up too
+      const found = await wallet.discoverMultisigs().catch(() => [] as Address[]);
+      const merged = [...saved];
+      for (const a of found) if (!merged.some((m) => m.toLowerCase() === a.toLowerCase())) merged.push(a);
+      if (live && merged.length !== saved.length) {
+        setList(merged);
+        await store.set(listKey, merged);
+      }
+    })();
+    return () => {
+      live = false;
+    };
+  }, [store, listKey, wallet]);
   const save = async (l: Address[]) => {
     setList(l);
     await store.set(listKey, l);
@@ -1304,9 +1272,8 @@ function KeySection({ wallet, store, acct, refresh }: { wallet: QuazarWallet; st
     <section className="qz-section">
       <h1 className="qz-h1">Signing key</h1>
       <p className="qz-lede">
-        Each key signs up to 8,192 times. {accountName(wallet.account)} has {MAX_GENERATIONS} keys from your recovery phrase and can
-        switch to the next one at any time, keeping its address and funds. The device keeps each key's last {KEY_RESERVE} signatures
-        for the switch.
+        leanSPHINCS keys are stateless, so a key never runs out of signatures. {accountName(wallet.account)} has {MAX_GENERATIONS} keys
+        from your recovery phrase and can switch to the next one at any time (to retire a key), keeping its address and funds.
       </p>
       {!d ? (
         <div className="qz-empty">Connect the device to see the key status.</div>
@@ -1317,15 +1284,13 @@ function KeySection({ wallet, store, acct, refresh }: { wallet: QuazarWallet; st
             <dd>
               Key {d.generation + 1} of {MAX_GENERATIONS}
             </dd>
-            <dt>Signatures used</dt>
-            <dd>{d.used.toLocaleString()}</dd>
-            <dt>Signatures left</dt>
-            <dd>{d.remaining.toLocaleString()}</dd>
+            <dt>Scheme</dt>
+            <dd>leanSPHINCS, stateless</dd>
           </dl>
           {!acct.deployed ? (
             <div className="qz-small qz-muted">Deploy the account first.</div>
           ) : last ? (
-            <div className="qz-small qz-muted">This is the account's last key. When it runs low, move the funds to another account.</div>
+            <div className="qz-small qz-muted">This is the account's last key.</div>
           ) : (
             <button
               className="qz-btn ghost"
@@ -1416,7 +1381,7 @@ function Onboarding({
   onReady: () => void;
 }) {
   const { status, busy, run } = useTask();
-  const [preview, setPreview] = useState<{ address: Address; deployed: boolean; left: number } | null>(null);
+  const [preview, setPreview] = useState<{ address: Address; deployed: boolean; balance: bigint } | null>(null);
   // look for the device every 3 s until it answers
   useEffect(() => {
     if (gate !== "no-device") return;
@@ -1427,7 +1392,7 @@ function Onboarding({
     if (gate !== "new") return;
     const w = new QuazarWallet(cfg, 0);
     Promise.all([w.accountState(), w.deviceStatus()])
-      .then(([st, d]) => setPreview({ address: st.address, deployed: st.deployed, left: d.remaining }))
+      .then(([st]) => setPreview({ address: st.address, deployed: st.deployed, balance: st.balance }))
       .catch(() => setPreview(null));
   }, [gate, cfg]);
   const found = gate === "new";
@@ -1455,8 +1420,8 @@ function Onboarding({
             <span>{found && preview ? "Account 1" : ""}</span>
           </div>
           <div className="qz-lcd-value">
-            <SevenSeg value={found && preview ? String(preview.left) : "----"} height={popup ? 38 : 52} ghost={found ? undefined : "var(--lcd-ghost)"} />
-            {found && preview && <span className="qz-lcd-unit">SIGNATURES</span>}
+            <SevenSeg value={found && preview ? lcdEth(preview.balance) : "----"} height={popup ? 38 : 52} ghost={found ? undefined : "var(--lcd-ghost)"} />
+            {found && preview && <span className="qz-lcd-unit">ETH</span>}
           </div>
         </div>
         {gate === "pin" ? (
@@ -1524,8 +1489,8 @@ function Onboarding({
                 </dd>
                 <dt>On chain</dt>
                 <dd>{preview.deployed ? "Already deployed" : "Not yet: created when you continue (the devnet faucet pays)"}</dd>
-                <dt>Signatures</dt>
-                <dd>{preview.left.toLocaleString()} left on the first key</dd>
+                <dt>Signing</dt>
+                <dd>leanSPHINCS, stateless: no signature limit</dd>
               </dl>
             )}
             <button

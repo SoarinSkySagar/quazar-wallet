@@ -17,6 +17,12 @@ pub trait Permutation {
         self.permute(a);
         self.permute(b);
     }
+
+    /// Whether the work in progress should stop (e.g. the user rejected while the device was
+    /// already signing in the background). Long computations poll it and give up early.
+    fn cancelled(&self) -> bool {
+        false
+    }
 }
 
 /// keccak256 state after absorbing a message that fits in one block (`len < RATE`),

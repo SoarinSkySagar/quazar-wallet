@@ -9,13 +9,12 @@ Transports:
 
 Commands:
   version
-  info       seed origin, counter storage, budget, Keccak engine
+  info       seed origin, scheme, Keccak engines, chip security state
   pubkey     [--account N] [--generation N]
-  status     [--account N] [--generation N]
   sign-test  [--account N] [--generation N] [--hash 0x..32B] [--out FILE]
              signs a test hash (random if not given) and checks the signature with the
-             Rust verifier (target/release/quazar-c12); add --rpc URL --verifier ADDR to
-             also check it with the on-chain C12Verifier (needs `cast`).
+             Rust verifier (target/release/quazar-lean); add --rpc URL --verifier ADDR to
+             also check it with the on-chain LeanSphincsVerifier (needs `cast`).
   bench      [-n N]   sign N random hashes, report timings
   keccak-probe        run the combohash engine on a test state in every lane layout /
                       byte-swap setting and report which one is Keccak-f[1600]
@@ -30,14 +29,15 @@ Development app: test seed, no approval, devnet only.
 import argparse, json, os, secrets, socket, struct, subprocess, sys, time
 
 MSG = 0x51
-CMD_VERSION, CMD_PUBKEY, CMD_SIGN_TEST, CMD_STATUS, CMD_INFO = 1, 2, 3, 4, 5
+CMD_VERSION, CMD_PUBKEY, CMD_SIGN_TEST, CMD_INFO = 1, 2, 3, 5
 CMD_SECURITY = 9
 CMD_KECCAK_PROBE, CMD_KECCAK_BENCH, CMD_RESULT = 0x10, 0x11, 0x20
 PENDING, BUSY = 7, 8
 JOBS = {0: "idle", 1: "public key", 2: "sign", 3: "status", 4: "keccak probe", 5: "keccak bench", 6: "boot key derivation",
         8: "WAITING FOR APPROVAL on the device screen"}
 # Rough Keccak-f permutation counts per job, for the ETA (software and hardware alike).
-EXPECTED_PERMS = {1: 5_967, 2: 76_100, 6: 5_967}
+# leanSPHINCS: a key build (top tree) 271,361; a hardened signature two passes of ~245k + checks
+EXPECTED_PERMS = {1: 271_361, 2: 491_030, 6: 271_361}
 STATUS = {0: "ok", 1: "bad request", 2: "unknown command", 3: "budget exhausted", 4: "signing failed",
           5: "store failed", 6: "no hardware engine", 7: "pending", 8: "busy", 9: "rejected",
           10: "no approval UI"}
@@ -81,9 +81,9 @@ def lanes_to_words(lanes, high_first, bswap):
 def words_to_lanes(w, high_first, bswap):
     w = [int.from_bytes(x.to_bytes(4, "little"), "big") if bswap else x for x in w]
     return [((w[2 * i] << 32) | w[2 * i + 1]) if high_first else ((w[2 * i + 1] << 32) | w[2 * i]) for i in range(25)]
-SIG_LEN = 6512
+SIG_LEN = 7740
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CLI = os.path.join(ROOT, "target", "release", "quazar-c12")
+CLI = os.path.join(ROOT, "target", "release", "quazar-lean")
 
 
 def req(cmd, payload=b""):
@@ -178,6 +178,10 @@ def call(t, cmd, payload=b""):
             sys.stderr.write("\n  WARNING: no progress for 10 s, the device may be stuck\n")
         time.sleep(1)
         resp = t.exchange(req(CMD_RESULT))
+        if len(resp) >= 2 and resp[1] == 1 and b"no job pending" in resp[2:]:
+            # the job we watched was someone else's (e.g. the boot key, collected by the
+            # bridge): ours was never started, so send it now
+            resp = t.exchange(req(cmd, payload))
     if last >= 0:
         sys.stderr.write("\n")
     if len(resp) < 2 or resp[0] != MSG:
@@ -224,11 +228,11 @@ def sign_once(t, a, h):
     r = call(t, CMD_SIGN_TEST, path(a) + bytes.fromhex(h[2:]) + bytes([engine_of(a)]))
     # the device signs keccak256(0x19 "quazar test hash" 0x00 || hash), never the hash itself,
     # so a test signature is never valid on chain; it returns that digest
-    counter, vhashes, ms = struct.unpack(">III", r[:12])
-    digest, sig = "0x" + r[12:44].hex(), r[44:]
+    vhashes, ms = struct.unpack(">II", r[:8])
+    digest, sig = "0x" + r[8:40].hex(), r[40:]
     if len(sig) != SIG_LEN:
         raise RuntimeError(f"signature is {len(sig)} bytes, expected {SIG_LEN}")
-    return counter, vhashes, ms, sig, digest
+    return vhashes, ms, sig, digest
 
 
 def main():
@@ -236,7 +240,7 @@ def main():
     p.add_argument("--hid", action="store_true", help="talk to the dabao over USB HID")
     p.add_argument("--port", type=int, default=int(os.environ.get("QUAZAR_PORT", 7620)),
                    help="TCP port: 7620 = quazar_display.py bridge (default), 7610 = emulator directly")
-    p.add_argument("command", choices=["version", "pubkey", "status", "sign-test", "bench", "keccak-probe", "keccak-bench", "compare", "info", "security", "bio-test"])
+    p.add_argument("command", choices=["version", "pubkey", "sign-test", "bench", "keccak-probe", "keccak-bench", "compare", "info", "security", "bio-test"])
     p.add_argument("--hw", action="store_true", help="sign with the combohash Keccak engine")
     p.add_argument("--parallel", action="store_true", help="hardware + CPU on paired hashes")
     p.add_argument("--bio", action="store_true", help="use a BIO core instead of the combohash engine")
@@ -245,7 +249,7 @@ def main():
     p.add_argument("--hash", help="0x-prefixed 32-byte hash for sign-test (default: random)")
     p.add_argument("--out", help="write the signature (binary) here")
     p.add_argument("--rpc", help="devnet RPC, to also verify on chain")
-    p.add_argument("--verifier", help="C12Verifier address on --rpc")
+    p.add_argument("--verifier", help="LeanSphincsVerifier address on --rpc")
     p.add_argument("-n", type=int, default=3)
     a = p.parse_args()
 
@@ -291,18 +295,15 @@ def main():
     elif a.command == "pubkey":
         seed, root = pubkey(t, a)
         print(f"pkSeed {seed}\npkRoot {root}")
-    elif a.command == "status":
-        used, remaining, rot = struct.unpack(">IIB", call(t, CMD_STATUS, path(a)))
-        print(f"used {used}  remaining {remaining}  rotate_recommended {bool(rot)}")
     elif a.command == "sign-test":
         seed, root = pubkey(t, a)
         h = a.hash or "0x" + secrets.token_hex(32)
         t0 = time.time()
-        counter, vhashes, ms, sig, digest = sign_once(t, a, h)
+        vhashes, ms, sig, digest = sign_once(t, a, h)
         print(f"hash        {h}")
         print(f"signed      {digest}  (test digest of the hash: never valid on chain)")
         print(f"pkSeed      {seed}\npkRoot      {root}")
-        print(f"counter     {counter}\nverify      {vhashes} keccak calls")
+        print(f"verify      {vhashes} keccak calls")
         print(f"engine      {ENGINE_NAMES[engine_of(a)]}")
         print(f"device time {ms} ms   (round trip {int((time.time() - t0) * 1000)} ms)")
         print(f"signature   {len(sig)} bytes, 0x{sig[:16].hex()}...")
@@ -311,9 +312,9 @@ def main():
             print(f"written     {a.out}")
         v = rust_verify(seed, root, digest, sig)
         if v is None:
-            print("rust verify skipped (build it: cargo build --release -p quazar-c12-cli)")
+            print("rust verify skipped (build it: cargo build --release -p quazar-lean-cli)")
         else:
-            print(f"rust verify {'VALID' if v['valid'] else 'INVALID'} ({v['verifyHashes']} hashes)")
+            print(f"rust verify {'VALID' if v['valid'] else 'INVALID'}")
             if not v["valid"]:
                 sys.exit(1)
         if a.rpc and a.verifier:
@@ -321,7 +322,7 @@ def main():
                 ["cast", "call", "--rpc-url", a.rpc, a.verifier,
                  "verify(bytes32,bytes32,bytes32,bytes)(bool)", seed, root, digest, "0x" + sig.hex()],
                 capture_output=True, text=True, check=True).stdout.strip()
-            print(f"on-chain    C12Verifier.verify -> {out}")
+            print(f"on-chain    LeanSphincsVerifier.verify -> {out}")
             if out != "true":
                 sys.exit(1)
     elif a.command == "bench":
@@ -329,10 +330,10 @@ def main():
         times = []
         for i in range(a.n):
             h = "0x" + secrets.token_hex(32)
-            counter, vhashes, ms, sig, digest = sign_once(t, a, h)
+            vhashes, ms, sig, digest = sign_once(t, a, h)
             ok = rust_verify(seed, root, digest, sig)
             times.append(ms)
-            print(f"  #{counter}: {ms} ms, verify {vhashes} hashes, {'valid' if ok is None or ok['valid'] else 'INVALID'}")
+            print(f"  #{i + 1}: {ms} ms, verify {vhashes} hashes, {'valid' if ok is None or ok['valid'] else 'INVALID'}")
         print(f"signing ({ENGINE_NAMES[engine_of(a)]}): min {min(times)} ms, avg {sum(times) // len(times)} ms, max {max(times)} ms")
     elif a.command == "compare":
         seed, root = pubkey(t, a)
@@ -340,7 +341,7 @@ def main():
         for hw, par, bio in ((False, False, False), (True, False, False), (True, True, False), (True, False, True), (True, True, True)):
             a.hw, a.parallel, a.bio = hw, par, bio
             h = "0x" + secrets.token_hex(32)
-            counter, vhashes, ms, sig, digest = sign_once(t, a, h)
+            vhashes, ms, sig, digest = sign_once(t, a, h)
             v = rust_verify(seed, root, digest, sig)
             rows.append((ENGINE_NAMES[engine_of(a)], ms, "VALID" if v is None or v["valid"] else "INVALID"))
         base = rows[0][1]

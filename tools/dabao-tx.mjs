@@ -1,12 +1,12 @@
 #!/usr/bin/env node
-// Send an EIP-8141 frame transaction signed by the Quazar app on a Dabao (SPHINCS- C12,
+// Send an EIP-8141 frame transaction signed by the Quazar app on a Dabao (leanSPHINCS,
 // combohash engine + CPU) from the Dabao's own QuazarAccount.
 //
 //   tools/.venv/bin/python tools/quazar_display.py &      # the device screen + bridge (first)
 //   node tools/dabao-tx.mjs --rpc http://127.0.0.1:<EL port> [--to 0x..] [--value-eth 0.01]
 //                           [--verifier 0x.. --factory 0x..]   (reuse existing deployments)
 //
-// Steps: read the device public key over HID -> deploy C12Verifier + QuazarFactory (unless
+// Steps: read the device public key over HID -> deploy LeanSphincsVerifier + QuazarFactory (unless
 // given) -> create and fund the device's account -> build the frame tx -> the Dabao signs its
 // sig hash -> broadcast -> wait for the receipt.
 //
@@ -59,12 +59,12 @@ const pkRoot = pkOut.match(/pkRoot (0x[0-9a-f]{64})/)[1];
 console.log(`pkSeed ${pkSeed}\npkRoot ${pkRoot}`);
 
 step("contracts");
-const verifier = args.verifier || deploy(artifact("C12.sol/C12Verifier.json"));
+const verifier = args.verifier || deploy(artifact("LeanSphincs.sol/LeanSphincsVerifier.json"));
 const factory = args.factory || deploy(
   artifact("QuazarFactory.sol/QuazarFactory.json") +
     cast("abi-encode", "constructor(address,bytes)", verifier, artifact("QuazarAccount.yul/QuazarAccount.json")).slice(2),
 );
-console.log(`C12Verifier   ${verifier}\nQuazarFactory ${factory}`);
+console.log(`LeanSphincsVerifier ${verifier}\nQuazarFactory ${factory}`);
 const account = cast("call", "--rpc-url", RPC, factory, "getAddress(bytes32,bytes32,uint256)(address)", pkSeed, pkRoot, "0");
 if (cast("code", "--rpc-url", RPC, account) === "0x") {
   const out = JSON.parse(cast("send", "--rpc-url", RPC, "--private-key", DEPLOYER_KEY, "--json", factory,
@@ -88,14 +88,14 @@ const frames = [
 ];
 const totalGas = frames.reduce((n, f) => n + f.gas + f.stateGas, 0n) + 600_000n;
 const tx = { chainId, nonceKeys: [], nonceSeq: nonce, sender: account, frames, maxFee: totalGas * (baseFee * 2n + maxPriority), maxPriority };
-const h = hex(sigHash(tx, [{ scheme: SCHEME.ARBITRARY, signer: null, signature: new Uint8Array(6512) }]));
+const h = hex(sigHash(tx, [{ scheme: SCHEME.ARBITRARY, signer: null, signature: new Uint8Array(7740) }]));
 console.log(`sender  ${account}  nonce ${nonce}\nframes  VERIFY(account, approve execution+payment), SENDER(transfer ${Number(VALUE) / 1e18} ETH -> ${TO})`);
 console.log(`sig hash ${h}`);
 
-step("APPROVE on the device screen, then signing on the Dabao (SPHINCS- C12, combohash engine + CPU)");
+step("APPROVE on the device screen, then signing on the Dabao (leanSPHINCS, combohash engine + CPU)");
 // SIGN_TX: the device gets the sig-hash preimage, decodes and shows the transaction, hashes it
 // itself and signs that (never a hash chosen by this script)
-const preimage = hex(encode(tx, [{ scheme: SCHEME.ARBITRARY, signer: null, signature: intToBytes(6512) }]));
+const preimage = hex(encode(tx, [{ scheme: SCHEME.ARBITRARY, signer: null, signature: intToBytes(7740) }]));
 const resp = await (await fetch(`${BRIDGE}/rpc`, {
   method: "POST",
   headers: { "content-type": "application/json" },
@@ -106,7 +106,7 @@ if (resp.error) {
   process.exit(1);
 }
 if (resp.result.sigHash !== h) throw new Error(`device hashed ${resp.result.sigHash}, expected ${h}`);
-console.log(`signed in ${resp.result.ms} ms on the device (counter ${resp.result.counter})`);
+console.log(`signed in ${resp.result.ms} ms on the device`);
 const sig = Uint8Array.from(Buffer.from(resp.result.signature.slice(2), "hex"));
 
 step("broadcast");

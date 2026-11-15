@@ -1,20 +1,12 @@
-//! Key rotation and the end-of-budget reserve.
+//! Key rotation and sponsorship approvals.
 //!
-//! Each key (account, generation) signs at most 8,192 times. The account contract can switch
-//! to another key with `rotateKey(pkSeed, pkRoot)`, called by the account itself, signed by
-//! its current key. Two rules make that safe:
-//!
-//! * **Rotation target check.** The device signs a rotation only if the new key is this
-//!   account's *next* generation on this device, so a compromised host can't move the account
-//!   onto someone else's key.
-//! * **Reserve.** The last [`RESERVE`] signatures of a key are kept for switching to the next
-//!   key (or, on the account's last key, for moving plain ETH out). A key that used all 8,192
-//!   can't sign the rotation, so without the reserve its funds could be stuck for good.
+//! leanSPHINCS keys are stateless (2^30 signatures each), so a key never wears out; the
+//! account contract can still switch to another key with `rotateKey(pkSeed, pkRoot)` (called
+//! by the account itself, signed by its current key), e.g. to retire a key. The device signs
+//! a rotation only if the new key is this account's *next* generation on this device, so a
+//! compromised host can't move the account onto someone else's key.
 
 use crate::frametx::{Frame, FrameTx};
-
-/// Signatures kept at the end of every key's budget for rotation / moving funds.
-pub const RESERVE: u32 = 16;
 
 /// `rotateKey(bytes32,bytes32)`
 pub const ROTATE_KEY: [u8; 4] = [0xb0, 0x8a, 0x90, 0x66];
@@ -52,16 +44,6 @@ pub fn rotation_target(tx: &FrameTx, calls: &[&Frame]) -> Option<([u8; 32], [u8;
         return None;
     }
     Some((f.head[4..36].try_into().unwrap(), f.head[36..68].try_into().unwrap()))
-}
-
-/// May a transaction be signed with `remaining` signatures left on key `generation` (of
-/// `generations`)? `rotation_ok`: it's a checked rotation to this account's next key.
-pub fn reserve_allows(remaining: u32, generation: u32, generations: u32, rotation_ok: bool, calls: &[&Frame]) -> bool {
-    if remaining > RESERVE || rotation_ok {
-        return true;
-    }
-    // last key: only plain ETH transfers (moving the funds to another account)
-    generation + 1 >= generations && !calls.is_empty() && calls.iter().all(|f| f.data_len == 0)
 }
 
 #[cfg(test)]
@@ -122,16 +104,5 @@ mod tests {
         let f = frame(me, data, 0);
         assert_eq!(rotation_target(&tx(me), &[&f]), None);
         assert!(rotates_key(&[&f]), "so sign_tx refuses it instead of showing a generic call");
-    }
-
-    #[test]
-    fn reserve_rules() {
-        let transfer = frame([9; 20], vec![], 5);
-        let call = frame([9; 20], vec![0xa9, 0x05, 0x9c, 0xbb], 0);
-        assert!(reserve_allows(RESERVE + 1, 0, 4, false, &[&call]), "outside the reserve anything goes");
-        assert!(!reserve_allows(RESERVE, 0, 4, false, &[&transfer]), "in the reserve: rotate first");
-        assert!(reserve_allows(RESERVE, 0, 4, true, &[&call]), "a checked rotation is allowed");
-        assert!(reserve_allows(3, 3, 4, false, &[&transfer]), "last key: moving ETH out is allowed");
-        assert!(!reserve_allows(3, 3, 4, false, &[&call]), "last key: no contract calls");
     }
 }

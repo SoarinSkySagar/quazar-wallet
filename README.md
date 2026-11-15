@@ -1,11 +1,11 @@
 # Quazar
 
 A post-quantum Ethereum hardware wallet on the Baochip-1x (Dabao board). The device
-signs EIP-8141 frame-transaction sig hashes with a hash-based signature (SPHINCS- C12),
+signs EIP-8141 frame-transaction sig hashes with a hash-based signature (leanSPHINCS),
 and the account contract's VERIFY frame checks it on chain and APPROVEs.
 
 See [PLAN.md](PLAN.md) for the architecture, decisions and milestones, and
-[CLAUDE.md](CLAUDE.md) for working notes (repos, commands, C12 facts, rules).
+[CLAUDE.md](CLAUDE.md) for working notes (repos, commands, leanSPHINCS facts, rules).
 
 ## Quick start
 
@@ -69,62 +69,51 @@ with software keys), `make screens` (every device screen as a PNG, no device nee
 
 | Path | What |
 |---|---|
-| `crates/c12` | `quazar-c12`: C12 signer + verifier, `no_std`, no heap, swappable Keccak permutation |
-| `crates/signer` | `quazar-signer`: wallet policy: BIP-39 seed, per-account keys, signature budget, domain-separated tx/message signing, verify-gas guard (`no_std`) |
-| `crates/c12-cli` | `quazar-c12` host CLI (public key, sign, ERC-1271 message digest) for tools and tests |
-| `contracts/` | Foundry: `C12.sol` verifier, `QuazarAccount.yul` (EIP-8141 account), `QuazarFactory.sol` |
-| `tools/m1-e2e.mjs` | Devnet end-to-end: deploy, C12-signed frame txs, rotation, ERC-1271 |
-| `tools/gen_c12_vectors.py` | Regenerates the reference test vectors from the lfglabs C12 signer |
+| `crates/lean-sphincs` | `quazar-lean-sphincs`: leanSPHINCS signer + verifier (`no_std` + `alloc`), swappable Keccak permutation, checked against the EthLib vectors |
+| `crates/signer` | `quazar-signer`: wallet policy: BIP-39 seed, per-account keys, domain-separated tx/message signing, fault checks (`no_std`) |
+| `crates/lean-cli` | `quazar-lean` host CLI (public key, sign, verify, ERC-1271 message digest) for tools and tests |
+| `crates/c12` | `quazar-c12`: the earlier SPHINCS- C12 scheme (no longer used to sign); its `hash` module (Keccak sponge, `Permutation`) is the hashing layer of every crate |
+| `contracts/` | Foundry: `LeanSphincs.sol` verifier, `QuazarAccount.yul` (EIP-8141 account), `QuazarFactory.sol` |
+| `tools/m1-e2e.mjs` | Devnet end-to-end: deploy, leanSPHINCS-signed frame txs, rotation, ERC-1271 |
 
-## quazar-c12
+## quazar-lean-sphincs
 
-SPHINCS- C12 = plain SPHINCS+ over keccak256 truncated to 16 bytes:
+leanSPHINCS = SLH-DSA (FIPS 205) on keccak256 truncated to 16 bytes, with WOTS+C one-time
+signatures and a three-layer hypertree, as specified in
+[ethereum/EthLib](https://github.com/ethereum/EthLib/tree/master/EthLib/Cryptography/Sphincs)
+(Lean 4, CC0):
 
-| n | h | d | h' | a | k | w | l | signature | sign cost | verify cost (EVM) |
-|---|---|---|---|---|---|---|---|---|---|---|
-| 16 | 20 | 5 | 4 | 7 | 20 | 8 | 45 | 6,512 B | 36,618 keccak calls | ~202k (verifier), 200k–218k full VERIFY frame |
+| n | FORS | WOTS+C | layers | signatures / key | PK | signature | verify | verify gas |
+|---|---|---|---|---|---|---|---|---|
+| 16 | 24 trees × height 10 | 64 chains of 4, digit sum 128 | 8 / 8 / 10 | 2^30 | 32 B | 7,740 B | 515 permutations, constant | ~130k (verifier), 136.7k full VERIFY frame |
 
 ```rust
-use quazar_c12::{sign, verify, Ctx, SecretKey, SoftKeccak, SIG_LEN};
+use quazar_lean_sphincs::{verify, Ctx, SigningKey, SoftKeccak};
 
 let mut ctx = Ctx::new(SoftKeccak);              // or a hardware Permutation
-let sk = SecretKey::from_master(&mut ctx, &master_secret);
+let sk = SigningKey::new(&mut ctx, &sk_seed);    // builds and keeps the top tree (271k permutations)
 let pk = sk.public_key();                         // pk.seed_word(), pk.root_word() -> bytes32
-let mut sig = [0u8; SIG_LEN];
-sign(&mut ctx, &sk, &sig_hash, counter, &mut sig)?;
-assert!(verify(&mut ctx, &pk, &sig_hash, &sig));
+let sig = sk.sign(&mut ctx, &sig_hash).unwrap();  // deterministic, 225k-268k permutations
+assert!(verify(&mut ctx, &pk, &sig_hash, &sig[..]));
 ```
 
-- **On-chain compatible:** byte-for-byte equal to the reference C12 signer and accepted by the
-  C12 Solidity verifier (`verify(bytes32 pkSeed, bytes32 pkRoot, bytes32 message, bytes sig)`).
+- **Checked against the specification:** all 35 EthLib test vectors pass (key generation,
+  signing, and 26 verification cases, including the known answer of leanVM, an independent
+  implementation): `cargo test -p quazar-lean-sphincs`.
+- **On-chain compatible:** `LeanSphincsVerifier.verify(bytes32 pkSeed, bytes32 pkRoot, bytes32
+  message, bytes sig)` accepts the same signatures (Foundry tests use the crate's vectors,
+  including the known answer, and flip every value of a signature).
 - **Hardware hook:** all hashing goes through `Permutation::permute(&mut [u64; 25])`, the one
-  operation the Baochip-1x combohash SHA3 mode provides (sponge and padding stay in software).
-  One signing pass = 36,618 keccak256 calls = 37,504 permutations.
-- **Fault hardening:** `sign` computes the signature twice, compares, and verifies it before
-  release (~74k keccak calls). This stops the "grafting trees" attack, where a glitch off the
-  signing path gives a valid signature that makes a WOTS+ key sign two values.
-  `sign_unchecked` is the single-pass version (one pass, no protection) for host tools.
-- **Signature budget:** stateless, signing position chosen by H_msg among 2^20. 128-bit
-  security up to ~2^14 signatures per key, ~109 bits at 2^18. The firmware must count signatures
-  per key (one-way counter) and rotate keys.
+  operation the Baochip-1x combohash SHA3 mode provides; independent hashes go in pairs
+  through `permute2`, so the engine and the CPU work in parallel.
+- **Fault hardening** (in `quazar-signer`): every signature is made twice and compared, then
+  verified with the signing engine and again on the CPU. This stops the "grafting trees"
+  attack, where a glitch off the signing path gives a valid signature that makes a one-time
+  key sign two values (a test in `crates/signer` shows such a signature verifying).
+- **Stateless:** 2^30 signatures per key, so the wallet keeps no signature counter and has no
+  per-key budget.
 
-### Tests
+The test vectors in `crates/lean-sphincs/tests/vectors/` are copied from EthLib (CC0, see
+`NOTICE.md` there).
 
-```bash
-cargo test                 # 26 tests: KATs, parameters, costs, tamper, backend, faults
-cargo test -- --ignored    # exhaustive: flipping each of the 6,512 bytes breaks the signature
-cargo build -p quazar-c12 --release --target riscv32imac-unknown-none-elf
-```
-
-| Test file | Checks |
-|---|---|
-| `tests/kat.rs` | Public keys and signatures equal the reference signer (8 vectors, incl. counter 0, 1, 2^32-1); reference signatures verify |
-| `tests/scheme.rs` | C12 parameters and layout, exact hash costs, round trips, determinism, counter, wrong message/key/length, every signature element bound |
-| `tests/backend.rs` | keccak256 vs an independent implementation at every length 0–600, a mock of the Baochip engine interface, glitch injection in both signing passes and verify |
-
-The reference vectors in `crates/c12/tests/vectors/` were produced by
-[lfglabs-dev/SPHINCS-](https://github.com/lfglabs-dev/SPHINCS-) `script/jardin_spx_signer.py`
-(not vendored; that repo has no licence file). This implementation is written independently
-from the scheme's parameters.
-
-**Status:** research prototype, unaudited. C12 is not a NIST parameter set.
+**Status:** research prototype, unaudited. leanSPHINCS is a proposal, not a NIST parameter set, and its EthLib specification is still being proven.

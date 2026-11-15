@@ -24,13 +24,13 @@ const tx = {
 };
 
 test("sig hash matches the on-chain-proven JS encoder", () => {
-  const placeholder = [{ scheme: 0, signer: null, signature: new Uint8Array(6512) }];
+  const placeholder = [{ scheme: 0, signer: null, signature: new Uint8Array(7740) }];
   const want = legacy.hex(legacy.sigHash({ ...tx, nonceKeys: [] }, placeholder));
   assert.equal(core.sigHash(tx), want);
 });
 
 test("signed encoding matches", () => {
-  const sig = new Uint8Array(6512).fill(7);
+  const sig = new Uint8Array(7740).fill(7);
   const want = legacy.hex(legacy.encode({ ...tx, nonceKeys: [] }, [{ scheme: 0, signer: null, signature: sig }]));
   assert.equal(core.encodeSigned(tx, legacy.hex(sig)), want);
   assert.throws(() => core.encodeSigned(tx, "0x1234"));
@@ -42,7 +42,7 @@ test("intHex is minimal", () => {
   assert.equal(core.intHex(256), "0x0100");
 });
 
-test("sponsored tx (one C12 signature, pay frame without one): same sig hash as the legacy encoder", () => {
+test("sponsored tx (one leanSPHINCS signature, pay frame without one): same sig hash as the legacy encoder", () => {
   const sponsored = {
     ...tx,
     frames: [
@@ -51,10 +51,10 @@ test("sponsored tx (one C12 signature, pay frame without one): same sig hash as 
       tx.frames[1],
     ],
   };
-  const placeholder = [{ scheme: 0, signer: null, signature: new Uint8Array(6512) }];
+  const placeholder = [{ scheme: 0, signer: null, signature: new Uint8Array(7740) }];
   const want = legacy.hex(legacy.sigHash({ ...sponsored, nonceKeys: [] }, placeholder));
   assert.equal(core.sigHash(sponsored), want);
-  const s = "0x" + "ab".repeat(6512);
+  const s = "0x" + "ab".repeat(7740);
   assert.throws(() => core.encodeSigned(sponsored, [s, s]), /expected 1 signatures/);
   assert.ok(core.encodeSigned(sponsored, s).startsWith("0x06"));
 });
@@ -63,7 +63,7 @@ test("sponsorship request code round-trips (bigints included)", () => {
   const r = {
     v: 1, chainId: 3151908, sender, sponsor: "0x70bc14039d2ada8d2dcd4b806b9b79e78529680d",
     tx: JSON.parse(JSON.stringify(tx, (_k, v) => (typeof v === "bigint" ? `${v}n` : v))),
-    senderSig: "0x" + "cd".repeat(6512), summary: "Send 0.01 ETH to 0x0000...a11c", created: 1,
+    senderSig: "0x" + "cd".repeat(7740), summary: "Send 0.01 ETH to 0x0000...a11c", created: 1,
   };
   const code = core.encodeSponsorRequest(r);
   assert.ok(code.startsWith("quazar-sponsor:"));

@@ -5,7 +5,7 @@ pragma solidity ^0.8.28;
 ///         only on (factory, account init code, verifier, pkSeed, pkRoot, salt), so it can be
 ///         computed and funded before deployment.
 contract QuazarFactory {
-    /// @notice Shared C12 verifier every account uses.
+    /// @notice Shared leanSPHINCS verifier every account uses.
     address public immutable verifier;
     /// @notice Data contract holding the QuazarAccount init code (runtime = 0x00 | initcode).
     address public immutable codeStore;

@@ -2,7 +2,7 @@
 pragma solidity ^0.8.28;
 
 import {Test} from "forge-std/Test.sol";
-import {C12Verifier} from "../src/C12.sol";
+import {LeanSphincsVerifier} from "../src/LeanSphincs.sol";
 import {QuazarFactory} from "../src/QuazarFactory.sol";
 
 interface IQuazarAccount {
@@ -20,14 +20,14 @@ contract QuazarAccountTest is Test {
     event KeyRotated(bytes32 indexed pkSeed, bytes32 indexed pkRoot);
     event SponsorRecorded(bytes32 indexed sigHash, address indexed sponsor);
 
-    C12Verifier verifier;
+    LeanSphincsVerifier verifier;
     QuazarFactory factory;
     string json;
 
     function setUp() public {
-        verifier = new C12Verifier();
+        verifier = new LeanSphincsVerifier();
         factory = new QuazarFactory(address(verifier), accountInitCode());
-        json = vm.readFile("test/fixtures/c12-vectors.json");
+        json = vm.readFile("test/fixtures/lean-vectors.json");
     }
 
     /// Yul artifacts have no ABI, so vm.getCode cannot load them; read the bytecode directly.
@@ -60,7 +60,7 @@ contract QuazarAccountTest is Test {
         assertEq(factory.createAccount(s, r, 0), a);
         // salt and key change the address
         assertTrue(factory.getAddress(s, r, 1) != a);
-        (bytes32 s1, bytes32 r1,,) = vec(1);
+        (bytes32 s1, bytes32 r1,,) = vec(3);
         assertTrue(factory.getAddress(s1, r1, 0) != a);
     }
 
@@ -107,7 +107,7 @@ contract QuazarAccountTest is Test {
     /// The device checks rotateKey only in its exact 68-byte form: anything longer must fail.
     function test_rotateKeyAndRecordSponsorRejectExtraCalldata() public {
         (IQuazarAccount a,,) = deploy(0);
-        (bytes32 s1, bytes32 r1,,) = vec(1);
+        (bytes32 s1, bytes32 r1,,) = vec(3);
         vm.prank(address(a));
         (bool ok,) = address(a).call(abi.encodePacked(abi.encodeCall(IQuazarAccount.rotateKey, (s1, r1)), bytes1(0)));
         assertFalse(ok, "rotateKey with trailing bytes");
@@ -119,7 +119,7 @@ contract QuazarAccountTest is Test {
 
     function test_rotateKeyOnlyBySelf() public {
         (IQuazarAccount a,,) = deploy(0);
-        (bytes32 s1, bytes32 r1,,) = vec(1);
+        (bytes32 s1, bytes32 r1,,) = vec(3);
         vm.expectRevert();
         a.rotateKey(s1, r1);
         vm.prank(address(0xaa));
@@ -137,7 +137,7 @@ contract QuazarAccountTest is Test {
 
     function test_rotateKeyRejectsMalformed() public {
         (IQuazarAccount a,,) = deploy(0);
-        (bytes32 s1, bytes32 r1,,) = vec(1);
+        (bytes32 s1, bytes32 r1,,) = vec(3);
         vm.startPrank(address(a));
         vm.expectRevert();
         a.rotateKey(s1 | bytes32(uint256(1)), r1);
@@ -148,9 +148,9 @@ contract QuazarAccountTest is Test {
 
     // ---------------- ERC-1271 (vectors from quazar-signer: emit_1271_vectors) ----------------
 
-    /// The account from c12-1271.json, placed at the address its signatures are bound to.
+    /// The account from lean-1271.json, placed at the address its signatures are bound to.
     function account1271() internal returns (IQuazarAccount a, string memory j) {
-        j = vm.readFile("test/fixtures/c12-1271.json");
+        j = vm.readFile("test/fixtures/lean-1271.json");
         bytes32 s = vm.parseJsonBytes32(j, ".pkSeed");
         bytes32 r = vm.parseJsonBytes32(j, ".pkRoot");
         address at = vm.parseJsonAddress(j, ".account");
@@ -196,7 +196,7 @@ contract QuazarAccountTest is Test {
     }
 
     function test_erc1271RejectsTransactionStyleSignatures() public {
-        // A C12 signature over the bare hash (how frame-tx sig hashes are signed) is not a
+        // A leanSPHINCS signature over the bare hash (how frame-tx sig hashes are signed) is not a
         // message signature: domain separation.
         (IQuazarAccount a,,) = deploy(4);
         (,, bytes32 m, bytes memory sig) = vec(4);

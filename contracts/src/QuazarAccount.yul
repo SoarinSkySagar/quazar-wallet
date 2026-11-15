@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //
-// QuazarAccount: EIP-8141 smart account authorised by a SPHINCS- C12 key.
+// QuazarAccount: EIP-8141 smart account authorised by a leanSPHINCS key.
 //
 // Written in Yul because Solidity inline assembly cannot emit the EIP-8141 opcodes
 // (APPROVE 0xaa, TXPARAM 0xb0, FRAMEPARAM 0xb3, SIGPARAM 0xb4, SIGDATACOPY 0xb5); they are
 // inserted with `verbatim`, whose first argument ends up on top of the stack.
 //
 // Constructor arguments (appended to the init code, 3 x 32 bytes):
-//   verifier  address of the shared C12Verifier
-//   pkSeed    C12 public seed (value in the high 16 bytes, low 16 bytes zero)
-//   pkRoot    C12 public root (same convention)
+//   verifier  address of the shared LeanSphincsVerifier
+//   pkSeed    leanSPHINCS PK.seed (value in the high 16 bytes, low 16 bytes zero)
+//   pkRoot    leanSPHINCS PK.root (same convention)
 //
 // Storage: slot 0 = pkSeed[0:16] | pkRoot[0:16] (one SLOAD for the whole key).
 //
@@ -17,16 +17,16 @@
 //   VERIFY frame (caller = ENTRY_POINT 0xaa, current frame mode = VERIFY):
 //     frame data: empty (use signature 0) or one 32-byte word = signature index.
 //     The signature entry must be ARBITRARY (scheme 0), signed over the canonical sig hash
-//     (empty msg) and exactly 6,512 bytes; it is checked with the C12 verifier against
+//     (empty msg) and exactly 7,740 bytes; it is checked with the leanSPHINCS verifier against
 //     TXPARAM(SIG_HASH), then APPROVE(frame's allowed scope).
 //     Gas sponsorship (EIP-8141 canonical paymaster shape [only_verify, pay]): in a
 //     payment-only VERIFY frame (allowed scope APPROVE_PAYMENT = 1: this account pays for
 //     someone else's transaction) no signature is checked. Instead this account must have
-//     recorded the sig hash beforehand, with a C12-signed tx calling recordSponsor(sigHash) on
+//     recorded the sig hash beforehand, with a leanSPHINCS-signed tx calling recordSponsor(sigHash) on
 //     the SENDER's account (the validation prefix may only read tx.sender's storage), and the
 //     pay frame asks the sender's account sponsoredBy(sigHash, this). The sender must run this
 //     same account code (EXTCODEHASH equal to the sponsor's): any other contract could answer
-//     "yes" and make the sponsor pay for its transactions. ~10k gas, so a C12 sender + sponsor
+//     "yes" and make the sponsor pay for its transactions. ~10k gas, so a leanSPHINCS sender + sponsor
 //     fit a 300k verify budget.
 //   publicKey() -> (bytes32 pkSeed, bytes32 pkRoot)
 //   verifier()  -> address
@@ -35,7 +35,7 @@
 //       account's frame tx with that sig hash" (each caller writes only its own entry; the sig
 //       hash binds nonce, calls, fees and the pay frame, so it covers exactly one transaction)
 //   sponsoredBy(bytes32 sigHash, address sponsor) -> bool
-//   isValidSignature(bytes32 hash, bytes sig)    ERC-1271: C12 signature over
+//   isValidSignature(bytes32 hash, bytes sig)    ERC-1271: leanSPHINCS signature over
 //       keccak256(0x19 0x51 | chainid (32) | address(this) (20) | hash)
 //     (domain-separated from transaction sig hashes, bound to this account and chain;
 //      quazar-signer's digest::account_message_digest computes the same value)
@@ -61,7 +61,7 @@ object "QuazarAccount" {
 
     object "runtime" {
         code {
-            let SIG_LEN := 6512
+            let SIG_LEN := 7740
             let HIGH := not(0xffffffffffffffffffffffffffffffff)
 
             // ---------------- EIP-8141 VERIFY frame ----------------

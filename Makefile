@@ -25,7 +25,7 @@ DEVNET    := $(ROOT)/devnet
 COMPANION := $(ROOT)/companion
 PY        := $(ROOT)/tools/.venv/bin/python
 FUNDED    := $(DEVNET)/funded.json
-# EIP-8141 VERIFY budget for the devnet's public mempool: a C12 VERIFY frame is ~214k gas
+# EIP-8141 VERIFY budget for the devnet's public mempool: a leanSPHINCS VERIFY frame is ~150k gas
 VERIFY_GAS ?= 300000
 
 # Where the device screen and its two buttons live. Switch the default to `panel` once the
@@ -208,7 +208,7 @@ security: ## the chip's security state: developer mode, paranoid mode, alarms, s
 .PHONY: test test-rust test-firmware test-contracts test-companion test-emu e2e
 test: test-rust test-firmware test-contracts test-companion ## run every unit test suite (no devnet needed)
 
-test-rust: ## C12 signer crates (known-answer vectors, budget, digests)
+test-rust: ## signer crates (leanSPHINCS EthLib vectors, budget, digests, fault checks)
 	cargo test --release -q
 
 test-firmware: ## firmware unit tests (screens, frame-tx decoding, key policy)
@@ -224,8 +224,8 @@ test-emu: ## wallet end to end on a fresh emulator: send, reject, messages, spon
 	$(FW)/build.sh emu --vdisplay=true
 	$(ROOT)/tools/emu-test.sh
 
-e2e: contracts ## on-chain end to end with software C12 keys (needs the devnet)
-	cargo build --release -q -p quazar-c12-cli
+e2e: contracts ## on-chain end to end with software leanSPHINCS keys (needs the devnet)
+	cargo build --release -q -p quazar-lean-cli
 	node $(ROOT)/tools/m1-e2e.mjs --rpc $(rpc)
 
 ## ---- housekeeping --------------------------------------------------------

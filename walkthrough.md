@@ -22,7 +22,7 @@ first, then **Part 3 (emulator)** or **Part 4 (board)**, then **Part 5** to use 
 > signing PIN on the device. `/setup emu` uses the emulator instead of a board; `/setup
 > fresh` starts a new chain. The rest of this guide explains each of those steps by hand.
 
-> Devnet only. Quazar is a research wallet: the C12 signature scheme is unaudited, the
+> Devnet only. Quazar is a research wallet: the leanSPHINCS signature scheme is unaudited, the
 > virtual display is a development stand-in, and the board runs developer-signed firmware
 > (see [Security model](#9-security-model-and-current-limits)). Don't use it with real
 > funds. How the wallet uses the Baochip's hardware for security, in one place:
@@ -89,7 +89,7 @@ Under the hood:
 
 **Why `max-verify-gas=300000`.** The public mempool only simulates a limited amount of gas
 for a transaction's validation frames (the EIP default is 100,000). Checking one Quazar
-signature in a VERIFY frame costs about 200–218k gas, so the devnet raises the budget to
+signature in a VERIFY frame costs about 137k gas, so the devnet raises the budget to
 300,000. The budget is the **sum** over all VERIFY frames of a transaction. That matters for
 gas sponsorship ([6.6](#66-gas-sponsorship-someone-else-pays)).
 
@@ -130,7 +130,7 @@ flowchart LR
     F[Firmware: Xous app<br/>decodes, shows, signs]
     K[(Seed in keystore<br/>one-way counters)]
   end
-  C[(Hegota devnet<br/>QuazarAccount + C12Verifier)]
+  C[(Hegota devnet<br/>QuazarAccount + LeanSphincsVerifier)]
   W -- HTTP :7630 --> B
   B -- USB HID / TCP :7610 --> F
   F --- K
@@ -146,7 +146,7 @@ flowchart LR
 - The **companion** (website or Chrome extension) reads the chain, builds transactions,
   sends them to the device to be signed and broadcasts them. It never has a key.
 - On chain, each wallet account is a **QuazarAccount** contract. Its VERIFY frame checks the
-  device's signature with the shared **C12Verifier** and approves the transaction.
+  device's signature with the shared **LeanSphincsVerifier** and approves the transaction.
 
 ### Cryptography: what runs where
 
@@ -155,35 +155,35 @@ flowchart LR
 | Seed entropy (32 bytes) | hardware random numbers | Baochip **TRNG** | the only secret; made on the chip, never leaves it |
 | Seed storage | AES-KWP wrapped under the chip's master key, keystore slots 302/303 | Baochip **keystore** | the stored blob is useless off this chip, and stops unwrapping if the chip's lifecycle changes |
 | Seed to mnemonic to seed bytes | BIP-39 (24 words), PBKDF2-HMAC-SHA512 | main CPU | standard derivation, so a backup format exists later |
-| Per-key secrets | HMAC-SHA512, label `quazar/c12/v1`, per (account, key generation) | main CPU | 8 accounts × 4 keys from one seed |
-| Transaction signature | **SPHINCS- C12** (hash-based, post-quantum), ~36,600 Keccak calls | **combohash engine + CPU in parallel** | quantum-safe, and cheap enough to verify on chain |
+| Per-key secrets | HMAC-SHA512, label `quazar/leansphincs/v1`, per (account, key generation) | main CPU | 8 accounts × 4 keys from one seed |
+| Transaction signature | **leanSPHINCS** (hash-based, post-quantum), 225k–268k Keccak permutations per pass | **combohash engine + CPU in parallel** | quantum-safe, and cheap enough to verify on chain |
 | Fault checks | each signature made twice and compared, verified by the signing engine, then **verified again with the CPU's software Keccak** | engine + CPU | a glitched or faulty engine can't release a signature the honest key doesn't accept |
 | Chip lifecycle | developer mode, paranoid mode, PQ-boot, glitch alarms | Baochip **one-way counters** (boot-owned) | shown on the device and in the companion ([10](#10-verify-your-device)) |
-| Keccak-f[1600] permutation | the core of every C12 hash | combohash engine (SHA3 mode) and CPU together; optionally a **BIO core** | the engine and CPU each permute half of the hashes, 1.46× faster |
-| Signature budget | count per key | Baochip **one-way counters** (slots 200 + account×4 + generation) | hash-based keys wear out; a counter can't be rolled back |
+| Keccak-f[1600] permutation | the core of every leanSPHINCS hash | combohash engine (SHA3 mode) and CPU together; optionally a **BIO core** | the engine and CPU each permute half of the hashes, 1.46× faster |
+| Signing PIN attempts | counted before each check | Baochip **one-way counter** 232 | cutting the power can't hide a wrong guess |
 | Transaction hash the device signs | keccak256 of the EIP-8141 sig-hash preimage | main CPU | the device computes it from the tx it decoded, not from a hash the laptop sends |
 | Message signatures | `keccak256(0x19 0x51 ‖ chainId ‖ account ‖ hash)` over EIP-191 / EIP-712 | main CPU + engine | ERC-1271 checks; can never be confused with a transaction |
-| On-chain check | C12 verification with the `KECCAK256` opcode | EVM (C12Verifier) | about 200k gas per signature |
+| On-chain check | leanSPHINCS verification with the `KECCAK256` opcode | EVM (LeanSphincsVerifier) | about 137k gas per VERIFY frame, the same for every signature |
 
-**SPHINCS- C12** is plain SPHINCS+ (the stateless hash-based design behind NIST's
-SLH-DSA) using keccak256 truncated to 16 bytes, with parameters
-`n=16 h=20 d=5 h'=4 a=7 k=20 w=8`. Signatures are 6,512 bytes. Its security rests only on
-the hash function, which is why it is considered safe against quantum computers. The cost
-is that each key is **few-time**: about 128-bit security up to 2^14 signatures. The device
-allows 8,192 (2^13) per key, also under the one-way counters' ~10k write endurance, and
-switches to a new key after that ([6.5](#65-signing-keys-and-key-switching)).
+**leanSPHINCS** is SLH-DSA (NIST's stateless hash-based signature, FIPS 205) on keccak256
+truncated to 16 bytes, with WOTS+C one-time keys and a three-layer hypertree (heights 8, 8,
+10), as specified for Ethereum in [EthLib](https://github.com/ethereum/EthLib/tree/master/EthLib/Cryptography/Sphincs).
+Signatures are 7,740 bytes and verify in a constant 515 Keccak permutations. Its security
+rests only on the hash function, which is why it is considered safe against quantum
+computers. It is **stateless**: a key allows 2^30 signatures (centuries of signing at the
+board's speed), so the device keeps no signature counter and shows no budget.
 
 **The Baochip's hardware, used for real:**
 
 - **combohash engine.** Its SHA3 mode is a bare Keccak-f[1600] permutation (absorbing and
   padding stay in software). On its own it is slightly slower than the CPU (81 µs against
   70 µs per permutation). The gain comes from running it *alongside* the CPU: the signer
-  hashes two independent inputs at a time, one on each, which cuts a signature from 6.1 s to
-  **4.2 s**.
+  hashes two independent inputs at a time, one on each, which makes it 1.46× faster: a hardened leanSPHINCS signature (two passes, ~490k
+  permutations) takes **25.5 s** on the board. Building a key's top tree at boot takes 22.5 s
+  on the CPU.
 - **TRNG:** the seed's entropy.
-- **One-way counters:** hardware counters that can only go up. Every signature advances
-  its key's counter *before* the signature is released, so the budget survives power loss
-  and can't be reset.
+- **One-way counters:** hardware counters that can only go up. The PIN-attempt counter
+  advances before each PIN check, so cutting the power can't hide a wrong guess.
 - **BIO cores: custom I/O.** The Baochip has four small PicoRV32 cores next to the CPU that
   drive pins directly, with cycle-exact timing, 8-deep FIFOs to the CPU and their own clock
   dividers. Quazar puts three of them to work (`firmware/bio`, C compiled for the BIO):
@@ -262,7 +262,7 @@ The three contracts it deploys:
 
 | Contract | What it does |
 |---|---|
-| `C12Verifier` | verifies a C12 signature: `verify(pkSeed, pkRoot, message, sig)`; one shared copy |
+| `LeanSphincsVerifier` | verifies a leanSPHINCS signature: `verify(pkSeed, pkRoot, message, sig)`; one shared copy |
 | `QuazarFactory` | creates QuazarAccounts at addresses that depend only on the public key (CREATE2), so an account's address is known before it exists |
 | `QuazarMultisigFactory` | creates M-of-N multisig wallets |
 
@@ -278,8 +278,8 @@ services run as processes on your laptop, and the Quazar app is compiled for you
 of the Baochip's. The app code is the same as on the board. The differences:
 
 - **No Baochip hardware.** No combohash engine, BIO cores, TRNG or one-way counters. The
-  signer falls back to software Keccak on your CPU (about 30 ms per signature on a laptop
-  instead of 4.2 s on the board).
+  signer falls back to software Keccak on your CPU (well under a second per signature on a laptop
+  instead of 25.5 s on the board).
 - **Plain file state.** The seed and counters live in a plain file,
   `firmware/dabao-app-quazar/target/quazar-state.bin`. It is not secret and not one-way.
 - **TCP instead of USB.** The device listens on TCP 127.0.0.1:7610.
@@ -376,13 +376,15 @@ sitting in the bootloader (the same as pressing PROG) and opens the screen.
    sure. A plain seed left by older firmware (slots 300/301) is wrapped on the first boot
    with this firmware and its plain slots are wiped, so the wallet stays the same. The seed
    never leaves the chip; no command exports it.
-3. **Account 1's key.** The worker thread derives Account 1's C12 public key straight away
-   (about 6,000 Keccak permutations), so the first request is fast.
-4. **Home screen.** It shows the signatures left on the key, the account, the key in use
-   and the scheme. Its bottom line is the chip's own security state: green *Waiting for the
-   Quazar app* on a secure-boot chip, amber *Developer mode: seed not safe* on a Dabao
-   running Quazar today (see [10](#10-verify-your-device)), red if the chip recorded glitch
-   or tamper alarms.
+3. **Account 1's key.** The worker thread builds Account 1's leanSPHINCS key straight away:
+   its top tree, 271,361 Keccak permutations on the CPU, with a **KEY** progress screen. The
+   key stays in memory, so signing never repeats this work.
+4. **Home screen.** It shows the account, its **ETH balance** in large digits and its
+   **address**. The wallet sends the balance and address (`SET_HOME`) whenever it refreshes;
+   the device recomputes the address from its own key (the factory's CREATE2 rule) and shows a
+   red warning instead of an address that isn't its own. A status line appears only when there
+   is something to say: *Waiting for the Quazar app* until the wallet first connects, a red
+   alarm count if the chip recorded glitch or tamper alarms, or *Passphrase wallet*.
 5. **Hardware jobs.** The combohash engine is set up for Keccak, and a BIO core loads its
    Keccak program.
 
@@ -392,8 +394,8 @@ Check it any time (with a bridge running):
 make info
 ```
 
-This prints the seed source (`loaded from the keystore`), the counter slots, the
-8,192-signature budget per key, the combohash engine, the BIO worker, the fault checks and
+This prints the seed source (`loaded from the keystore`), where the device keeps its state,
+the scheme, the combohash engine, the BIO worker, the fault checks and
 the chip's security state. `make security` prints just the security state.
 
 ### 5.4 Run the wallet with the board
@@ -414,7 +416,7 @@ Why the bridge sits in between:
   `chrome-extension://` origins.
 - **USB pacing.** The Dabao's USB stack drops HID reports that arrive too fast, so the
   bridge spaces them 8 ms apart. It also reconnects by itself if the board is replugged.
-- **Long jobs.** A request that takes a while (signing takes about 4 s) answers `PENDING`
+- **Long jobs.** A request that takes a while (signing takes about 25 s on the board) answers `PENDING`
   with live progress. The bridge keeps polling for the result, even across the short USB
   reset that pressing PROG causes.
 
@@ -443,7 +445,7 @@ just like the on-screen Approve. It does nothing at other times.
 ## 6. Using the wallet
 
 Everything here works the same on the emulator and the board. The only differences are
-speed (the board takes about 4 s per signature) and that the board's state is in real
+speed (the board takes about 25 s per signature and 22 s to build a key at boot) and that the board's state is in real
 hardware.
 
 ### 6.1 First start: "Connect your Quazar", the PIN, "Create wallet"
@@ -458,7 +460,7 @@ Open http://localhost:5173.
   Quazar; there's no software-wallet or import option. It checks for the device every 3
   seconds.
 - **Device found.** It shows *Create your wallet* with the device's **Account 1** address and
-  its signatures left. Click **Create wallet**: if Account 1 isn't on chain yet, the devnet
+  its balance. Click **Create wallet**: if Account 1 isn't on chain yet, the devnet
   faucet pays to deploy it.
 
 Inside:
@@ -476,7 +478,7 @@ Inside:
 ### 6.2 The home panel
 
 The black panel copies the device's own screen language. It shows the balance in
-seven-segment digits, the **signatures left** on the current key and **Key N of 4**. Use
+seven-segment digits, like the device's home screen. Use
 **Get 1 devnet ETH** to fund an account from the faucet.
 
 ### 6.3 Send ETH: what happens, step by step
@@ -488,7 +490,7 @@ seven-segment digits, the **signatures left** on the current key and **Key N of 
      with a 280k gas limit, where the account checks the signature;
    - frame 1, **SENDER**, the transfer itself, executed as the account. Its gas is
      estimated, with a separate EIP-8037 *state gas* allowance for any new storage.
-   - one **ARBITRARY** signature slot of 6,512 bytes for the C12 signature.
+   - one **ARBITRARY** signature slot of 7,740 bytes for the leanSPHINCS signature.
 2. **The sig-hash preimage** goes to the device: the transaction RLP-encoded, with the
    empty signature slot replaced by its length. The wallet sends the preimage, not a hash.
 3. **The device decodes the preimage itself** (`frametx.rs`, an RLP decoder). It finds the
@@ -507,21 +509,22 @@ seven-segment digits, the **signatures left** on the current key and **Key N of 
    *1.5 USDC\** and notes that the name and decimals come from the app. The token's address
    is always on the screen too.
 5. **You approve** (on-screen button, arrow key, or PROG), **then enter the PIN** on the
-   device: 8 presses. A wrong PIN signs nothing and uses one of 5 tries. While the chip
-   signs, the screen shows **SIGNING** with a progress bar that follows the Keccak work.
+   device: 8 presses. A wrong PIN signs nothing and uses one of 5 tries. **The chip starts
+   signing as soon as the request arrives**, behind the approval and PIN screens, so the time
+   you spend reading and pressing is signing time too. Nothing leaves the device before
+   Approve and the right PIN; a reject, a timeout or a wrong PIN stops the work at once. If
+   it isn't done by then, the screen shows **SIGNING** with a bar that continues from the
+   work already done.
 6. **Signing:**
-   - **Counter first.** The key's **one-way counter** goes up by one before any signature
-     exists. A crash can waste a slot, but can never reuse one.
-   - **C12 signature.** It is made over the sig hash. On the board the Keccak work is split
-     between the combohash engine and the CPU.
-   - **Verify-gas guard.** If verifying this signature would need more than 1,550 Keccak
-     calls (about 284k gas), the signer throws it away and signs again with the next counter
-     value. Every signature it releases fits the 300k verify budget.
-7. **Back on the laptop.** The wallet puts the 6,512-byte signature into its slot and
+   - **leanSPHINCS signature.** It is made over the sig hash, twice, and the two compared. On
+     the board the Keccak work is split between the combohash engine and the CPU.
+   - **Constant verify cost.** Every signature verifies in the same 515 permutations, so
+     every one fits the 300k verify budget.
+7. **Back on the laptop.** The wallet puts the 7,740-byte signature into its slot and
    broadcasts the transaction.
 8. **On chain**, the account's VERIFY frame reads its stored public key and copies the
-   signature (`SIGDATACOPY`). It asks the C12Verifier to check it against the transaction's
-   sig hash (`TXPARAM`), then calls `APPROVE`. About 200–218k gas. The SENDER frame then moves
+   signature (`SIGDATACOPY`). It asks the LeanSphincsVerifier to check it against the transaction's
+   sig hash (`TXPARAM`), then calls `APPROVE`. About 137k gas. The SENDER frame then moves
    the ETH.
 9. **Activity** lists the transaction, how long the device took to sign, and the block.
 
@@ -532,24 +535,21 @@ A **Reject** (or the 60 s timeout) signs nothing and moves no counter. The walle
 
 Click the account name at the top of the panel, then **Add account**. Each account index
 (0–7) gets its own keys from the same seed (HMAC-SHA512 with the account index and key
-generation), its own address and its own signature counters. The device always shows
+generation) and its own address. The device always shows
 **From: Account N**, so you can check which one signs.
 
 ### 6.5 Signing keys and key switching
 
-**Why.** A C12 key is good for 8,192 signatures on the device. Each account has **4 keys**
-(generations), so up to 32,768 signatures per account, with the same address throughout.
+**Why.** leanSPHINCS keys never run out, so switching is optional: use it to retire a key
+(for example after a device was out of your hands). Each account has **4 keys**
+(generations), all with the same address.
 
-- **Warning.** From 75% used, the panel shows a warning with **Switch to key N on device**.
-  **Settings → Signing key** shows usage and lets you switch any time.
+- **Where.** **Settings → Signing key** shows the key in use and switches to the next one.
 - **What switching does.** It signs a transaction (with the current key) that calls
   `rotateKey(pkSeed, pkRoot)` on the account itself. The account then accepts the next
   key; the address and funds stay.
 - **Device check.** The device signs a switch only if the new key is **this account's own
   next key on this device**. A compromised laptop can't move your account onto its own key.
-- **Reserve.** The last **16 signatures** of every key only sign the switch (or, on the
-  last key, plain ETH transfers out). A key that used all 8,192 couldn't sign anything,
-  and the account's funds would be stuck for good.
 - **How the wallet knows the current key.** It reads the account's on-chain public key and
   matches it against the device's keys.
 
@@ -587,7 +587,9 @@ hash fixes the nonce, calls, fees and the pay frame.
 **Multisig** → **Create a multisig**: list the other owners and how many approvals are
 needed. Your account is added as the first owner. Creating, proposing (which counts as your
 approval), approving and executing are each a transaction your device signs. Other owners
-can be other Quazar accounts or any Ethereum address.
+can be other Quazar accounts or any Ethereum address. Every owner account finds the
+multisig by itself (the wallet reads the factory's `MultisigCreated` events), so its
+proposals show up in the other accounts too, without adding the address by hand.
 
 ### 6.8 PIN, recovery words, passphrase, erase
 
@@ -620,10 +622,8 @@ the screen, so the laptop sees it too, and the device says so on those screens.
   of accounts (a "hidden wallet"). The passphrase is entered character by character with the
   same search over the printable ASCII characters (7 answers each, *DONE* first), isn't
   stored, and lasts until the device restarts. The home screen says *Wallet: Passphrase*.
-  Both wallets share the device's per-key signature counters.
 - **Erase device.** Two confirmations (*KEEP* is the safe side), then the seed and PIN are
-  deleted and a new seed comes from the TRNG; the wallet then asks you to set a new PIN. The signature counters
-  stay: they only go up.
+  deleted and a new seed comes from the TRNG; the wallet then asks you to set a new PIN.
 
 ---
 
@@ -642,7 +642,7 @@ and select `companion/apps/extension/dist`.
 - **Read-only calls** (balances, `eth_call`, ...) go straight to the devnet.
 - **Connecting, sending and signing** each open a Quazar approval window. You confirm there,
   then on the device.
-- **`personal_sign` and EIP-712** produce a C12 signature over
+- **`personal_sign` and EIP-712** produce a leanSPHINCS signature over
   `keccak256(0x19 0x51 ‖ chainId ‖ account ‖ hash)`. Sites check it with **ERC-1271**
   (`isValidSignature` on your account), which recomputes the same digest.
 - **Switching accounts** in the popup tells connected sites (`accountsChanged`).
@@ -652,9 +652,9 @@ and select `companion/apps/extension/dist`.
 ## 8. Testing
 
 ```bash
-make test       # unit tests, no devnet: C12 signer, firmware, contracts, companion core
+make test       # unit tests, no devnet: leanSPHINCS signer, firmware, contracts, companion core
 make test-emu   # the whole wallet end to end on a fresh emulator (needs the devnet)
-make e2e        # contracts end to end with software C12 keys (needs the devnet)
+make e2e        # contracts end to end with software leanSPHINCS keys (needs the devnet)
 make screens    # every device screen as a PNG in screens/, no device needed
 make bio-test   # board: the BIO display and button engines against two BIO test cores
 ```
@@ -662,8 +662,8 @@ make bio-test   # board: the BIO display and button engines against two BIO test
 What each one covers:
 
 - **`make test`:**
-  - the C12 signer against reference test vectors;
-  - firmware logic: screens, the transaction decoder, the key-switch and reserve rules;
+  - the leanSPHINCS signer against the EthLib test vectors;
+  - firmware logic: screens, the transaction decoder, the key-switch rules;
   - the Foundry contract tests;
   - the companion's frame-tx encoding.
 - **`make test-emu`** starts its own emulator (with a throwaway seed) and a bridge without a
@@ -685,7 +685,7 @@ What each one covers:
   It refuses to run if the bridge is talking to a real board, so it can never approve
   anything on your hardware.
 - **`make e2e`** deploys fresh contracts and checks frame txs, rejection of tampered
-  signatures, key switching and ERC-1271, using software C12 keys.
+  signatures, key switching and ERC-1271, using software leanSPHINCS keys.
 
 ---
 
@@ -706,10 +706,10 @@ What each one covers:
 - **Signatures can't be repurposed.** Transaction, message and test signatures are
   domain-separated. A test signature is never valid on chain, and messages are bound to one
   account on one chain.
-- **Key reuse can't happen.** The one-way counters stop a key being used past its budget or
-  rolled back.
+- **No signing state to roll back.** leanSPHINCS is stateless: there is no counter that a
+  reflash or a restore could reset into reusing a key.
 - **Key switches are checked.** The device switches an account only to its own next key
-  (any other `rotateKey` call is refused), and keeps a reserve so a key never locks its funds.
+  (any other `rotateKey` call is refused).
 - **Sponsor approvals are scoped.** Each covers one transaction, can only be signed through
   the screen that shows what it pays for, and is honoured only for a sender that is itself
   a QuazarAccount.
@@ -742,7 +742,7 @@ A security review (2026-11-13) found and fixed four holes in these rules:
   that reads its storage, including the wrapped seed (which the keystore unwraps for any
   developer-signed app). [Section 10](#10-verify-your-device) explains why, and what it
   would take to leave it.
-- **Unaudited.** C12 and its verifier are research code and not a NIST parameter set.
+- **Unaudited.** leanSPHINCS is a proposal whose specification is still being proven; this signer and its verifier are research code.
 
 ---
 
@@ -796,9 +796,9 @@ Quazar is always in developer mode, and boot1 refuses to `lockdown` (disable dev
 mode) while its own signature is the developer key. Leaving developer mode needs a Quazar
 release signed by Baochip, or a chip batch with Quazar's own key in boot0.
 
-That's fine for the devnet, and the device says so instead of hiding it: amber *Developer
-mode: seed not safe* on the home screen, a notice on the companion's home panel, and the
-details under **Settings → Device check**.
+That's fine for the devnet, and the wallet says so instead of hiding it: a notice on the
+companion's home panel and the details under **Settings → Device check** (the device's
+`make security` report says the same).
 
 ### 10.3 Check the layers
 
@@ -869,11 +869,12 @@ That only happens if the chip's lifecycle changes, not on reflashing Quazar.
 
 Hash-based signatures have a known weak spot: a glitch (a voltage or clock fault) during
 signing can produce a faulty signature, and faulty signatures can leak key material. The
-C12 signer signs each message twice and compares, then verifies the signature with the
-same engine. The firmware adds an independent check: it derives keys on the CPU, and
+signer signs each message twice and compares (a glitch off the signing path can give a
+signature that verifies yet makes a one-time key sign twice), then verifies the signature
+with the same engine. The firmware adds an independent check: it derives keys on the CPU, and
 before releasing a signature verifies it again with the **CPU's software Keccak**. A
 hash engine that is faulty or tampered with in a consistent way would pass its own checks,
-but not this one. The cost is one verification on the CPU (about 1,000 Keccak calls). On a
+but not this one. The cost is one verification on the CPU (515 Keccak permutations). On a
 failure the signature is wiped and the screen shows **FAULT: Signature withheld**.
 
 ### 10.6 Hardening switches (irreversible)
@@ -915,7 +916,6 @@ Neither leaves developer mode ([10.2](#102-developer-mode-and-why-every-quazar-b
 | A send fails with *prefix gas budget ... exceeds MAX_VERIFY_GAS* | the devnet was started without the 300k budget: `make devnet` |
 | Addresses look wrong after `make devnet` | a fresh chain has new contract addresses; restart `make web` so it reloads `devnet.json` (if you saved Settings in the app, they override it: re-save them) |
 | *No decision on the device within 60 s* | the approval timed out; nothing was signed |
-| *Only N signatures left ... kept for switching* | the key is in its reserve: Settings → Signing key → Switch |
 
 ---
 
@@ -938,9 +938,8 @@ progress, and the client polls `RESULT` (0x20) until the job finishes.
 | Code | Command | What |
 |---|---|---|
 | 0x01 | GET_VERSION | firmware version |
-| 0x02 | GET_PUBLIC_KEY | C12 public key of (account, generation) |
-| 0x04 | GET_STATUS | used / remaining signatures, switch recommended |
-| 0x05 | GET_INFO | seed source, counters, budget, engines, approval UI |
+| 0x02 | GET_PUBLIC_KEY | leanSPHINCS public key of (account, generation) |
+| 0x05 | GET_INFO | seed source, state storage, scheme, engines, approval UI |
 | 0x03 | SIGN_TEST | benchmarks: signs a test digest of a host value, never valid on chain |
 | 0x06 | SIGN_TX | decode + show + sign a frame transaction (one call per transaction; optional token symbol / decimals hints) |
 | 0x07 | SIGN_MESSAGE | personal_sign / EIP-712 for ERC-1271 |
@@ -952,6 +951,7 @@ progress, and the client polls `RESULT` (0x20) until the job finishes.
 | 0x0D | PASSPHRASE | passphrase entered on the device selects that wallet until restart |
 | 0x0E | SET_PIN | choose the signing PIN on the device, or change it (current PIN first) |
 | 0x0F | RESET_PIN | forgot it: this wallet's 24 words on the device, then a new PIN |
+| 0x13 | SET_HOME | balance and address for the home screen; the device checks the address against its key |
 
 Every SIGN_* asks for the PIN on the device after Approve: NO_PIN (13) before one is set,
 PIN_LOCKED (14) after 5 wrong in a row.
@@ -960,11 +960,12 @@ PIN_LOCKED (14) after 5 wrong in a row.
 
 | Path | What |
 |---|---|
-| `crates/c12` | SPHINCS- C12 signer + verifier (`no_std`, pluggable Keccak permutation) |
-| `crates/signer` | seed → keys, signature budget, digests, verify-gas guard |
+| `crates/lean-sphincs` | leanSPHINCS signer + verifier (`no_std` + `alloc`, pluggable Keccak permutation) |
+| `crates/c12` | the Keccak sponge and `Permutation` trait (and the earlier SPHINCS- C12 scheme) |
+| `crates/signer` | seed → keys, digests, fault checks (stateless: no counters) |
 | `firmware/dabao-app-quazar` | the Xous app: protocol, transaction decoder, screens, hardware Keccak, key policy, PROG |
 | `firmware/bio` | C programs for the BIO cores: display engine, button engine, Keccak, and the self-test's capture and drive cores |
-| `contracts/` | C12Verifier, QuazarAccount (Yul), factories, multisig |
+| `contracts/` | LeanSphincsVerifier, QuazarAccount (Yul), factories, multisig |
 | `companion/` | wallet core library, website, Chrome extension |
 | `tools/` | bridge + device window, device client, deploy, flash, boot1 audit and hardening, test scripts |
 | `devnet/`, `xous-core/` | submodules (sections 1 and 3.1) |

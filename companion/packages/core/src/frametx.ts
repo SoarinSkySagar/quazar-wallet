@@ -8,7 +8,8 @@ import { keccak256, toRlp, type Address, type Hex } from "viem";
 
 export const MODE = { DEFAULT: 0, VERIFY: 1, SENDER: 2 } as const;
 export const SCHEME = { ARBITRARY: 0, SECP256K1: 1, P256: 2 } as const;
-export const C12_SIG_LEN = 6512;
+/** A leanSPHINCS signature. */
+export const SIG_LEN = 7740;
 
 export interface Frame {
   mode: number;
@@ -27,7 +28,7 @@ export interface FrameTx {
   frames: Frame[];
   maxFee: bigint;
   maxPriority: bigint;
-  /** C12 (ARBITRARY) signature entries: 1, or 2 with a gas sponsor (sender = 0, sponsor = 1). */
+  /** leanSPHINCS (ARBITRARY) signature entries: 1, or 2 with a gas sponsor (sender = 0, sponsor = 1). */
   sigCount?: number;
 }
 
@@ -61,21 +62,21 @@ function encode(tx: FrameTx, signatures: (Hex | number)[]): Hex {
   return `0x06${body.slice(2)}`;
 }
 
-/** The bytes the sig hash covers (C12 signature elided to its length): what the device
+/** The bytes the sig hash covers (leanSPHINCS signature elided to its length): what the device
  *  hashes and decodes itself. */
 export function sigHashPreimage(tx: FrameTx): Hex {
-  return encode(tx, Array(tx.sigCount ?? 1).fill(C12_SIG_LEN));
+  return encode(tx, Array(tx.sigCount ?? 1).fill(SIG_LEN));
 }
 
 export function sigHash(tx: FrameTx): Hex {
   return keccak256(sigHashPreimage(tx));
 }
 
-/** Signed transaction, ready for eth_sendRawTransaction: one C12 signature, or the sender's
+/** Signed transaction, ready for eth_sendRawTransaction: one leanSPHINCS signature, or the sender's
  *  and the sponsor's for a sponsored tx. */
 export function encodeSigned(tx: FrameTx, signature: Hex | Hex[]): Hex {
   const sigs = Array.isArray(signature) ? signature : [signature];
   if (sigs.length !== (tx.sigCount ?? 1)) throw new Error(`expected ${tx.sigCount ?? 1} signatures`);
-  for (const s of sigs) if ((s.length - 2) / 2 !== C12_SIG_LEN) throw new Error("C12 signature must be 6,512 bytes");
+  for (const s of sigs) if ((s.length - 2) / 2 !== SIG_LEN) throw new Error("leanSPHINCS signature must be 7,740 bytes");
   return encode(tx, sigs);
 }

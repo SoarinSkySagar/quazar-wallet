@@ -11,7 +11,8 @@ export interface QuazarConfig {
   /** quazar_display.py HTTP API */
   bridgeUrl: string;
   contracts: {
-    c12Verifier: Address;
+    /** the shared LeanSphincsVerifier */
+    verifier: Address;
     accountFactory: Address;
     multisigFactory: Address;
   };
@@ -28,7 +29,7 @@ export const DEFAULT_CONFIG: QuazarConfig = {
   explorerUrl: devnet.explorerUrl,
   bridgeUrl: "http://127.0.0.1:7630",
   contracts: {
-    c12Verifier: devnet.contracts.c12Verifier as Address,
+    verifier: (devnet.contracts as { verifier?: string }).verifier as Address,
     accountFactory: devnet.contracts.accountFactory as Address,
     multisigFactory: devnet.contracts.multisigFactory as Address,
   },

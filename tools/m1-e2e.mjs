@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-// M1 end-to-end on the Hegota devnet: deploy C12Verifier + QuazarFactory, create a
-// QuazarAccount for a C12 key, and send C12-signed EIP-8141 frame transactions.
+// M1 end-to-end on the Hegota devnet: deploy LeanSphincsVerifier + QuazarFactory, create a
+// QuazarAccount for a leanSPHINCS key, and send leanSPHINCS-signed EIP-8141 frame transactions.
 //
 //   (cd ../pq-wallet && EL_EXTRA_PARAMS="--mempool.max-verify-gas=300000" ./devnet.sh up)
-//   (cd contracts && forge build) && cargo build --release -p quazar-c12-cli
+//   (cd contracts && forge build) && cargo build --release -p quazar-lean-cli
 //   node tools/m1-e2e.mjs --rpc http://127.0.0.1:<el-rpc-port> [--txs 6]
 //
 // Checks: transfer from the account; VERIFY frame gas; tampered / wrong-key signatures
@@ -29,7 +29,7 @@ const DEPLOYER_KEY = process.env.DEPLOYER_KEY || "0xbcdf20249abf0ed6d944c0288fad
 const VERIFY_GAS = BigInt(args["verify-gas"] || 280_000);
 const TXS = Number(args.txs || 6);
 const ALICE = "0x000000000000000000000000000000000000a11c";
-const CLI = join(ROOT, "target/release/quazar-c12");
+const CLI = join(ROOT, "target/release/quazar-lean");
 
 const sh = (cmd, a) => execFileSync(cmd, a, { encoding: "utf8" }).trim();
 const cast = (...a) => sh("cast", a);
@@ -49,7 +49,7 @@ const send = (to, sig, ...a) => {
 };
 
 // ---------------- deploy ----------------
-const verifier = deploy(artifact("C12.sol/C12Verifier.json"));
+const verifier = deploy(artifact("LeanSphincs.sol/LeanSphincsVerifier.json"));
 const accountInit = artifact("QuazarAccount.yul/QuazarAccount.json");
 const factoryArgs = cast("abi-encode", "constructor(address,bytes)", verifier, accountInit).slice(2);
 const factory = deploy(artifact("QuazarFactory.sol/QuazarFactory.json") + factoryArgs);
@@ -74,7 +74,6 @@ await nextBlock();
 
 // ---------------- frame txs ----------------
 const chainId = BigInt(await rpc(RPC, "eth_chainId"));
-let counter = 0;
 
 async function buildTx(master, body, { tamper = false } = {}) {
   const nonce = BigInt(await rpc(RPC, "eth_getTransactionCount", [account, "latest"]));
@@ -83,9 +82,9 @@ async function buildTx(master, body, { tamper = false } = {}) {
   const frames = [{ mode: MODE.VERIFY, flags: 3, target: null, gas: VERIFY_GAS, stateGas: 0n, value: 0n, data: "0x" }, ...body];
   const totalGas = frames.reduce((n, f) => n + f.gas + (f.stateGas ?? 0n), 0n) + 600_000n; // intrinsic + calldata floor
   const tx = { chainId, nonceKeys: [], nonceSeq: nonce, sender: account, frames, maxFee: totalGas * (baseFee * 2n + maxPriority), maxPriority };
-  const placeholder = [{ scheme: SCHEME.ARBITRARY, signer: null, signature: new Uint8Array(6512) }];
+  const placeholder = [{ scheme: SCHEME.ARBITRARY, signer: null, signature: new Uint8Array(7740) }];
   const h = hex(sigHash(tx, placeholder));
-  const s = c12("sign", master, h, String(counter++));
+  const s = c12("sign", master, h);
   const sig = bytes(s.sig);
   if (tamper) sig[1000] ^= 1;
   return { raw: hex(encode(tx, [{ scheme: SCHEME.ARBITRARY, signer: null, signature: sig }])), sigHash: h, verifyHashes: s.verifyHashes };
@@ -129,7 +128,7 @@ async function expectRejected(label, t) {
 const transfer = [{ mode: MODE.SENDER, flags: 0, target: ALICE, gas: 50_000n, stateGas: 600_000n, value: 10n ** 15n, data: "0x" }];
 const verifyGas = [];
 
-console.log(`\n1. ${TXS} C12-signed transfers (VERIFY limit ${VERIFY_GAS})`);
+console.log(`\n1. ${TXS} leanSPHINCS-signed transfers (VERIFY limit ${VERIFY_GAS})`);
 for (let i = 0; i < TXS; i++) {
   const t = await buildTx(master0, transfer);
   const r = await submit(t);

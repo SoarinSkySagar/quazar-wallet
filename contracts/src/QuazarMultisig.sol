@@ -2,9 +2,9 @@
 pragma solidity ^0.8.28;
 
 /// @title QuazarMultisig: M-of-N wallet with on-chain approvals
-/// @notice Owners are addresses: a QuazarAccount (post-quantum, C12-signed frame txs), an EOA
+/// @notice Owners are addresses: a QuazarAccount (post-quantum, leanSPHINCS-signed frame txs), an EOA
 ///         or another contract. Every action is an on-chain call from an owner, so a Quazar
-///         owner approves with one C12-verified frame transaction (fits the 300k verify cap);
+///         owner approves with one leanSPHINCS-verified frame transaction (fits the 300k verify cap);
 ///         no signature aggregation is needed.
 ///
 ///         Flow: an owner `propose`s (to, value, data) — counting as their approval — other
