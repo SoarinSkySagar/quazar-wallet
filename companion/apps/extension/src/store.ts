@@ -8,6 +8,10 @@ export const chromeStore: Store = {
   async set(key, value) {
     await chrome.storage.local.set({ [key]: value });
   },
+  async clear(keep) {
+    const all = await chrome.storage.local.get(null);
+    await chrome.storage.local.remove(Object.keys(all).filter((k) => !keep.includes(k)));
+  },
 };
 
 export async function connectedSites(): Promise<string[]> {

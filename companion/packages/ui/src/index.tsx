@@ -30,6 +30,8 @@ export { CSS };
 export interface Store {
   get<T>(key: string): Promise<T | undefined>;
   set<T>(key: string, value: T): Promise<void>;
+  /** Remove everything this app saved except the `keep` keys (reset the app). */
+  clear?(keep: string[]): Promise<void>;
 }
 
 export const localStore: Store = {
@@ -39,6 +41,11 @@ export const localStore: Store = {
   },
   async set(key, value) {
     localStorage.setItem(`quazar:${key}`, JSON.stringify(value));
+  },
+  async clear(keep) {
+    for (const k of Object.keys(localStorage)) {
+      if (k.startsWith("quazar:") && !keep.includes(k.slice(7))) localStorage.removeItem(k);
+    }
   },
 };
 
@@ -167,8 +174,29 @@ const lcdUnits = (v: bigint, decimals: number) => {
 
 type Status = { kind: "info" | "ok" | "err"; text: string } | null;
 
+/** Which stage of a signing the progress text of the wallet core is in. */
+function signStage(s: Status): "wait" | "done" | null {
+  if (!s || s.kind !== "info") return null;
+  if (/^Approve .*on the Quazar device/i.test(s.text)) return "wait";
+  if (/^(Signed on the device|Broadcasting|Sent 0x|Sending their)/i.test(s.text)) return "done";
+  return null;
+}
+
+/** Full-screen progress while the device signs: "please sign" first, then a spinner once it is signed. */
+function SigningScreen({ stage, text }: { stage: "wait" | "done"; text: string }) {
+  return (
+    <div className="qz-signing" role="status" aria-live="polite">
+      <div className="qz-spinner" aria-hidden="true" />
+      <div className="qz-signing-title">{stage === "wait" ? "Waiting for signing" : "Signed on the device"}</div>
+      <div className="qz-signing-text">{stage === "wait" ? "Please sign on the device." : text}</div>
+    </div>
+  );
+}
+
 function StatusLine({ s }: { s: Status }) {
   if (!s) return null;
+  const stage = signStage(s);
+  if (stage) return <SigningScreen stage={stage} text={s.text} />;
   return (
     <div className={`qz-status ${s.kind}`} role={s.kind === "err" ? "alert" : "status"}>
       {s.text}
@@ -523,9 +551,35 @@ function DeviceCheck({ sec, error, deviceUp }: { sec?: DeviceSecurity; error?: s
 
 // ------------------------------------------------------------ recovery (on the device)
 
-function RecoverySection({ wallet, refresh, onWalletChanged }: { wallet: QuazarWallet; refresh: () => void; onWalletChanged: () => void }) {
+/** A list of things to do: one tappable row each, no descriptions. */
+function Menu({ items }: { items: { label: string; onClick: () => void; disabled?: boolean; danger?: boolean }[] }) {
+  return (
+    <div className="qz-menu" role="list">
+      {items.map((it) => (
+        <button key={it.label} role="listitem" className={`qz-menu-row ${it.danger ? "danger" : ""}`} disabled={it.disabled} onClick={it.onClick}>
+          <span>{it.label}</span>
+          <span aria-hidden>›</span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function RecoverySection({
+  wallet,
+  generation,
+  refresh,
+  onWalletChanged,
+  onEraseAll,
+}: {
+  wallet: QuazarWallet;
+  generation: number;
+  refresh: () => void;
+  onWalletChanged: () => void;
+  onEraseAll: () => Promise<void>;
+}) {
   const { status, busy, run } = useTask();
-  const flow = (label: string, f: () => Promise<string>, changes: boolean) =>
+  const flow = (label: string, f: () => Promise<string>, changes = false) =>
     run(async (p) => {
       p(`${label}: follow the device's screen (left button = 0 / back, right = 1 / next)`);
       const done = await f();
@@ -536,54 +590,41 @@ function RecoverySection({ wallet, refresh, onWalletChanged }: { wallet: QuazarW
   return (
     <section className="qz-section">
       <h1 className="qz-h1">Recovery</h1>
-      <p className="qz-lede">
-        These happen on the Quazar itself: the PIN, the words and the passphrase are shown and entered on the device with its two
-        buttons, never typed here. On a development build the device window on this computer draws that screen, so this computer
-        sees them too.
-      </p>
-      <div className="qz-stack">
-        <div className="qz-row">
-          <button className="qz-btn ghost" disabled={busy} onClick={() => flow("Change PIN", async () => (await wallet.deviceSetPin(), "PIN changed"), false)}>
-            Change PIN
-          </button>
-          <span className="qz-small qz-muted">The current PIN, then the new one twice.</span>
-        </div>
-        <div className="qz-row">
-          <button className="qz-btn ghost" disabled={busy} onClick={() => flow("Forgot PIN", async () => (await wallet.deviceResetPin(), "New PIN set"), false)}>
-            Forgot PIN
-          </button>
-          <span className="qz-small qz-muted">Enter your 24 recovery words on the device, then a new PIN. Also unlocks signing.</span>
-        </div>
-        <div className="qz-row">
-          <button className="qz-btn" disabled={busy} onClick={() => flow("Recovery words", async () => (await wallet.deviceShowPhrase(), "Back up done on the device"), false)}>
-            Show recovery words
-          </button>
-          <span className="qz-small qz-muted">After the PIN, 24 words, 6 per page. Write them on paper.</span>
-        </div>
-        <div className="qz-row">
-          <button
-            className="qz-btn ghost"
-            disabled={busy}
-            onClick={() => flow("Passphrase", async () => ((await wallet.devicePassphrase()) ? "Passphrase wallet in use" : "Standard wallet in use"), true)}
-          >
-            Use a passphrase
-          </button>
-          <span className="qz-small qz-muted">Another wallet from the same words. Until the device restarts.</span>
-        </div>
-        <div className="qz-row">
-          <button className="qz-btn ghost" disabled={busy} onClick={() => flow("Restore", async () => (await wallet.deviceRestore(), "Wallet restored"), true)}>
-            Restore from 24 words
-          </button>
-          <span className="qz-small qz-muted">Replaces this device's wallet. Each word takes 12 presses.</span>
-        </div>
-        <div className="qz-row">
-          <button className="qz-btn ghost" disabled={busy} onClick={() => flow("Erase", async () => (await wallet.deviceWipe(), "Erased: a new wallet and PIN were made"), true)}>
-            Erase device
-          </button>
-          <span className="qz-small qz-muted">Deletes the seed and PIN, after two confirmations on the device. Then set a new PIN.</span>
-        </div>
-        <StatusLine s={status} />
-      </div>
+      <Menu
+        items={[
+          { label: "Change PIN", disabled: busy, onClick: () => flow("Change PIN", async () => (await wallet.deviceSetPin(), "PIN changed")) },
+          { label: "Forgot PIN", disabled: busy, onClick: () => flow("Forgot PIN", async () => (await wallet.deviceResetPin(), "New PIN set")) },
+          {
+            label: "View recovery words",
+            disabled: busy,
+            onClick: () => flow("Recovery words", async () => (await wallet.deviceShowPhrase(), "Shown on the device")),
+          },
+          {
+            label: `View private key (${accountName(wallet.account)})`,
+            disabled: busy,
+            onClick: () => flow("Private key", async () => (await wallet.deviceShowKey(generation), "Shown on the device")),
+          },
+          {
+            label: "Erase device",
+            danger: true,
+            disabled: busy,
+            onClick: () => flow("Erase", async () => (await wallet.deviceWipe(), "Erased. Set the device up again"), true),
+          },
+          {
+            label: "Erase everything",
+            danger: true,
+            disabled: busy,
+            onClick: () =>
+              run(async (p) => {
+                p("Erase everything: confirm twice on the device (left = keep, right = erase)...");
+                await wallet.deviceWipe();
+                await onEraseAll();
+                return "Erased the device and reset this app";
+              }),
+          },
+        ]}
+      />
+      <StatusLine s={status} />
     </section>
   );
 }
@@ -650,9 +691,6 @@ function DevicePanel({
         {acct.device ? (
           <div className="qz-lcd-foot">
             <span>leanSPHINCS signatures</span>
-            <span>
-              Key {acct.device.generation + 1} of {MAX_GENERATIONS}
-            </span>
           </div>
         ) : (
           <div className="qz-lcd-foot">
@@ -1661,7 +1699,7 @@ function Settings({ cfg, onSave, extra }: { cfg: QuazarConfig; onSave: (c: Quaza
   return (
     <>
       <section className="qz-section">
-        <h1 className="qz-h1">Settings</h1>
+        <h1 className="qz-h1">Network and device</h1>
         <p className="qz-lede">Where the wallet finds the devnet and the Quazar device.</p>
         <div className="qz-stack">
           <h2 className="qz-h2">Device</h2>
@@ -1696,7 +1734,7 @@ function Settings({ cfg, onSave, extra }: { cfg: QuazarConfig; onSave: (c: Quaza
 
 // ------------------------------------------------------------ first launch: connect a Quazar
 
-type Gate = "checking" | "no-device" | "pin" | "new" | "ready";
+type Gate = "checking" | "no-device" | "setup" | "pin" | "new" | "ready";
 
 function Onboarding({
   gate,
@@ -1728,7 +1766,7 @@ function Onboarding({
       .then(([st]) => setPreview({ address: st.address, deployed: st.deployed, balance: st.balance }))
       .catch(() => setPreview(null));
   }, [gate, cfg]);
-  const found = gate === "new";
+  const found = gate === "new" || gate === "setup" || gate === "pin";
   return (
     <div className={`qz ${popup ? "qz-popup" : "qz-web"}`}>
       <style>{CSS}</style>
@@ -1742,12 +1780,12 @@ function Onboarding({
         <div className="qz-lcd qz-welcome-lcd" aria-hidden>
           <div className="qz-lcd-label">
             <span>
-              {found
-                ? "Quazar found"
-                : gate === "checking"
-                  ? "Looking for a Quazar"
-                  : gate === "pin"
-                    ? "Quazar found"
+              {gate === "setup"
+                ? "New Quazar found"
+                : found
+                  ? "Quazar found"
+                  : gate === "checking"
+                    ? "Looking for a Quazar"
                     : "Waiting for a Quazar"}
             </span>
             <span>{found && preview ? "Account 1" : ""}</span>
@@ -1757,7 +1795,52 @@ function Onboarding({
             {found && preview && <span className="qz-lcd-unit">ETH</span>}
           </div>
         </div>
-        {gate === "pin" ? (
+        {gate === "setup" ? (
+          <>
+            <h1 className="qz-h1">Set up your Quazar</h1>
+            <p className="qz-lede">
+              This Quazar has no wallet yet. Your recovery words and keys are made, shown and kept on the device itself; this app only
+              ever sees public keys and addresses. Choose how to start:
+            </p>
+            <div className="qz-stack">
+              <div className="qz-row">
+                <button
+                  className="qz-btn"
+                  disabled={busy}
+                  onClick={() =>
+                    run(async (p) => {
+                      p("Look at the Quazar: it shows your 24 recovery words, 6 per page. Write them on paper.");
+                      await new QuazarWallet(cfg, 0).deviceNewWallet();
+                      onRetry();
+                      return "Wallet created on the device";
+                    })
+                  }
+                >
+                  Create a new wallet
+                </button>
+                <span className="qz-small qz-muted">The device makes the wallet and shows the 24 words on its own screen.</span>
+              </div>
+              <div className="qz-row">
+                <button
+                  className="qz-btn ghost"
+                  disabled={busy}
+                  onClick={() =>
+                    run(async (p) => {
+                      p("Enter your 24 recovery words on the Quazar with its two buttons (about 12 presses a word)...");
+                      await new QuazarWallet(cfg, 0).deviceRestore();
+                      onRetry();
+                      return "Wallet restored on the device";
+                    })
+                  }
+                >
+                  Restore from recovery words
+                </button>
+                <span className="qz-small qz-muted">You type nothing here: the words go in on the device.</span>
+              </div>
+              <StatusLine s={status} />
+            </div>
+          </>
+        ) : gate === "pin" ? (
           <>
             <h1 className="qz-h1">Set your signing PIN</h1>
             <p className="qz-lede">
@@ -1810,9 +1893,8 @@ function Onboarding({
           <>
             <h1 className="qz-h1">Create your wallet</h1>
             <p className="qz-lede">
-              Your Quazar made its recovery phrase on first start, from the chip's random number generator. It never leaves the chip,
-              and nothing is typed here: back up its 24 words on the device's own screen (Settings, Recovery). Every account and key
-              comes from that phrase.
+              Your recovery words stay on the Quazar: they never reach this app. You can view them again in Settings, Recovery, after
+              your PIN, on the device's own screen. Every account and key comes from them.
             </p>
             {preview && (
               <dl className="qz-kv" style={{ margin: 0 }}>
@@ -1888,6 +1970,8 @@ export function WalletApp({
   });
   // the home screen (balance, Send / Receive / Sponsor, then these tabs) or one of the three flows
   const [flow, setFlow] = useState<View | null>(incoming ? "sponsor" : null);
+  // which group of Settings is open (null: the list of groups)
+  const [group, setGroup] = useState<"key" | "recovery" | "device" | "network" | "sites" | null>(null);
   const [tab, setTab] = useState<Tab>("tokens");
   // the asset Send opens with (set by the Send button on a token's row)
   const [sendAsset, setSendAsset] = useState<Address | "eth" | undefined>();
@@ -1917,6 +2001,18 @@ export function WalletApp({
     let live = true;
     (async () => {
       const w = new QuazarWallet(cfg, 0);
+      // a brand new or erased device has no wallet yet: create or restore one on the device first
+      let sec: Awaited<ReturnType<QuazarWallet["deviceSecurity"]>>;
+      try {
+        sec = await w.deviceSecurity();
+      } catch {
+        if (live) setGate("no-device");
+        return;
+      }
+      if (sec?.walletSet === false) {
+        if (live) setGate("setup");
+        return;
+      }
       try {
         await w.deviceKey();
       } catch {
@@ -1924,7 +2020,6 @@ export function WalletApp({
         return;
       }
       // no signing PIN yet (a new or erased device): setting one comes first
-      const sec = await w.deviceSecurity().catch(() => undefined);
       if (sec?.pinSet === false) {
         if (live) setGate("pin");
         return;
@@ -1948,6 +2043,15 @@ export function WalletApp({
   const balances = useTokenBalances(wallet, acct.address, tokenList.all, tick);
   const selToken = asset === "eth" ? undefined : tokenList.all.find((t) => t.address.toLowerCase() === asset.toLowerCase());
   const selBal = selToken ? balances[selToken.address.toLowerCase()] : undefined;
+  // the device's own home screen follows the asset picked here (ETH goes back to its default)
+  useEffect(() => {
+    if (!wallet || gate !== "ready" || !acct.address || !acct.device) return;
+    if (selToken && selBal === undefined) return; // wait for the balance
+    wallet
+      .deviceAsset(selToken ? { symbol: selToken.symbol, decimals: selToken.decimals, amount: selBal! } : null)
+      .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wallet, gate, acct.address, !!acct.device, selToken?.address, selBal, tick]);
   const lcd = selToken ? (selBal !== undefined ? lcdUnits(selBal, selToken.decimals) : "-.----") : acct.balance !== undefined ? lcdEth(acct.balance) : "-.----";
   // before the early returns below: hooks must run on every render
   const security = useSecurity(wallet, !!acct.device, tick);
@@ -1965,6 +2069,32 @@ export function WalletApp({
   }, [accounts, acct.address, selected, store, gate]);
   // every account the wallet creates is deployed at once (on the devnet the faucet pays), so
   // there is no deploy step to see: a new account appears as "Setting up", then it is ready
+  // first set-up only: Accounts 2 and 3 are made after the home page is up, one at a time, and
+  // each joins the account menu only once the device has made its key
+  const [seedMore, setSeedMore] = useState(false);
+  const seeding = useRef(false);
+  useEffect(() => {
+    if (!seedMore || gate !== "ready" || !cfg || !store || seeding.current) return;
+    seeding.current = true;
+    (async () => {
+      for (const index of [1, 2]) {
+        try {
+          const w = new QuazarWallet(cfg, index);
+          const address = await w.accountAddress(); // the device builds this account's key (about 20 s on the chip)
+          await w.deployAccount().catch(() => {}); // the devnet faucet pays; the key stays valid if this fails
+          const list = (await store.get<AccountEntry[]>("accounts")) ?? [];
+          if (!list.some((a) => a.index === index)) {
+            const next = [...list, { index, address }].sort((a, b) => a.index - b.index);
+            await store.set("accounts", next);
+            setAccounts((old) => (old ? { ...old, list: next } : old));
+          }
+        } catch {
+          break; // the device is busy or gone: "Add account" in the menu still makes them
+        }
+      }
+      setSeedMore(false);
+    })();
+  }, [seedMore, gate, cfg, store]);
   const deployTried = useRef(new Set<string>());
   const [setup, setSetup] = useState<Status>(null);
   useEffect(() => {
@@ -1995,6 +2125,7 @@ export function WalletApp({
         popup={mode === "popup"}
         onRetry={retry}
         onReady={() => {
+          if (gate === "new") setSeedMore(true);
           if (store) loadAccounts(store).then(setAccounts);
           setGate("ready");
           refresh();
@@ -2036,7 +2167,10 @@ export function WalletApp({
         <div className="qz-bar-right">
           <span className={`qz-led ${acct.address ? "on" : acct.error ? "off" : ""}`}>{cfg.chainName}</span>
           <span className={`qz-led ${deviceUp ? "on" : acct.address || acct.error ? "off" : ""}`}>{deviceUp ? "Device" : "No device"}</span>
-          <button className="qz-iconbtn" title="Settings" aria-label="Settings" aria-pressed={flow === "settings"} onClick={() => setFlow("settings")}>
+          <button className="qz-iconbtn" title="Settings" aria-label="Settings" aria-pressed={flow === "settings"} onClick={() => {
+              setGroup(null);
+              setFlow("settings");
+            }}>
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
               <circle cx="12" cy="12" r="3" />
               <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z" />
@@ -2049,11 +2183,15 @@ export function WalletApp({
         {flow ? (
           <>
             <div className="qz-flowbar">
-              <button className="qz-btn ghost small" onClick={() => setFlow(null)}>
+              <button className="qz-btn ghost small" onClick={() => (flow === "settings" && group ? setGroup(null) : setFlow(null))}>
                 ← Back
               </button>
               {flow === "settings" ? (
-                <span className="qz-flowbar-title">Settings</span>
+                <span className="qz-flowbar-title">
+                  {group
+                    ? `Settings · ${{ key: "Signing key", recovery: "Recovery", device: "Device check", network: "Network and device", sites: "Connected sites" }[group]}`
+                    : "Settings"}
+                </span>
               ) : (
                 <span className="qz-flowbar-bal qz-mono qz-small qz-muted">
                   {accountName(selected)} · {acct.balance !== undefined ? eth(acct.balance) : "-"} ETH
@@ -2076,31 +2214,50 @@ export function WalletApp({
               {flow === "receive" && <Receive key={selected} wallet={wallet} address={acct.address} name={accountName(selected)} chainName={cfg.chainName} refresh={refresh} />}
               {flow === "sponsor" && <Sponsor key={selected} wallet={wallet} store={store} me={acct.address} refresh={refresh} incoming={incoming} />}
               {flow === "multisig" && <Multisig key={selected} wallet={wallet} store={store} me={acct.address} refresh={refresh} />}
-              {flow === "settings" && (
-                <>
-                  <KeySection wallet={wallet} store={store} acct={acct} refresh={refresh} />
-                  <DeviceCheck sec={security.sec} error={security.error} deviceUp={deviceUp} />
-                  {deviceUp && (
-                    <RecoverySection
-                      wallet={wallet}
-                      refresh={refresh}
-                      onWalletChanged={() => {
-                        // another seed: the device store and accounts follow the new device key
-                        setGate("checking");
-                        retry();
-                      }}
-                    />
-                  )}
-                  <Settings
-                    cfg={cfg}
-                    extra={settingsExtra}
-                    onSave={async (c) => {
-                      await base.set("config", c);
-                      setCfg(c);
-                      refresh();
-                    }}
+              {flow === "settings" && !group && (
+                <section className="qz-section">
+                  <Menu
+                    items={[
+                      { label: "Signing key", onClick: () => setGroup("key") },
+                      { label: "Recovery", disabled: !deviceUp, onClick: () => setGroup("recovery") },
+                      { label: "Device check", onClick: () => setGroup("device") },
+                      { label: "Network and device", onClick: () => setGroup("network") },
+                      ...(settingsExtra ? [{ label: "Connected sites", onClick: () => setGroup("sites") }] : []),
+                    ]}
                   />
-                </>
+                </section>
+              )}
+              {flow === "settings" && group === "key" && <KeySection wallet={wallet} store={store} acct={acct} refresh={refresh} />}
+              {flow === "settings" && group === "device" && <DeviceCheck sec={security.sec} error={security.error} deviceUp={deviceUp} />}
+              {flow === "settings" && group === "sites" && settingsExtra && <section className="qz-section">{settingsExtra}</section>}
+              {flow === "settings" && group === "recovery" && deviceUp && (
+                <RecoverySection
+                  wallet={wallet}
+                  generation={acct.device?.generation ?? 0}
+                  refresh={refresh}
+                  onEraseAll={async () => {
+                    await base.clear?.(["config"]);
+                    setStore(null);
+                    setAccounts(null);
+                    setGate("checking");
+                    retry();
+                  }}
+                  onWalletChanged={() => {
+                    // another seed: the device store and accounts follow the new device key
+                    setGate("checking");
+                    retry();
+                  }}
+                />
+              )}
+              {flow === "settings" && group === "network" && (
+                <Settings
+                  cfg={cfg}
+                  onSave={async (c) => {
+                    await base.set("config", c);
+                    setCfg(c);
+                    refresh();
+                  }}
+                  />
               )}
             </main>
           </>

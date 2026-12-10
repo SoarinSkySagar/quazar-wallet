@@ -160,6 +160,8 @@ export interface DeviceSecurity {
   pinSet?: boolean;
   /** Wrong PINs left before the device erases the wallet. */
   pinTriesLeft?: number;
+  /** The device holds a wallet. False on a brand new or erased device; missing on older firmware. */
+  walletSet?: boolean;
   /** The wallet in use is the 24 words plus a passphrase. */
   passphrase?: boolean;
   /** `git describe` of the source the firmware was built from. */
@@ -268,12 +270,22 @@ export class QuazarWallet {
     await this.bridge("device.showPhrase");
   }
 
+  /** This account's private key (one generation) on the device's screen, after its PIN. Nothing comes back here. */
+  async deviceShowKey(generation: number): Promise<void> {
+    await this.bridge("device.showKey", { account: this.account, generation });
+  }
+
   /** Restore a wallet: the 24 words are entered on the device, word by word. */
   async deviceRestore(): Promise<void> {
     await this.bridge("device.restore");
   }
 
-  /** Erase the device's wallet; it makes a new seed and asks for a new PIN. */
+  /** A brand new device makes its wallet; its 24 words appear on the device's screen only. */
+  async deviceNewWallet(): Promise<void> {
+    await this.bridge("device.newWallet");
+  }
+
+  /** Erase the device's wallet and PIN: it goes back to waiting for a new wallet or a restore. */
   async deviceWipe(): Promise<void> {
     await this.bridge("device.wipe");
   }
@@ -317,6 +329,22 @@ export class QuazarWallet {
       await this.bridge("device.status", { account: this.account, generation });
     }
     return { generation };
+  }
+
+  /** Tell the device's home screen which token balance to show in place of ETH (`null`: ETH).
+   *  Firmware that predates the command just ignores it. */
+  async deviceAsset(asset: { symbol: string; decimals: number; amount: bigint } | null): Promise<void> {
+    try {
+      await this.bridge("device.asset", {
+        account: this.account,
+        symbol: asset?.symbol ?? "",
+        decimals: asset?.decimals ?? 18,
+        amount: (asset?.amount ?? 0n).toString(),
+      });
+    } catch (e) {
+      if (e instanceof QuazarError && (e.code === 2 || /unknown (command|method)/i.test(e.message))) return;
+      throw e;
+    }
   }
 
   /** The QuazarAccount init code the factory deploys (from its code store, read once). */
