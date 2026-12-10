@@ -312,6 +312,7 @@ function AccountSwitcher({
   const [open, setOpen] = useState(false);
   const [adding, setAdding] = useState(false);
   const [error, setError] = useState("");
+  const [copied, setCopied] = useState<number | null>(null);
   const current = list.find((a) => a.index === selected);
   const full = list.length >= MAX_ACCOUNTS;
   return (
@@ -326,19 +327,31 @@ function AccountSwitcher({
       {open && (
         <div className="qz-account-menu" role="listbox" aria-label="Accounts">
           {list.map((a) => (
-            <button
-              key={a.index}
-              role="option"
-              aria-selected={a.index === selected}
-              className="qz-account-opt"
-              onClick={() => {
-                onSelect(a.index);
-                setOpen(false);
-              }}
-            >
-              <span className="qz-account-name">{accountName(a.index)}</span>
-              <span className="qz-mono qz-small qz-muted">{short(a.address, 4)}</span>
-            </button>
+            <div key={a.index} className="qz-account-row" role="presentation">
+              <button
+                role="option"
+                aria-selected={a.index === selected}
+                className="qz-account-opt"
+                onClick={() => {
+                  onSelect(a.index);
+                  setOpen(false);
+                }}
+              >
+                <span className="qz-account-name">{accountName(a.index)}</span>
+                <span className="qz-mono qz-small qz-muted">{short(a.address, 4)}</span>
+              </button>
+              <button
+                className="qz-account-copy"
+                aria-label={`Copy the address of ${accountName(a.index)}`}
+                onClick={() => {
+                  navigator.clipboard?.writeText(a.address);
+                  setCopied(a.index);
+                  setTimeout(() => setCopied((c) => (c === a.index ? null : c)), 1200);
+                }}
+              >
+                {copied === a.index ? "Copied" : "Copy"}
+              </button>
+            </div>
           ))}
           <button
             className="qz-account-add"
@@ -556,53 +569,83 @@ function RecoverySection({ wallet, refresh, onWalletChanged }: { wallet: QuazarW
   );
 }
 
+function ActionIcon({ kind }: { kind: "send" | "receive" | "sponsor" }) {
+  const d =
+    kind === "send"
+      ? "M7 17 17 7M9 7h8v8"
+      : kind === "receive"
+        ? "M17 7 7 17M15 17H7V9"
+        : "M12 3.5c3 3.6 5.2 6.2 5.2 9.1A5.2 5.2 0 0 1 12 18a5.2 5.2 0 0 1-5.2-5.4c0-2.9 2.2-5.5 5.2-9.1ZM9.6 13.4a2.5 2.5 0 0 0 2.4 1.9";
+  return (
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d={d} />
+    </svg>
+  );
+}
+
+export type Flow = "send" | "receive" | "sponsor";
+
 function DevicePanel({
-  wallet,
   acct,
   refresh,
   popup,
   switcher,
-  store,
   security,
+  notice,
+  onAction,
 }: {
-  wallet: QuazarWallet;
-  store: Store;
   acct: AccountView;
   refresh: () => void;
   popup: boolean;
   switcher: React.ReactNode;
   security?: DeviceSecurity;
+  /** Account set-up progress (the automatic deployment). */
+  notice?: Status;
+  onAction: (f: Flow) => void;
 }) {
-  const { status, busy, run } = useTask();
   const [copied, setCopied] = useState(false);
   const balance = acct.balance !== undefined ? lcdEth(acct.balance) : "-.----";
+  const actions: [Flow, string][] = [
+    ["send", "Send"],
+    ["receive", "Receive"],
+    ["sponsor", "Sponsor"],
+  ];
   return (
     <section className="qz-device" aria-label="Quazar account">
       {switcher}
       <div className="qz-lcd">
         <div className="qz-lcd-label">
           <span>Balance</span>
-          <span>{acct.address ? (acct.deployed ? "Post-quantum account" : "Account not deployed") : ""}</span>
+          <span>{acct.address ? (acct.deployed ? "Post-quantum account" : "Setting up the account") : ""}</span>
         </div>
         <div className="qz-lcd-value">
           <SevenSeg value={balance} height={popup ? 34 : 44} />
           <span className="qz-lcd-unit">ETH</span>
         </div>
         {acct.device ? (
-          <>
-            <div className="qz-lcd-foot">
-              <span>leanSPHINCS, no signature limit</span>
-              <span>
-                Key {acct.device.generation + 1} of {MAX_GENERATIONS}
-              </span>
-            </div>
-          </>
+          <div className="qz-lcd-foot">
+            <span>leanSPHINCS, no signature limit</span>
+            <span>
+              Key {acct.device.generation + 1} of {MAX_GENERATIONS}
+            </span>
+          </div>
         ) : (
           <div className="qz-lcd-foot">
             <span>{acct.error ? "Can't reach the device or the devnet" : acct.address ? "Device not reachable" : "Reading the device..."}</span>
           </div>
         )}
         {acct.error && <div className="qz-lcd-error">{acct.error}</div>}
+      </div>
+
+      <div className="qz-actions" role="group" aria-label="Actions">
+        {actions.map(([f, label]) => (
+          <button key={f} className="qz-action" disabled={!acct.address} onClick={() => onAction(f)}>
+            <span className="qz-action-ico">
+              <ActionIcon kind={f} />
+            </span>
+            {label}
+          </button>
+        ))}
       </div>
 
       {acct.device && <SecurityNotice sec={security} />}
@@ -619,6 +662,9 @@ function DevicePanel({
           >
             {copied ? "Copied" : "Copy"}
           </button>
+          <button className="qz-iconbtn" aria-label="Refresh the balance" title="Refresh" onClick={refresh}>
+            ↻
+          </button>
         </div>
       )}
       {acct.error && (
@@ -626,45 +672,7 @@ function DevicePanel({
           Start the device bridge (<code>tools/quazar_display.py</code>) and check the URLs in Settings.
         </div>
       )}
-
-      <div className="qz-device-actions">
-        {acct.address && !acct.deployed && (
-          <button
-            className="qz-btn small"
-            disabled={busy}
-            onClick={() =>
-              run(async (p) => {
-                p("Deploying the account (the devnet faucet pays)...");
-                await wallet.deployAccount();
-                refresh();
-                return "Account deployed";
-              })
-            }
-          >
-            Deploy account
-          </button>
-        )}
-        {acct.address && (
-          <button
-            className="qz-btn ghost small"
-            disabled={busy}
-            onClick={() =>
-              run(async (p) => {
-                p("Requesting 1 ETH from the devnet faucet...");
-                await wallet.faucetFund(acct.address!, "1");
-                refresh();
-                return "Received 1 ETH from the faucet";
-              })
-            }
-          >
-            Get 1 devnet ETH
-          </button>
-        )}
-        <button className="qz-btn ghost small" disabled={busy} onClick={refresh}>
-          Refresh
-        </button>
-      </div>
-      <StatusLine s={status} />
+      <StatusLine s={notice ?? null} />
     </section>
   );
 }
@@ -741,9 +749,21 @@ function SponsorPending({ wallet, req, own, onDone }: { wallet: QuazarWallet; re
   );
 }
 
-function Send({ wallet, store, refresh, accounts }: { wallet: QuazarWallet; store: Store; refresh: () => void; accounts: AccountEntry[] }) {
+function Send({
+  wallet,
+  store,
+  refresh,
+  accounts,
+  balance,
+}: {
+  wallet: QuazarWallet;
+  store: Store;
+  refresh: () => void;
+  accounts: AccountEntry[];
+  balance?: bigint;
+}) {
   const [to, setTo] = useState("");
-  const [amount, setAmount] = useState("0.01");
+  const [amount, setAmount] = useState("");
   const [data, setData] = useState("");
   const [sponsored, setSponsored] = useState(false);
   const [sponsor, setSponsor] = useState("");
@@ -751,35 +771,42 @@ function Send({ wallet, store, refresh, accounts }: { wallet: QuazarWallet; stor
   const { status, busy, run } = useTask();
   const toBad = to !== "" && !isAddress(to);
   const sponsorBad = sponsored && sponsor !== "" && !isAddress(sponsor);
-  const valid = isAddress(to) && /^\d*\.?\d+$/.test(amount || "0") && (!sponsored || isAddress(sponsor));
+  const valid = isAddress(to) && /^\d*\.?\d+$/.test(amount) && Number(amount) > 0 && (!sponsored || isAddress(sponsor));
   const others = accounts.filter((a) => a.index !== wallet.account);
   return (
     <section className="qz-section">
-      <h1 className="qz-h1">Send ETH</h1>
-      <p className="qz-lede">Your Quazar shows the recipient, amount and network fee. Nothing is signed until you approve it on the device.</p>
+      <h1 className="qz-h1">Send</h1>
+      <p className="qz-lede">Your Quazar shows the recipient, amount and fee, and signs only after you approve on the device.</p>
       <div className="qz-stack">
         <label className="qz-field">
           <span>Recipient</span>
-          <input className="qz-input mono" placeholder="0x..." value={to} aria-invalid={toBad} onChange={(e) => setTo(e.target.value.trim())} />
+          <input className="qz-input mono" placeholder="0x..." value={to} aria-invalid={toBad} autoFocus onChange={(e) => setTo(e.target.value.trim())} />
           {toBad && <em style={{ color: "var(--stop)" }}>Not an address: 0x followed by 40 hex characters.</em>}
         </label>
         <label className="qz-field">
           <span>Amount</span>
           <div className="qz-amount">
-            <input className="qz-input" inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value.trim())} />
+            <input className="qz-input" inputMode="decimal" placeholder="0.0" value={amount} onChange={(e) => setAmount(e.target.value.trim())} />
           </div>
+          {balance !== undefined && <em>Available: {eth(balance)} ETH</em>}
         </label>
         <details className="qz-details">
           <summary>Add call data</summary>
           <textarea className="qz-textarea" placeholder="0x" value={data} onChange={(e) => setData(e.target.value.trim())} />
         </details>
-        <label className="qz-check">
-          <input type="checkbox" checked={sponsored} onChange={(e) => setSponsored(e.target.checked)} />
-          <span>
-            <b>Someone else pays the gas</b>
-            <em>Another Quazar account approves the fee on its own device (EIP-8141 sponsorship).</em>
-          </span>
-        </label>
+
+        <div className="qz-field">
+          <span>Who pays the gas</span>
+          <div className="qz-seg" role="group" aria-label="Who pays the gas">
+            <button type="button" aria-pressed={!sponsored} onClick={() => setSponsored(false)}>
+              I pay
+            </button>
+            <button type="button" aria-pressed={sponsored} onClick={() => setSponsored(true)}>
+              Ask a sponsor
+            </button>
+          </div>
+          {sponsored && <em>Another Quazar account approves the fee on its own device (EIP-8141 sponsorship). You sign first, then send it the request.</em>}
+        </div>
         {sponsored && (
           <label className="qz-field">
             <span>Sponsor's Quazar account</span>
@@ -787,7 +814,7 @@ function Send({ wallet, store, refresh, accounts }: { wallet: QuazarWallet; stor
             {others.length > 0 && (
               <div className="qz-row" style={{ gap: 6 }}>
                 {others.map((a) => (
-                  <button key={a.index} className="qz-btn ghost small" onClick={(e) => { e.preventDefault(); setSponsor(a.address); }}>
+                  <button key={a.index} type="button" className="qz-btn ghost small" onClick={() => setSponsor(a.address)}>
                     {accountName(a.index)}
                   </button>
                 ))}
@@ -822,6 +849,56 @@ function Send({ wallet, store, refresh, accounts }: { wallet: QuazarWallet; stor
         </button>
         <StatusLine s={status} />
         {pending && <SponsorPending wallet={wallet} req={pending.req} own={pending.own} onDone={refresh} />}
+      </div>
+    </section>
+  );
+}
+
+/** Show the account's address to receive funds; on the devnet also the faucet. */
+function Receive({ wallet, address, name, chainName, refresh }: { wallet: QuazarWallet; address?: Address; name: string; chainName: string; refresh: () => void }) {
+  const { status, busy, run } = useTask();
+  const [copied, setCopied] = useState(false);
+  return (
+    <section className="qz-section">
+      <h1 className="qz-h1">Receive</h1>
+      <p className="qz-lede">
+        Send ETH on {chainName} to {name}'s address. Anyone can pay into it; only your Quazar can move the funds out.
+      </p>
+      <div className="qz-stack">
+        {address ? (
+          <>
+            <div className="qz-receive-addr qz-mono" data-testid="receive-address">
+              {address}
+            </div>
+            <button
+              className="qz-btn"
+              onClick={() => {
+                navigator.clipboard?.writeText(address);
+                setCopied(true);
+                setTimeout(() => setCopied(false), 1200);
+              }}
+            >
+              {copied ? "Copied" : "Copy address"}
+            </button>
+            <button
+              className="qz-btn ghost"
+              disabled={busy}
+              onClick={() =>
+                run(async (p) => {
+                  p("Requesting 1 ETH from the devnet faucet...");
+                  await wallet.faucetFund(address, "1");
+                  refresh();
+                  return "Received 1 ETH from the faucet";
+                })
+              }
+            >
+              Get 1 devnet ETH
+            </button>
+            <StatusLine s={status} />
+          </>
+        ) : (
+          <div className="qz-empty">Reading the address from the device...</div>
+        )}
       </div>
     </section>
   );
@@ -1524,7 +1601,7 @@ function Onboarding({
 
 // ------------------------------------------------------------ the app
 
-export type Tab = "send" | "sponsor" | "activity" | "multisig" | "settings";
+export type Tab = "activity" | "multisig" | "settings";
 
 export function WalletApp({
   store: base,
@@ -1553,7 +1630,9 @@ export function WalletApp({
       return undefined;
     }
   });
-  const [tab, setTab] = useState<Tab>(incoming ? "sponsor" : "send");
+  // the home screen (balance, Send / Receive / Sponsor, then these tabs) or one of the three flows
+  const [flow, setFlow] = useState<Flow | null>(incoming ? "sponsor" : null);
+  const [tab, setTab] = useState<Tab>("activity");
   const [tick, setTick] = useState(0);
   useEffect(() => {
     loadConfig(base).then(setCfg);
@@ -1619,6 +1698,29 @@ export function WalletApp({
     store.set("accounts", list);
     setAccounts({ list, selected });
   }, [accounts, acct.address, selected, store, gate]);
+  // every account the wallet creates is deployed at once (on the devnet the faucet pays), so
+  // there is no deploy step to see: a new account appears as "Setting up", then it is ready
+  const deployTried = useRef(new Set<string>());
+  const [setup, setSetup] = useState<Status>(null);
+  useEffect(() => {
+    if (!wallet || gate !== "ready" || !acct.address || acct.deployed !== false) return;
+    const key = acct.address.toLowerCase();
+    if (deployTried.current.has(key)) return;
+    deployTried.current.add(key);
+    setSetup({ kind: "info", text: "Setting up your account (the devnet faucet pays)..." });
+    wallet
+      .deployAccount()
+      .then(() => {
+        setSetup({ kind: "ok", text: "Your account is ready." });
+        refresh();
+        setTimeout(() => setSetup(null), 2500);
+      })
+      .catch((e: any) => {
+        deployTried.current.delete(key); // Refresh tries again
+        setSetup({ kind: "err", text: `Couldn't set up the account: ${e?.message ?? e}. Refresh to try again.` });
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wallet, gate, acct.address, acct.deployed, tick]);
   if (cfg && gate !== "ready")
     return (
       <Onboarding
@@ -1637,6 +1739,7 @@ export function WalletApp({
   if (!cfg || !wallet || !accounts || !store) return null;
 
   const select = async (index: number) => {
+    setFlow(null);
     await store.set("selectedAccount", index);
     setAccounts({ ...accounts, selected: index });
     const a = accounts.list.find((x) => x.index === index);
@@ -1654,12 +1757,10 @@ export function WalletApp({
     onAccountChange?.(address);
   };
   const popup = mode === "popup";
-  const tabs: [Tab, string, string][] = [
-    ["send", "Send", "ETH and calls"],
-    ["sponsor", "Sponsor", "pay gas for others"],
-    ["activity", "Activity", "signed on device"],
-    ["multisig", "Multisig", "shared wallets"],
-    ["settings", "Settings", "network, device"],
+  const tabs: [Tab, string][] = [
+    ["activity", "Activity"],
+    ["multisig", "Multisig"],
+    ["settings", "Settings"],
   ];
   const deviceUp = !!acct.device;
   return (
@@ -1674,70 +1775,85 @@ export function WalletApp({
         </div>
       </header>
       <div className="qz-layout">
-        <div>
-          <DevicePanel
-            wallet={wallet}
-            store={store}
-            acct={acct}
-            refresh={refresh}
-            popup={popup}
-            security={security.sec}
-            switcher={<AccountSwitcher list={accounts.list} selected={selected} onSelect={select} onAdd={add} />}
-          />
-          {changed && (
-            <div className="qz-notice warn" role="status" style={{ marginTop: 10 }}>
-              <b>A different wallet than last time.</b> Another Quazar, or this one restored, erased or on a passphrase. Its accounts
-              and activity are kept apart from the other wallet's.{" "}
-              <button
-                className="qz-btn small ghost"
-                onClick={() => {
-                  base.set("deviceChanged", false);
-                  setChanged(false);
-                }}
-              >
-                OK
+        {flow ? (
+          <>
+            <div className="qz-flowbar">
+              <button className="qz-btn ghost small" onClick={() => setFlow(null)}>
+                ← Back
               </button>
+              <span className="qz-flowbar-bal qz-mono qz-small qz-muted">
+                {accountName(selected)} · {acct.balance !== undefined ? eth(acct.balance) : "-"} ETH
+              </span>
             </div>
-          )}
-          <nav className="qz-nav" aria-label="Sections">
-            {tabs.map(([t, label, hint]) => (
-              <button key={t} aria-current={tab === t ? "page" : undefined} onClick={() => setTab(t)}>
-                {label}
-                <small>{hint}</small>
-              </button>
-            ))}
-          </nav>
-        </div>
-        <main className="qz-main">
-          {tab === "send" && <Send key={selected} wallet={wallet} store={store} refresh={refresh} accounts={accounts.list} />}
-          {tab === "sponsor" && <Sponsor key={selected} wallet={wallet} store={store} me={acct.address} refresh={refresh} incoming={incoming} />}
-          {tab === "activity" && <Activity store={store} cfg={cfg} tick={tick} account={selected} />}
-          {tab === "multisig" && <Multisig key={selected} wallet={wallet} store={store} me={acct.address} refresh={refresh} />}
-          {tab === "settings" && <KeySection wallet={wallet} store={store} acct={acct} refresh={refresh} />}
-          {tab === "settings" && <DeviceCheck sec={security.sec} error={security.error} deviceUp={deviceUp} />}
-          {tab === "settings" && deviceUp && (
-            <RecoverySection
-              wallet={wallet}
+            <main className="qz-main">
+              {flow === "send" && <Send key={selected} wallet={wallet} store={store} refresh={refresh} accounts={accounts.list} balance={acct.balance} />}
+              {flow === "receive" && <Receive key={selected} wallet={wallet} address={acct.address} name={accountName(selected)} chainName={cfg.chainName} refresh={refresh} />}
+              {flow === "sponsor" && <Sponsor key={selected} wallet={wallet} store={store} me={acct.address} refresh={refresh} incoming={incoming} />}
+            </main>
+          </>
+        ) : (
+          <>
+            <DevicePanel
+              acct={acct}
               refresh={refresh}
-              onWalletChanged={() => {
-                // another seed: the device store and accounts follow the new device key
-                setGate("checking");
-                retry();
-              }}
+              popup={popup}
+              security={security.sec}
+              notice={setup}
+              onAction={setFlow}
+              switcher={<AccountSwitcher list={accounts.list} selected={selected} onSelect={select} onAdd={add} />}
             />
-          )}
-          {tab === "settings" && (
-            <Settings
-              cfg={cfg}
-              extra={settingsExtra}
-              onSave={async (c) => {
-                await base.set("config", c);
-                setCfg(c);
-                refresh();
-              }}
-            />
-          )}
-        </main>
+            {changed && (
+              <div className="qz-notice warn" role="status">
+                <b>A different wallet than last time.</b> Another Quazar, or this one restored, erased or on a passphrase. Its accounts
+                and activity are kept apart from the other wallet's.{" "}
+                <button
+                  className="qz-btn small ghost"
+                  onClick={() => {
+                    base.set("deviceChanged", false);
+                    setChanged(false);
+                  }}
+                >
+                  OK
+                </button>
+              </div>
+            )}
+            <nav className="qz-nav" aria-label="Sections">
+              {tabs.map(([t, label]) => (
+                <button key={t} aria-current={tab === t ? "page" : undefined} onClick={() => setTab(t)}>
+                  {label}
+                </button>
+              ))}
+            </nav>
+            <main className="qz-main">
+              {tab === "activity" && <Activity store={store} cfg={cfg} tick={tick} account={selected} />}
+              {tab === "multisig" && <Multisig key={selected} wallet={wallet} store={store} me={acct.address} refresh={refresh} />}
+              {tab === "settings" && <KeySection wallet={wallet} store={store} acct={acct} refresh={refresh} />}
+              {tab === "settings" && <DeviceCheck sec={security.sec} error={security.error} deviceUp={deviceUp} />}
+              {tab === "settings" && deviceUp && (
+                <RecoverySection
+                  wallet={wallet}
+                  refresh={refresh}
+                  onWalletChanged={() => {
+                    // another seed: the device store and accounts follow the new device key
+                    setGate("checking");
+                    retry();
+                  }}
+                />
+              )}
+              {tab === "settings" && (
+                <Settings
+                  cfg={cfg}
+                  extra={settingsExtra}
+                  onSave={async (c) => {
+                    await base.set("config", c);
+                    setCfg(c);
+                    refresh();
+                  }}
+                />
+              )}
+            </main>
+          </>
+        )}
       </div>
     </div>
   );

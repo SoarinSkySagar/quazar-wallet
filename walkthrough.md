@@ -461,7 +461,9 @@ Open http://localhost:5173.
   seconds.
 - **Device found.** It shows *Create your wallet* with the device's **Account 1** address and
   its balance. Click **Create wallet**: if Account 1 isn't on chain yet, the devnet
-  faucet pays to deploy it.
+  faucet pays to deploy it. Every account added later is deployed the same way, at once and
+  without a button: it shows "Setting up the account" for a few seconds, then "Post-quantum
+  account".
 
 Inside:
 
@@ -478,12 +480,16 @@ Inside:
 ### 6.2 The home panel
 
 The black panel copies the device's own screen language. It shows the balance in
-seven-segment digits, like the device's home screen. Use
-**Get 1 devnet ETH** to fund an account from the faucet.
+seven-segment digits, like the device's home screen. Under it are three buttons:
+**Send**, **Receive** and **Sponsor**. Each opens its own screen with a **Back** button.
+Below them, the **Activity**, **Multisig** and **Settings** tabs. **Receive** shows the
+account's full address with a copy button and, on the devnet, **Get 1 devnet ETH** to fund the
+account from the faucet. The round arrow next to the address refreshes the balance.
 
 ### 6.3 Send ETH: what happens, step by step
 
-**Send** → recipient and amount → **Review on device**.
+**Send** → recipient and amount → **Review on device**. (Under *Who pays the gas*, **I pay**
+is the default; **Ask a sponsor** is section 6.6.)
 
 1. **The wallet builds an EIP-8141 frame transaction** (type `0x06`):
    - frame 0, **VERIFY** (`flags 3`: approve execution and payment), targeting the sender,
@@ -555,8 +561,8 @@ generation) and its own address. The device always shows
 
 ### 6.6 Gas sponsorship: someone else pays
 
-**Send** → tick **Someone else pays the gas** → pick one of your other accounts or paste any
-Quazar account address.
+**Send** → under *Who pays the gas* choose **Ask a sponsor** → pick one of your other accounts
+or paste any Quazar account address. The sponsor opens the request from **Sponsor**.
 
 EIP-8141 sponsorship uses the "canonical paymaster" shape: a VERIFY frame where the sender
 approves **execution**, followed by a VERIFY frame where the sponsor approves **payment** and
