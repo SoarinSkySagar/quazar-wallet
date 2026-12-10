@@ -265,6 +265,7 @@ The three contracts it deploys:
 | `LeanSphincsVerifier` | verifies a leanSPHINCS signature: `verify(pkSeed, pkRoot, message, sig)`; one shared copy |
 | `QuazarFactory` | creates QuazarAccounts at addresses that depend only on the public key (CREATE2), so an account's address is known before it exists |
 | `QuazarMultisigFactory` | creates M-of-N multisig wallets |
+| `TestToken` (three copies: tUSD, tBTC, tDAI) | a minimal ERC-20 with an open `mint`, so the devnet has tokens to list and send; `make deploy` deploys them and writes them to `devnet.json` |
 
 The account contract itself, `QuazarAccount`, is written in Yul. Solidity can't emit the
 new EIP-8141 opcodes (`APPROVE`, `TXPARAM`, `FRAMEPARAM`, `SIGPARAM`, `SIGDATACOPY`).
@@ -480,11 +481,26 @@ Inside:
 ### 6.2 The home panel
 
 The black panel copies the device's own screen language. It shows the balance in
-seven-segment digits, like the device's home screen. Under it are three buttons:
-**Send**, **Receive** and **Sponsor**. Each opens its own screen with a **Back** button.
-Below them, the **Activity**, **Multisig** and **Settings** tabs. **Receive** shows the
-account's full address with a copy button and, on the devnet, **Get 1 devnet ETH** to fund the
-account from the faucet. The round arrow next to the address refreshes the balance.
+seven-segment digits, like the device's home screen. Under it are four buttons:
+**Send**, **Receive**, **Sponsor** and **Multisig**. Each opens its own screen with a **Back**
+button. Below them, the **Tokens** and **Activity** tabs. **Receive** shows the account's full
+address with a copy button and, on the devnet, **Get 100 devnet ETH** to fund the account from
+the faucet. The copy symbol next to the address (and next to each account in the account menu)
+copies the address and turns into a tick. **Settings** is the
+gear in the top bar (to the left of the extension's "open in a tab" button): the signing key,
+the device check, the PIN and recovery words, and the network settings.
+
+**Tokens.** The tab lists ETH and every token with this account's balance, one compact row
+each. Click a row to show that asset on the main balance above (ETH is the default); **Send**
+then opens with it chosen. Under the list, a button gets 100 of the selected asset on the
+devnet: **Get 100 ETH** from the faucet, or **Get 100 tUSD** (and so on) minted by the test
+token. The devnet's test tokens are tUSD (6 decimals), tBTC (8) and tDAI (18). The row at
+the top of the tab adds a token by contract address: paste it, the wallet reads the symbol,
+name and decimals from the contract and shows them, and **Add** lists it (a "no contract" or
+"not an ERC-20" address is refused with the reason). Tokens you add are kept per device, and
+**Remove from the list** appears when one is selected. On the device, a token send shows the
+amount in the token's units, marked "from the app" (the wallet reads the symbol and decimals
+from the token and sends them along).
 
 ### 6.3 Send ETH: what happens, step by step
 
@@ -742,7 +758,7 @@ A security review (2026-11-13) found and fixed four holes in these rules:
   device.
 - **Emulator.** Its seed and counters are a plain file. It exists for development only.
 - **Devnet faucet key.** The companion config contains a public, funded devnet key for
-  "Get 1 devnet ETH" and deployments. It must go before any real network.
+  "Get 100 devnet ETH" and deployments. It must go before any real network.
 - **Developer mode.** Quazar images are signed with xous-core's public developer key, so
   every Dabao running Quazar is in developer mode: anyone who can reflash it can run code
   that reads its storage, including the wrapped seed (which the keystore unwraps for any

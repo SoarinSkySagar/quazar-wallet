@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { formatEther, isAddress, parseEther, type Address, type Hex } from "viem";
+import { formatEther, formatUnits, isAddress, parseEther, parseUnits, type Address, type Hex } from "viem";
 import {
   DEFAULT_CONFIG,
   MAX_ACCOUNTS,
@@ -14,6 +14,7 @@ import {
   type MultisigInfo,
   type QuazarConfig,
   type SentTx,
+  type TokenInfo,
 } from "@quazar/core";
 import { CSS } from "./style";
 
@@ -55,7 +56,8 @@ export interface ActivityItem {
 
 export async function loadConfig(store: Store): Promise<QuazarConfig> {
   const saved = await store.get<Partial<QuazarConfig>>("config");
-  return { ...DEFAULT_CONFIG, ...saved, contracts: { ...DEFAULT_CONFIG.contracts, ...(saved?.contracts ?? {}) } };
+  // the listed tokens always come from the build (a saved config could name another devnet's)
+  return { ...DEFAULT_CONFIG, ...saved, contracts: { ...DEFAULT_CONFIG.contracts, ...(saved?.contracts ?? {}) }, tokens: DEFAULT_CONFIG.tokens };
 }
 
 export async function recordActivity(store: Store, tx: SentTx, summary: string, origin?: string) {
@@ -155,6 +157,12 @@ export const eth = (wei: bigint, digits = 4) => {
 export const lcdEth = (wei: bigint) => {
   const [i, f = ""] = eth(wei, 4).split(".");
   return `${i}.${f.padEnd(4, "0")}`;
+};
+
+/** Any token amount with exactly four decimals, for the LCD. */
+const lcdUnits = (v: bigint, decimals: number) => {
+  const [i, f = ""] = formatUnits(v, decimals).split(".");
+  return `${i}.${f.slice(0, 4).padEnd(4, "0")}`;
 };
 
 type Status = { kind: "info" | "ok" | "err"; text: string } | null;
@@ -298,6 +306,35 @@ function useAccount(wallet: QuazarWallet, tick: number): AccountView {
   return v;
 }
 
+/** A copy symbol (no text) that turns into a tick for a moment once the text is on the clipboard. */
+function CopyIconButton({ text, label, className = "qz-iconbtn" }: { text: string; label: string; className?: string }) {
+  const [done, setDone] = useState(false);
+  return (
+    <button
+      type="button"
+      className={className}
+      aria-label={done ? "Copied" : label}
+      title={done ? "Copied" : label}
+      onClick={() => {
+        navigator.clipboard?.writeText(text);
+        setDone(true);
+        setTimeout(() => setDone(false), 1200);
+      }}
+    >
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+        {done ? (
+          <path d="m5 12.5 4.5 4.5L19 7.5" />
+        ) : (
+          <>
+            <rect x="9" y="9" width="11" height="11" rx="2" />
+            <path d="M5 15V6a2 2 0 0 1 2-2h8" />
+          </>
+        )}
+      </svg>
+    </button>
+  );
+}
+
 function AccountSwitcher({
   list,
   selected,
@@ -312,7 +349,6 @@ function AccountSwitcher({
   const [open, setOpen] = useState(false);
   const [adding, setAdding] = useState(false);
   const [error, setError] = useState("");
-  const [copied, setCopied] = useState<number | null>(null);
   const current = list.find((a) => a.index === selected);
   const full = list.length >= MAX_ACCOUNTS;
   return (
@@ -340,17 +376,7 @@ function AccountSwitcher({
                 <span className="qz-account-name">{accountName(a.index)}</span>
                 <span className="qz-mono qz-small qz-muted">{short(a.address, 4)}</span>
               </button>
-              <button
-                className="qz-account-copy"
-                aria-label={`Copy the address of ${accountName(a.index)}`}
-                onClick={() => {
-                  navigator.clipboard?.writeText(a.address);
-                  setCopied(a.index);
-                  setTimeout(() => setCopied((c) => (c === a.index ? null : c)), 1200);
-                }}
-              >
-                {copied === a.index ? "Copied" : "Copy"}
-              </button>
+              <CopyIconButton text={a.address} label={`Copy the address of ${accountName(a.index)}`} className="qz-iconbtn qz-account-copy" />
             </div>
           ))}
           <button
@@ -420,13 +446,6 @@ function SecurityNotice({ sec }: { sec?: DeviceSecurity }) {
     return (
       <div className="qz-notice warn">
         <b>Emulator.</b> The seed is in a file on this computer. Use it for testing only.
-      </div>
-    );
-  if (sec.developerMode)
-    return (
-      <div className="qz-notice warn">
-        <b>Developer mode.</b> This chip runs developer-signed firmware, so anyone who can reflash it can read the seed. Fine on the
-        devnet, not for real funds.
       </div>
     );
   return null;
@@ -569,13 +588,15 @@ function RecoverySection({ wallet, refresh, onWalletChanged }: { wallet: QuazarW
   );
 }
 
-function ActionIcon({ kind }: { kind: "send" | "receive" | "sponsor" }) {
+function ActionIcon({ kind }: { kind: "send" | "receive" | "sponsor" | "multisig" }) {
   const d =
     kind === "send"
       ? "M7 17 17 7M9 7h8v8"
       : kind === "receive"
         ? "M17 7 7 17M15 17H7V9"
-        : "M12 3.5c3 3.6 5.2 6.2 5.2 9.1A5.2 5.2 0 0 1 12 18a5.2 5.2 0 0 1-5.2-5.4c0-2.9 2.2-5.5 5.2-9.1ZM9.6 13.4a2.5 2.5 0 0 0 2.4 1.9";
+        : kind === "multisig"
+          ? "M9 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM3.5 19a5.5 5.5 0 0 1 11 0M16 5.3a3 3 0 0 1 0 5.4M17.5 14a5.5 5.5 0 0 1 3 5"
+          : "M12 3.5c3 3.6 5.2 6.2 5.2 9.1A5.2 5.2 0 0 1 12 18a5.2 5.2 0 0 1-5.2-5.4c0-2.9 2.2-5.5 5.2-9.1ZM9.6 13.4a2.5 2.5 0 0 0 2.4 1.9";
   return (
     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
       <path d={d} />
@@ -583,11 +604,14 @@ function ActionIcon({ kind }: { kind: "send" | "receive" | "sponsor" }) {
   );
 }
 
-export type Flow = "send" | "receive" | "sponsor";
+export type Flow = "send" | "receive" | "sponsor" | "multisig";
+/** A full screen opened from the home screen: one of the four actions, or Settings. */
+type View = Flow | "settings";
 
 function DevicePanel({
   acct,
-  refresh,
+  lcd,
+  unit,
   popup,
   switcher,
   security,
@@ -595,7 +619,9 @@ function DevicePanel({
   onAction,
 }: {
   acct: AccountView;
-  refresh: () => void;
+  /** The balance of the asset picked in the Tokens tab, drawn on the LCD (ETH by default). */
+  lcd: string;
+  unit: string;
   popup: boolean;
   switcher: React.ReactNode;
   security?: DeviceSecurity;
@@ -603,12 +629,11 @@ function DevicePanel({
   notice?: Status;
   onAction: (f: Flow) => void;
 }) {
-  const [copied, setCopied] = useState(false);
-  const balance = acct.balance !== undefined ? lcdEth(acct.balance) : "-.----";
   const actions: [Flow, string][] = [
     ["send", "Send"],
     ["receive", "Receive"],
     ["sponsor", "Sponsor"],
+    ["multisig", "Multisig"],
   ];
   return (
     <section className="qz-device" aria-label="Quazar account">
@@ -619,12 +644,12 @@ function DevicePanel({
           <span>{acct.address ? (acct.deployed ? "Post-quantum account" : "Setting up the account") : ""}</span>
         </div>
         <div className="qz-lcd-value">
-          <SevenSeg value={balance} height={popup ? 34 : 44} />
-          <span className="qz-lcd-unit">ETH</span>
+          <SevenSeg value={lcd} height={popup ? 34 : 44} />
+          <span className="qz-lcd-unit">{unit}</span>
         </div>
         {acct.device ? (
           <div className="qz-lcd-foot">
-            <span>leanSPHINCS, no signature limit</span>
+            <span>leanSPHINCS signatures</span>
             <span>
               Key {acct.device.generation + 1} of {MAX_GENERATIONS}
             </span>
@@ -652,19 +677,7 @@ function DevicePanel({
       {acct.address && (
         <div className="qz-address">
           <Address value={acct.address} />
-          <button
-            className="qz-btn ghost small"
-            onClick={() => {
-              navigator.clipboard?.writeText(acct.address!);
-              setCopied(true);
-              setTimeout(() => setCopied(false), 1200);
-            }}
-          >
-            {copied ? "Copied" : "Copy"}
-          </button>
-          <button className="qz-iconbtn" aria-label="Refresh the balance" title="Refresh" onClick={refresh}>
-            ↻
-          </button>
+          <CopyIconButton text={acct.address} label="Copy the address" />
         </div>
       )}
       {acct.error && (
@@ -749,35 +762,269 @@ function SponsorPending({ wallet, req, own, onDone }: { wallet: QuazarWallet; re
   );
 }
 
+/** An amount of a token for people: at most 6 decimals, no trailing zeros. */
+function fmtUnits(v: bigint, decimals: number) {
+  const t = formatUnits(v, decimals);
+  const [i, f = ""] = t.split(".");
+  const fr = f.slice(0, 6).replace(/0+$/, "");
+  return fr ? `${i}.${fr}` : i;
+}
+
+/** Tokens added by the user, kept per device; the built-in list (the devnet's test tokens) is in the config. */
+function useTokens(store: Store | null, cfg: QuazarConfig | null) {
+  const [added, setAdded] = useState<TokenInfo[]>([]);
+  useEffect(() => {
+    store?.get<TokenInfo[]>("tokens").then((v) => setAdded(v ?? []));
+  }, [store]);
+  const builtin = cfg?.tokens ?? [];
+  const all = useMemo(() => {
+    const seen = new Set<string>();
+    return [...builtin, ...added].filter((t) => {
+      const k = t.address.toLowerCase();
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+  }, [builtin, added]);
+  const add = async (t: TokenInfo) => {
+    const next = [...added.filter((x) => x.address.toLowerCase() !== t.address.toLowerCase()), t];
+    await store?.set("tokens", next);
+    setAdded(next);
+  };
+  const remove = async (address: Address) => {
+    const next = added.filter((x) => x.address.toLowerCase() !== address.toLowerCase());
+    await store?.set("tokens", next);
+    setAdded(next);
+  };
+  return { all, builtin, added, add, remove };
+}
+
+/** Token balances of this account, by lower-case contract address. */
+function useTokenBalances(wallet: QuazarWallet | null, address: Address | undefined, tokens: TokenInfo[], tick: number) {
+  const [balances, setBalances] = useState<Record<string, bigint | undefined>>({});
+  useEffect(() => {
+    if (!wallet || !address) return;
+    let live = true;
+    Promise.all(tokens.map(async (t) => [t.address.toLowerCase(), await wallet.tokenBalance(t.address, address).catch(() => undefined)] as const)).then(
+      (rows) => live && setBalances(Object.fromEntries(rows)),
+    );
+    return () => {
+      live = false;
+    };
+  }, [wallet, address, tokens, tick]);
+  return balances;
+}
+
+/** ETH and every listed token with this account's balance. Clicking one shows it on the main
+ *  balance above (and Send opens with it); a row at the top adds a token by contract address. */
+function Tokens({
+  wallet,
+  address,
+  ethBalance,
+  tokens,
+  builtin,
+  balances,
+  selected,
+  onSelect,
+  onAdd,
+  onRemove,
+  refresh,
+}: {
+  wallet: QuazarWallet;
+  address?: Address;
+  ethBalance?: bigint;
+  tokens: TokenInfo[];
+  builtin: TokenInfo[];
+  balances: Record<string, bigint | undefined>;
+  selected: Address | "eth";
+  onSelect: (a: Address | "eth") => void;
+  onAdd: (t: TokenInfo) => Promise<void>;
+  onRemove: (a: Address) => Promise<void>;
+  refresh: () => void;
+}) {
+  const { status, busy, run } = useTask();
+  const isBuiltin = (t: TokenInfo) => builtin.some((b) => b.address.toLowerCase() === t.address.toLowerCase());
+
+  // add a token: paste the contract address, the wallet reads it, then you confirm
+  const [addr, setAddr] = useState("");
+  const [found, setFound] = useState<TokenInfo | null>(null);
+  const [problem, setProblem] = useState("");
+  useEffect(() => {
+    setFound(null);
+    setProblem("");
+    if (addr === "") return;
+    if (!isAddress(addr)) return setProblem("Not an address: 0x followed by 40 hex characters.");
+    let live = true;
+    wallet
+      .tokenInfo(addr as Address)
+      .then((t) => live && setFound(t))
+      .catch((e: any) => live && setProblem(e?.message ?? String(e)));
+    return () => {
+      live = false;
+    };
+  }, [addr, wallet]);
+  const already = found && tokens.some((t) => t.address.toLowerCase() === found.address.toLowerCase());
+  const sel = selected === "eth" ? undefined : tokens.find((t) => t.address.toLowerCase() === selected.toLowerCase());
+
+  return (
+    <section className="qz-section qz-tokens">
+      <div className="qz-addrow">
+        <input
+          className="qz-input mono"
+          placeholder="Add a token: paste its contract address 0x..."
+          aria-label="Add a token by contract address"
+          value={addr}
+          aria-invalid={!!problem}
+          onChange={(e) => setAddr(e.target.value.trim())}
+        />
+      </div>
+      {problem && <em className="qz-token-problem">{problem}</em>}
+      {found && (
+        <div className="qz-token-found">
+          <span className="qz-token-ico">{found.symbol.slice(0, 1).toUpperCase()}</span>
+          <div className="qz-li-main">
+            <div className="qz-token-name">
+              <b>{found.symbol}</b> <span className="qz-muted">{found.name}</span>
+            </div>
+            <div className="qz-small qz-muted">{found.decimals} decimals. Anyone can make a token with any name: check the address with where you got it.</div>
+          </div>
+          <button
+            className="qz-btn small"
+            disabled={!!already}
+            onClick={async () => {
+              await onAdd(found);
+              setAddr("");
+            }}
+          >
+            {already ? "Listed" : "Add"}
+          </button>
+        </div>
+      )}
+
+      <div className="qz-tokenlist" role="list">
+        <button className="qz-token" role="listitem" aria-pressed={selected === "eth"} onClick={() => onSelect("eth")}>
+          <span className="qz-token-ico">Ξ</span>
+          <span className="qz-token-name">
+            <b>ETH</b> <span className="qz-muted">Ether</span>
+          </span>
+          <span className="qz-token-bal qz-mono">{ethBalance !== undefined ? eth(ethBalance) : "-"}</span>
+        </button>
+        {tokens.map((t) => {
+          const bal = balances[t.address.toLowerCase()];
+          return (
+            <button className="qz-token" role="listitem" key={t.address} aria-pressed={sel?.address === t.address} onClick={() => onSelect(t.address)} title={t.address}>
+              <span className="qz-token-ico">{t.symbol.slice(0, 1).toUpperCase()}</span>
+              <span className="qz-token-name">
+                <b>{t.symbol}</b> <span className="qz-muted">{t.name}</span>
+              </span>
+              <span className="qz-token-bal qz-mono">{bal !== undefined ? fmtUnits(bal, t.decimals) : "-"}</span>
+            </button>
+          );
+        })}
+      </div>
+      <div className="qz-token-acts">
+        <span className="qz-small qz-muted qz-mono">{sel ? short(sel.address, 6) : "Native asset"}</span>
+        {!sel || isBuiltin(sel) ? (
+          <button
+            className="qz-btn ghost small"
+            disabled={!address || busy}
+            title={sel ? `Mint 100 ${sel.symbol} to this account (devnet test token)` : "Get 100 ETH from the devnet faucet"}
+            onClick={() =>
+              run(async (p) => {
+                const sym = sel?.symbol ?? "ETH";
+                p(`Getting 100 ${sym}...`);
+                if (sel) await wallet.mintTestTokens(sel.address, address!, 100n * 10n ** BigInt(sel.decimals));
+                else await wallet.faucetFund(address!, "100");
+                refresh();
+                return `Received 100 ${sym}`;
+              })
+            }
+          >
+            Get 100 {sel?.symbol ?? "ETH"}
+          </button>
+        ) : (
+          <button
+            className="qz-btn ghost small"
+            onClick={async () => {
+              await onRemove(sel.address);
+              onSelect("eth");
+            }}
+          >
+            Remove from the list
+          </button>
+        )}
+      </div>
+      <StatusLine s={status} />
+    </section>
+  );
+}
+
 function Send({
   wallet,
   store,
   refresh,
   accounts,
   balance,
+  tokens,
+  initialAsset,
 }: {
   wallet: QuazarWallet;
   store: Store;
   refresh: () => void;
   accounts: AccountEntry[];
   balance?: bigint;
+  tokens: TokenInfo[];
+  initialAsset?: Address | "eth";
 }) {
+  const [asset, setAsset] = useState<Address | "eth">(initialAsset ?? "eth");
   const [to, setTo] = useState("");
   const [amount, setAmount] = useState("");
   const [data, setData] = useState("");
   const [sponsored, setSponsored] = useState(false);
   const [sponsor, setSponsor] = useState("");
   const [pending, setPending] = useState<{ req: SponsorRequest; own: boolean } | null>(null);
+  const [tokenBal, setTokenBal] = useState<bigint | undefined>();
   const { status, busy, run } = useTask();
+  const token = asset === "eth" ? undefined : tokens.find((t) => t.address.toLowerCase() === asset.toLowerCase());
+  const symbol = token?.symbol ?? "ETH";
+  const decimals = token?.decimals ?? 18;
+  useEffect(() => setTokenBal(undefined), [token?.address]);
+  useEffect(() => {
+    if (!token) return;
+    let live = true;
+    const load = () => wallet.tokenBalance(token.address).then((b) => live && setTokenBal(b)).catch(() => {});
+    load();
+    // the gas of a send changes the ETH balance as well: read the token again then
+    const t = setTimeout(load, 1500);
+    return () => {
+      live = false;
+      clearTimeout(t);
+    };
+  }, [wallet, token, balance]);
+  const available = token ? tokenBal : balance;
   const toBad = to !== "" && !isAddress(to);
   const sponsorBad = sponsored && sponsor !== "" && !isAddress(sponsor);
-  const valid = isAddress(to) && /^\d*\.?\d+$/.test(amount) && Number(amount) > 0 && (!sponsored || isAddress(sponsor));
+  const amountOk = /^\d*\.?\d+$/.test(amount) && Number(amount) > 0 && (amount.split(".")[1]?.length ?? 0) <= decimals;
+  const valid = isAddress(to) && amountOk && (!sponsored || isAddress(sponsor));
   const others = accounts.filter((a) => a.index !== wallet.account);
   return (
     <section className="qz-section">
       <h1 className="qz-h1">Send</h1>
       <p className="qz-lede">Your Quazar shows the recipient, amount and fee, and signs only after you approve on the device.</p>
       <div className="qz-stack">
+        {tokens.length > 0 && (
+          <label className="qz-field">
+            <span>Asset</span>
+            <select className="qz-select" value={asset} onChange={(e) => setAsset(e.target.value as Address | "eth")}>
+              <option value="eth">ETH</option>
+              {tokens.map((t) => (
+                <option key={t.address} value={t.address}>
+                  {t.symbol} · {t.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
         <label className="qz-field">
           <span>Recipient</span>
           <input className="qz-input mono" placeholder="0x..." value={to} aria-invalid={toBad} autoFocus onChange={(e) => setTo(e.target.value.trim())} />
@@ -785,15 +1032,22 @@ function Send({
         </label>
         <label className="qz-field">
           <span>Amount</span>
-          <div className="qz-amount">
+          <div className="qz-amount" data-unit={symbol}>
             <input className="qz-input" inputMode="decimal" placeholder="0.0" value={amount} onChange={(e) => setAmount(e.target.value.trim())} />
           </div>
-          {balance !== undefined && <em>Available: {eth(balance)} ETH</em>}
+          {available !== undefined && (
+            <em>
+              Available: {token ? fmtUnits(available, decimals) : eth(available)} {symbol}
+            </em>
+          )}
+          {amount !== "" && !amountOk && <em style={{ color: "var(--stop)" }}>An amount above 0 with at most {decimals} decimals.</em>}
         </label>
-        <details className="qz-details">
-          <summary>Add call data</summary>
-          <textarea className="qz-textarea" placeholder="0x" value={data} onChange={(e) => setData(e.target.value.trim())} />
-        </details>
+        {!token && (
+          <details className="qz-details">
+            <summary>Add call data</summary>
+            <textarea className="qz-textarea" placeholder="0x" value={data} onChange={(e) => setData(e.target.value.trim())} />
+          </details>
+        )}
 
         <div className="qz-field">
           <span>Who pays the gas</span>
@@ -828,8 +1082,10 @@ function Send({
           disabled={!valid || busy}
           onClick={() =>
             run(async (p) => {
-              const call: Call = { to: to as Address, value: parseEther(amount || "0"), data: (data || "0x") as Hex };
-              const summary = `Send ${amount} ETH to ${short(to, 4)}`;
+              const call: Call = token
+                ? wallet.tokenTransferCall(token.address, to as Address, parseUnits(amount, token.decimals))
+                : { to: to as Address, value: parseEther(amount || "0"), data: (data || "0x") as Hex };
+              const summary = `Send ${amount} ${symbol} to ${short(to, 4)}`;
               if (sponsored) {
                 setPending(null);
                 const req = await wallet.requestSponsorship([call], sponsor as Address, summary, p);
@@ -885,14 +1141,14 @@ function Receive({ wallet, address, name, chainName, refresh }: { wallet: Quazar
               disabled={busy}
               onClick={() =>
                 run(async (p) => {
-                  p("Requesting 1 ETH from the devnet faucet...");
-                  await wallet.faucetFund(address, "1");
+                  p("Requesting 100 ETH from the devnet faucet...");
+                  await wallet.faucetFund(address, "100");
                   refresh();
-                  return "Received 1 ETH from the faucet";
+                  return "Received 100 ETH from the faucet";
                 })
               }
             >
-              Get 1 devnet ETH
+              Get 100 devnet ETH
             </button>
             <StatusLine s={status} />
           </>
@@ -1567,7 +1823,7 @@ function Onboarding({
                 <dt>On chain</dt>
                 <dd>{preview.deployed ? "Already deployed" : "Not yet: created when you continue (the devnet faucet pays)"}</dd>
                 <dt>Signing</dt>
-                <dd>leanSPHINCS, stateless: no signature limit</dd>
+                <dd>leanSPHINCS signatures</dd>
               </dl>
             )}
             <button
@@ -1601,7 +1857,7 @@ function Onboarding({
 
 // ------------------------------------------------------------ the app
 
-export type Tab = "activity" | "multisig" | "settings";
+export type Tab = "tokens" | "activity";
 
 export function WalletApp({
   store: base,
@@ -1631,8 +1887,12 @@ export function WalletApp({
     }
   });
   // the home screen (balance, Send / Receive / Sponsor, then these tabs) or one of the three flows
-  const [flow, setFlow] = useState<Flow | null>(incoming ? "sponsor" : null);
-  const [tab, setTab] = useState<Tab>("activity");
+  const [flow, setFlow] = useState<View | null>(incoming ? "sponsor" : null);
+  const [tab, setTab] = useState<Tab>("tokens");
+  // the asset Send opens with (set by the Send button on a token's row)
+  const [sendAsset, setSendAsset] = useState<Address | "eth" | undefined>();
+  // the asset shown on the main balance (picked in the Tokens tab; ETH by default)
+  const [asset, setAsset] = useState<Address | "eth">("eth");
   const [tick, setTick] = useState(0);
   useEffect(() => {
     loadConfig(base).then(setCfg);
@@ -1683,7 +1943,12 @@ export function WalletApp({
   const selected = accounts?.selected ?? 0;
   const wallet = useMemo(() => (cfg ? new QuazarWallet(cfg, selected) : null), [cfg, selected]);
   const refresh = useCallback(() => setTick((t) => t + 1), []);
+  const tokenList = useTokens(store, cfg);
   const acct = useAccount(wallet ?? new QuazarWallet(DEFAULT_CONFIG), tick);
+  const balances = useTokenBalances(wallet, acct.address, tokenList.all, tick);
+  const selToken = asset === "eth" ? undefined : tokenList.all.find((t) => t.address.toLowerCase() === asset.toLowerCase());
+  const selBal = selToken ? balances[selToken.address.toLowerCase()] : undefined;
+  const lcd = selToken ? (selBal !== undefined ? lcdUnits(selBal, selToken.decimals) : "-.----") : acct.balance !== undefined ? lcdEth(acct.balance) : "-.----";
   // before the early returns below: hooks must run on every render
   const security = useSecurity(wallet, !!acct.device, tick);
   // another device or another wallet than last time (deviceStore notices)
@@ -1740,6 +2005,7 @@ export function WalletApp({
 
   const select = async (index: number) => {
     setFlow(null);
+    setAsset("eth");
     await store.set("selectedAccount", index);
     setAccounts({ ...accounts, selected: index });
     const a = accounts.list.find((x) => x.index === index);
@@ -1758,9 +2024,8 @@ export function WalletApp({
   };
   const popup = mode === "popup";
   const tabs: [Tab, string][] = [
+    ["tokens", "Tokens"],
     ["activity", "Activity"],
-    ["multisig", "Multisig"],
-    ["settings", "Settings"],
   ];
   const deviceUp = !!acct.device;
   return (
@@ -1771,6 +2036,12 @@ export function WalletApp({
         <div className="qz-bar-right">
           <span className={`qz-led ${acct.address ? "on" : acct.error ? "off" : ""}`}>{cfg.chainName}</span>
           <span className={`qz-led ${deviceUp ? "on" : acct.address || acct.error ? "off" : ""}`}>{deviceUp ? "Device" : "No device"}</span>
+          <button className="qz-iconbtn" title="Settings" aria-label="Settings" aria-pressed={flow === "settings"} onClick={() => setFlow("settings")}>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z" />
+            </svg>
+          </button>
           {headerExtra}
         </div>
       </header>
@@ -1781,25 +2052,71 @@ export function WalletApp({
               <button className="qz-btn ghost small" onClick={() => setFlow(null)}>
                 ← Back
               </button>
-              <span className="qz-flowbar-bal qz-mono qz-small qz-muted">
-                {accountName(selected)} · {acct.balance !== undefined ? eth(acct.balance) : "-"} ETH
-              </span>
+              {flow === "settings" ? (
+                <span className="qz-flowbar-title">Settings</span>
+              ) : (
+                <span className="qz-flowbar-bal qz-mono qz-small qz-muted">
+                  {accountName(selected)} · {acct.balance !== undefined ? eth(acct.balance) : "-"} ETH
+                </span>
+              )}
             </div>
             <main className="qz-main">
-              {flow === "send" && <Send key={selected} wallet={wallet} store={store} refresh={refresh} accounts={accounts.list} balance={acct.balance} />}
+              {flow === "send" && (
+                <Send
+                  key={`${selected}-${sendAsset ?? "eth"}`}
+                  wallet={wallet}
+                  store={store}
+                  refresh={refresh}
+                  accounts={accounts.list}
+                  balance={acct.balance}
+                  tokens={tokenList.all}
+                  initialAsset={sendAsset}
+                />
+              )}
               {flow === "receive" && <Receive key={selected} wallet={wallet} address={acct.address} name={accountName(selected)} chainName={cfg.chainName} refresh={refresh} />}
               {flow === "sponsor" && <Sponsor key={selected} wallet={wallet} store={store} me={acct.address} refresh={refresh} incoming={incoming} />}
+              {flow === "multisig" && <Multisig key={selected} wallet={wallet} store={store} me={acct.address} refresh={refresh} />}
+              {flow === "settings" && (
+                <>
+                  <KeySection wallet={wallet} store={store} acct={acct} refresh={refresh} />
+                  <DeviceCheck sec={security.sec} error={security.error} deviceUp={deviceUp} />
+                  {deviceUp && (
+                    <RecoverySection
+                      wallet={wallet}
+                      refresh={refresh}
+                      onWalletChanged={() => {
+                        // another seed: the device store and accounts follow the new device key
+                        setGate("checking");
+                        retry();
+                      }}
+                    />
+                  )}
+                  <Settings
+                    cfg={cfg}
+                    extra={settingsExtra}
+                    onSave={async (c) => {
+                      await base.set("config", c);
+                      setCfg(c);
+                      refresh();
+                    }}
+                  />
+                </>
+              )}
             </main>
           </>
         ) : (
           <>
             <DevicePanel
               acct={acct}
-              refresh={refresh}
+              lcd={lcd}
+              unit={selToken?.symbol ?? "ETH"}
               popup={popup}
               security={security.sec}
               notice={setup}
-              onAction={setFlow}
+              onAction={(f) => {
+                if (f === "send") setSendAsset(selToken ? asset : "eth");
+                setFlow(f);
+              }}
               switcher={<AccountSwitcher list={accounts.list} selected={selected} onSelect={select} onAdd={add} />}
             />
             {changed && (
@@ -1825,32 +2142,22 @@ export function WalletApp({
               ))}
             </nav>
             <main className="qz-main">
-              {tab === "activity" && <Activity store={store} cfg={cfg} tick={tick} account={selected} />}
-              {tab === "multisig" && <Multisig key={selected} wallet={wallet} store={store} me={acct.address} refresh={refresh} />}
-              {tab === "settings" && <KeySection wallet={wallet} store={store} acct={acct} refresh={refresh} />}
-              {tab === "settings" && <DeviceCheck sec={security.sec} error={security.error} deviceUp={deviceUp} />}
-              {tab === "settings" && deviceUp && (
-                <RecoverySection
+              {tab === "tokens" && (
+                <Tokens
                   wallet={wallet}
+                  address={acct.address}
+                  ethBalance={acct.balance}
+                  tokens={tokenList.all}
+                  builtin={tokenList.builtin}
+                  balances={balances}
+                  selected={selToken ? asset : "eth"}
+                  onSelect={setAsset}
+                  onAdd={tokenList.add}
+                  onRemove={tokenList.remove}
                   refresh={refresh}
-                  onWalletChanged={() => {
-                    // another seed: the device store and accounts follow the new device key
-                    setGate("checking");
-                    retry();
-                  }}
                 />
               )}
-              {tab === "settings" && (
-                <Settings
-                  cfg={cfg}
-                  extra={settingsExtra}
-                  onSave={async (c) => {
-                    await base.set("config", c);
-                    setCfg(c);
-                    refresh();
-                  }}
-                />
-              )}
+              {tab === "activity" && <Activity store={store} cfg={cfg} tick={tick} account={selected} />}
             </main>
           </>
         )}
