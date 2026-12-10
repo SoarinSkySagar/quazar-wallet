@@ -1,0 +1,32 @@
+[package]
+name = "dabao-pintest"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Breadboard continuity tester for the Dabao header pins (temporary, not part of Quazar)"
+
+# Built on its own, then handed to xous-core's xtask as a binary, like the Quazar app.
+[workspace]
+
+[[bin]]
+name = "pintest"
+path = "src/main.rs"
+
+[dependencies]
+log = "0.4.14"
+xous = "0.9.71"
+log-server = { package = "xous-api-log", version = "0.1.70" }
+bao1x-api = { path = "../../xous-core/libs/bao1x-api", features = ["std"] }
+utralib = { version = "0.1.27", default-features = false, features = ["std"] }
+
+[features]
+bao1x = ["utralib/bao1x"]
+
+[patch.crates-io]
+utralib = { path = "../../xous-core/utralib" }
+svd2utra = { path = "../../xous-core/svd2utra" }
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+opt-level = "s"
