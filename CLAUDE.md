@@ -86,7 +86,9 @@ addresses to `companion/packages/core/src/devnet.json`). Chain ID 3151908, endpo
   (left 0, right 1); flows in `flows.rs` behind the `Io` trait (unit tests script the presses):
   8-bit signing PIN (SET_PIN 0x0E set/change, RESET_PIN 0x0F = 24 words then new PIN), asked after
   Approve on every SIGN_*; NO_PIN 13 / PIN_LOCKED 14; 5 wrong -> signing locked (no wipe) until a
-  reset; attempts on one-way counter 232, record in slots 304/305. SHOW_PHRASE 0x0A (PIN first),
+  reset; attempts on one-way counter 232, record in slots 304/305. Public keys: slots 306..313 hold
+  each account's generation-0 key record (`Signer::public_key_record`: PK.root + a seed-keyed tag),
+  loaded at boot so a restart builds no key (SET_ASSET 0x14: the token shown on the home screen). NEW_WALLET 0x15 (a brand new or erased device has no seed: it makes none by itself, answers NO_WALLET 15 to everything needing it until NEW_WALLET shows the 24 words on its screen, or RESTORE; WIPE returns to that state; GET_SECURITY v3 has a `wallet` byte), SHOW_PHRASE 0x0A (PIN first), SHOW_KEY 0x16 (PIN first, an account key's SK.seed as hex on the device only; refused in passphrase mode),
   RESTORE 0x0B (binary search over the BIP-39 list), WIPE 0x0C, PASSPHRASE 0x0D (RAM only).
   No pairing: the bridge relays for any local client (the user chose this). Emulator tests set
   PIN 0b1011_0010, then change it.

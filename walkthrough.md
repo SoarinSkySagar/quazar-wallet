@@ -293,8 +293,9 @@ make web-emu
 
 This builds the emulator firmware (`make firmware-emu`) and starts, in one terminal:
 
-1. the **emulator** (log: `firmware/dabao-app-quazar/target/emu.log`). On first start the app
-   creates a seed and saves it in the state file, then derives Account 1's key.
+1. the **emulator** (log: `firmware/dabao-app-quazar/target/emu.log`). A fresh state file has
+   no wallet: the app waits for *Create a new wallet* (or a restore) in the website, then saves
+   the seed in the state file and derives Account 1's key.
 2. the **bridge with the device window**. It connects to the emulator on :7610 and shows
    the device's screen, which the firmware draws itself (see 4.2).
 3. the **wallet website** on **http://localhost:5173**.
@@ -377,11 +378,18 @@ sitting in the bootloader (the same as pressing PROG) and opens the screen.
    sure. A plain seed left by older firmware (slots 300/301) is wrapped on the first boot
    with this firmware and its plain slots are wiped, so the wallet stays the same. The seed
    never leaves the chip; no command exports it.
-3. **Account 1's key.** The worker thread builds Account 1's leanSPHINCS key straight away:
-   its top tree, 271,361 Keccak permutations on the CPU, with a **KEY** progress screen. The
-   key stays in memory, so signing never repeats this work.
+3. **Account 1's key.** The very first time (or after a restore or a new seed), the worker
+   thread builds Account 1's leanSPHINCS key straight away: its top tree, 271,361 Keccak
+   permutations on the CPU, with a **KEY** progress screen. The device then **keeps each
+   account's public key** in its keystore (slots 306 to 313, a 32-byte record: `PK.root` and a
+   tag only this seed can make), so a restart takes the public key back with two hashes, shows
+   the account and checks addresses at once, and doesn't answer "busy" for 20 seconds. The
+   secret signing key is not stored: signing rebuilds it behind the approval and PIN screens, as
+   it always did, and it then stays in memory. A record of another seed (a restored wallet, a
+   passphrase wallet) fails its tag and is ignored.
 4. **Home screen.** It shows the account, its **ETH balance** in large digits and its
-   **address**. The wallet sends the balance and address (`SET_HOME`) whenever it refreshes;
+   **address**. When you pick a token in the wallet's Tokens tab, the wallet sends its balance and
+   symbol (`SET_ASSET`) and the home screen shows that instead of ETH. The wallet sends the balance and address (`SET_HOME`) whenever it refreshes;
    the device recomputes the address from its own key (the factory's CREATE2 rule) and shows a
    red warning instead of an address that isn't its own. A status line appears only when there
    is something to say: *Waiting for the Quazar app* until the wallet first connects, a red
@@ -453,6 +461,13 @@ hardware.
 
 Open http://localhost:5173.
 
+- **Set up your Quazar.** A new or erased device has no wallet at all, and the page says
+  so. **Create a new wallet** makes the seed on the device and shows its 24 words on the
+  device's own screen (6 per page; write them on paper). **Restore from recovery words**
+  takes them in on the device with its two buttons (see 6.8). Nothing secret is typed in,
+  shown in or stored by the page: it only keeps public keys and addresses. Then the PIN, then
+  *Create wallet* below. To use a different wallet later, erase the device (Settings,
+  Recovery) and set it up again; the page keeps each device's data apart.
 - **Set your signing PIN.** A new (or erased) device has no PIN yet, so the page asks for
   one first: click **Set PIN on the device** and choose it there, 8 presses (left = 0,
   right = 1), then the same 8 again. The device asks for it after you approve every
@@ -627,25 +642,28 @@ the screen, so the laptop sees it too, and the device says so on those screens.
   the right PIN is refused until you reset it with your words (5 tries out of 256: a thief
   guesses right about 2% of the time). The wallet itself is untouched. The PIN record is a
   salted hash in the key store.
-- **Change PIN.** Settings → Recovery: the current PIN, then the new one twice.
+- **Change PIN.** Settings → Recovery (Settings opens as a list of groups: Signing key, Recovery, Device check, Network and device; Recovery is a list of actions): the current PIN, then the new one twice.
 - **Forgot PIN.** Settings → Recovery: enter this wallet's **24 recovery words** on the
   device (the same word-by-word search as a restore, about 12 presses a word). If they are
   this wallet's, you choose a new PIN, which also unlocks signing. Another wallet's words
   change nothing.
-- **Show recovery words.** The PIN again (it counts as a try), a warning, then the **24
+- **View recovery words.** The PIN again (it counts as a try), a warning, then the **24
   BIP-39 words**, 6 per page (right = next, left = back). Write them on paper. They never
   go to the laptop as data; on the virtual display the laptop sees the pixels.
-- **Restore from 24 words.** Replaces the device's wallet. Each word is found by **binary
+- **Restore from 24 words.** Only offered while setting up a device with no wallet (to switch wallets, erase first). Each word is found by **binary
   search** over the 2,048-word list: the device shows a word from the middle of what's left
   and you answer *my word comes earlier* (left) or *this word or later* (right). 11 answers
   find any word, then you confirm it (12 presses a word, about 290 in all). The BIP-39
   checksum is checked at the end; a wrong word means start over.
-- **Use a passphrase.** The same 24 words plus a passphrase give a completely separate set
-  of accounts (a "hidden wallet"). The passphrase is entered character by character with the
-  same search over the printable ASCII characters (7 answers each, *DONE* first), isn't
-  stored, and lasts until the device restarts. The home screen says *Wallet: Passphrase*.
+- **View private key.** The PIN, a warning, then the 32 secret bytes of the selected
+  account's current key as hex, 8 digits a row, on the device only. The 24 words are the
+  safer backup; this key is for one account and one key generation.
 - **Erase device.** Two confirmations (*KEEP* is the safe side), then the seed and PIN are
-  deleted and a new seed comes from the TRNG; the wallet then asks you to set a new PIN.
+  deleted and the device goes back to having no wallet; the app then shows the setup screen
+  (create a new wallet or restore).
+- **Erase everything.** The same device erase, and the app forgets everything it saved (accounts,
+  tokens, activity, multisigs, settings), keeping only the network settings. Back up the 24
+  words first.
 
 ---
 
@@ -975,6 +993,9 @@ progress, and the client polls `RESULT` (0x20) until the job finishes.
 | 0x0E | SET_PIN | choose the signing PIN on the device, or change it (current PIN first) |
 | 0x0F | RESET_PIN | forgot it: this wallet's 24 words on the device, then a new PIN |
 | 0x13 | SET_HOME | balance and address for the home screen; the device checks the address against its key |
+| 0x16 | SHOW_KEY | account u32, generation u32: the PIN, then that key's 32 secret bytes as hex on the device's screen only |
+| 0x15 | NEW_WALLET | a device with no wallet makes one and shows its 24 words on its own screen; every command that needs the seed answers NO_WALLET (15) until then |
+| 0x14 | SET_ASSET | a token's balance, decimals and symbol for the home screen, shown in place of the ETH balance (an empty symbol goes back to ETH) |
 
 Every SIGN_* asks for the PIN on the device after Approve: NO_PIN (13) before one is set,
 PIN_LOCKED (14) after 5 wrong in a row.

@@ -101,7 +101,9 @@ are in developer mode; [section 9](#9-what-is-not-protected-yet) spells out what
 
 ## 3. The seed: made, sealed and backed up on the chip
 
-- **Made by the TRNG.** On first start the app takes 32 bytes from the chip's true random
+- **Made by the TRNG.** A brand new (or erased) device makes no wallet by itself: it waits
+  until you choose *Create a new wallet* (or *Restore* from your words) in the companion app.
+  Then the app takes 32 bytes from the chip's true random
   number generator, mixes in the kernel's hardware entropy pool (SHA-256), and turns them
   into a 24-word BIP-39 phrase. The host never supplies or sees seed material.
 - **Sealed by the key store.** The seed is stored only **AES-KWP wrapped** (key-store slots
