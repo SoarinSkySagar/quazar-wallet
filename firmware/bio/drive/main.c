@@ -1,15 +1,15 @@
 // Test core: presses the buttons electrically (board self-test only).
 //
-// Pops commands from FIFO2: bit 17 = hold the right button (BIO 13, PB2) low,
-// bit 16 = hold the left button (BIO 14, PB1) low, bits 15:0 = for how many quanta
+// Pops commands from FIFO2: bit 17 = hold the right button (BIO 2, PB2) low,
+// bit 16 = hold the left button (BIO 1, PB1) low, bits 15:0 = for how many quanta
 // (1 ms each). A released button goes back to input, where the pull-up makes it high, as
 // a real button does. The button engine owns FIFO3, so the end of each command is signalled
 // through event bit 0 (the host waits on it).
 
 #include "bio.h"
 
-#define LEFT  (1u << 14)
-#define RIGHT (1u << 13)
+#define LEFT  (1u << 1)
+#define RIGHT (1u << 2)
 
 int main(void) {
     set_gpio_mask(LEFT | RIGHT);

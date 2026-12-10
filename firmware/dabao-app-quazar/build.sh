@@ -9,6 +9,8 @@
 #   --vdisplay[=true|false]   approval screen on the laptop (tools/quazar_display.py).
 #                             Default: true (no real display yet). With false the firmware has no
 #                             approval UI and refuses to sign, unless --panel.
+#   --panel-udma              like --panel, drawing through the chip's hardware SPI (uDMA SPI2) and
+#                             polling the buttons from the CPU instead of using the BIO engines
 #   --panel                   the ST7789 panel + two buttons on the board (src/panel.rs; untested
 #                             on hardware until the panel is wired). Use with --vdisplay=false.
 set -e
@@ -17,13 +19,15 @@ XOUS=$(cd ../../xous-core 2>/dev/null && pwd) || { echo "xous-core submodule mis
 what=all
 vdisplay=true
 panel=false
+udma=false
 for arg in "$@"; do
     case "$arg" in
         emu|device|all) what=$arg ;;
         --vdisplay|--vdisplay=true) vdisplay=true ;;
         --vdisplay=false|--no-vdisplay) vdisplay=false ;;
         --panel) panel=true ;;
-        *) echo "usage: $0 [emu|device|all] [--vdisplay[=true|false]] [--panel]" >&2; exit 2 ;;
+        --panel-udma) panel=true; udma=true ;;
+        *) echo "usage: $0 [emu|device|all] [--vdisplay[=true|false]] [--panel|--panel-udma]" >&2; exit 2 ;;
     esac
 done
 if [ "$vdisplay" = true ]; then
@@ -38,6 +42,7 @@ else
 fi
 panel_feat=()
 [ "$panel" = true ] && panel_feat=(--features panel)
+[ "$udma" = true ] && panel_feat=(--features panel,panel-udma)
 # the source revision the device reports (CMD_GET_SECURITY, info): compare it with the release
 export QUAZAR_GIT=$(git -C ../.. describe --always --dirty --tags 2>/dev/null || echo unknown)
 echo "firmware id: $QUAZAR_GIT"

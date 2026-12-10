@@ -1,7 +1,9 @@
 // Button engine for a Baochip-1x BIO core: the wallet's two physical buttons.
 //
-//   left  (Reject / 0) = BIO 14 (PB1)
-//   right (Approve / 1) = BIO 13 (PB2)
+//   left  (Reject / 0) = BIO 1 (PB1)
+//   right (Approve / 1) = BIO 2 (PB2)
+//
+// BIO n is pad PBn for n < 16 and PC(n-16) above (baochip/dabao docs/pinout/pins.csv).
 //
 // Both are active low (to GND, with the chip's pull-ups). The core samples them once per
 // quantum (the host sets 1 kHz: one tick per millisecond), so the timing is exact however
@@ -15,8 +17,8 @@
 
 #include "bio.h"
 
-#define LEFT  (1u << 14)
-#define RIGHT (1u << 13)
+#define LEFT  (1u << 1)
+#define RIGHT (1u << 2)
 #define DEBOUNCE 10
 #define MAX_HELD 0xffffffu
 

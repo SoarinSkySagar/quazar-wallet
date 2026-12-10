@@ -918,6 +918,16 @@ impl App {
     }
 
     fn info(&mut self) -> Vec<u8> {
+        fn approval_text() -> String {
+            #[cfg(all(target_os = "xous", feature = "panel"))]
+            return format!("the panel and buttons on the board (panel: {})", panel::status());
+            #[allow(unreachable_code)]
+            if ui::Ui::enabled() {
+                "virtual display (vdisplay; dev only, the laptop draws the screen)".into()
+            } else {
+                "none: signing is refused".into()
+            }
+        }
         let state = if cfg!(target_os = "xous") {
             format!("keystore slots, PIN attempts in one-way counter {}", storage::PIN_OWC)
         } else {
@@ -935,11 +945,7 @@ impl App {
             storage::WRAP_SLOT + 1,
             if self.signer.perm_mut().has_hw() { "available" } else { "not available" },
             if self.signer.perm_mut().has_bio() { "running on a BIO core" } else { "not available" },
-            if ui::Ui::enabled() {
-                "virtual display (vdisplay; dev only, the laptop draws the screen)"
-            } else {
-                "none: signing is refused"
-            },
+            approval_text(),
             self.security.describe(),
         );
         protocol::response(Status::Ok, text.as_bytes())

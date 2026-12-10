@@ -45,6 +45,9 @@ vdisplay = []
 # The ST7789 panel and two buttons on the board (`src/panel.rs`): the screen and the presses
 # stay on the device. Build with `./build.sh device --vdisplay=false --panel`.
 panel = []
+# With `panel`: draw through the chip's hardware SPI (uDMA SPI2, `Panel`) instead of the BIO display
+# engine, and poll the buttons from the CPU. `./build.sh device --panel-udma`.
+panel-udma = ["panel"]
 board-dabao = ["usb-bao1x", "bao1x-api", "keystore-api", "xous-ipc", "bao1x-hal", "utralib/std"]
 bao1x = ["utralib/bao1x"]
 

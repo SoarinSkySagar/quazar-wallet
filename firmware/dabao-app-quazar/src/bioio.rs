@@ -11,7 +11,7 @@
 use crate::bioproto::{self, Press};
 use bao1x_api::bio::*;
 use bao1x_api::bio_resources::*;
-use bao1x_api::{IoSetup, IoxDir, IoxEnable, IoxFunction, IoxHal, IoxPort};
+use bao1x_api::{IoSetup, IoxDir, IoxEnable, IoxFunction, IoxHal, IoxPort, IoxValue};
 use bao1x_hal::bio::{Bio, CoreCsr};
 use std::time::{Duration, Instant};
 use utralib::utra::bio_bdma;
@@ -37,8 +37,9 @@ mod code {
 
 /// Display pins (BIO numbers): SCK PC0, MOSI PC1, DC PC2, CS PC3.
 pub const DISPLAY_PINS: [u8; 4] = [16, 17, 18, 19];
-/// Button pins (BIO numbers): left PB1 = 14, right PB2 = 13.
-pub const BUTTON_PINS: [u8; 2] = [14, 13];
+/// Button pins (BIO numbers): left PB1 = 1, right PB2 = 2 (BIO n is pad PBn for n < 16,
+/// PC(n-16) above: baochip/dabao docs/pinout/pins.csv).
+pub const BUTTON_PINS: [u8; 2] = [1, 2];
 
 fn mask(pins: &[u8]) -> u32 {
     pins.iter().fold(0, |m, p| m | 1 << p)
@@ -244,6 +245,25 @@ fn button_test(fifos: &mut Fifos) -> Result<String, String> {
         ("both 200 ms", &[(L | R, 200), (0, 30)], &[(false, 200), (true, 200)]),
     ];
     let mut report = Vec::new();
+    // The pads: while the drive core holds one button low, the CPU must read that button's pad
+    // (PB1 left, PB2 right) low through the IOX and the other one high. The cases below only
+    // show that the two cores agree on BIO numbers, which they would for any wrong pair of pins.
+    let iox = IoxHal::new();
+    let mut pads_ok = true;
+    let mut pads = Vec::new();
+    for (name, lvl) in [("left", L), ("right", R)] {
+        fifos.push2(lvl | 300);
+        std::thread::sleep(Duration::from_millis(100));
+        let low = |pin| matches!(iox.get_gpio_pin_value(IoxPort::PB, pin), IoxValue::Low);
+        let (pb1, pb2) = (low(1), low(2));
+        std::thread::sleep(Duration::from_millis(250));
+        while fifos.pop3(Duration::from_millis(20)).is_some() {}
+        let want_left = lvl == L;
+        pads_ok &= pb1 == want_left && pb2 == !want_left;
+        let lvl_name = |l: bool| if l { "low" } else { "high" };
+        pads.push(format!("{name} held: PB1 {}, PB2 {}", lvl_name(pb1), lvl_name(pb2)));
+    }
+    report.push(format!("{} pads: {}", if pads_ok { "ok  " } else { "FAIL" }, pads.join("; ")));
     for (name, steps, want) in cases {
         for &(lvl, ms) in steps {
             fifos.push2(lvl | ms);
