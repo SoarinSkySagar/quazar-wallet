@@ -19,7 +19,7 @@ import {
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { accountAbi, accountFactoryAbi, multisigAbi, multisigFactoryAbi } from "./abis";
-import type { QuazarConfig } from "./config";
+import type { QuazarConfig, TokenInfo } from "./config";
 import { encodeSigned, MODE, sigHash, sigHashPreimage, type Frame, type FrameTx } from "./frametx";
 
 export interface Call {
@@ -135,6 +135,14 @@ export interface TokenHint {
 const ERC20_META_ABI = [
   { type: "function", name: "decimals", stateMutability: "view", inputs: [], outputs: [{ type: "uint8" }] },
   { type: "function", name: "symbol", stateMutability: "view", inputs: [], outputs: [{ type: "string" }] },
+] as const;
+
+const ERC20_ABI = [
+  ...ERC20_META_ABI,
+  { type: "function", name: "name", stateMutability: "view", inputs: [], outputs: [{ type: "string" }] },
+  { type: "function", name: "balanceOf", stateMutability: "view", inputs: [{ type: "address" }], outputs: [{ type: "uint256" }] },
+  { type: "function", name: "transfer", stateMutability: "nonpayable", inputs: [{ type: "address" }, { type: "uint256" }], outputs: [{ type: "bool" }] },
+  { type: "function", name: "mint", stateMutability: "nonpayable", inputs: [{ type: "address" }, { type: "uint256" }], outputs: [] },
 ] as const;
 
 /** The chip's security state as the firmware read it at boot (CMD_GET_SECURITY). */
@@ -413,6 +421,44 @@ export class QuazarWallet {
 
   async faucetFund(to: Address, eth = "1"): Promise<Hex> {
     const hash = await this.faucet().sendTransaction({ to, value: parseEther(eth) });
+    await this.waitPlainReceipt(hash);
+    return hash;
+  }
+
+  // ------------------------------------------------------------ tokens (ERC-20)
+
+  /** Read a token's symbol, name and decimals from its contract, or throw a message saying why it
+   *  can't be listed (no contract there, or not an ERC-20 that answers `symbol` and `decimals`). */
+  async tokenInfo(address: Address): Promise<TokenInfo> {
+    const code = await this.rpc<Hex>("eth_getCode", [address, "latest"]);
+    if (!code || code === "0x") throw new QuazarError("There is no contract at that address on this network.");
+    try {
+      const [decimals, symbol] = await Promise.all([
+        this.call<number>(address, ERC20_ABI, "decimals"),
+        this.call<string>(address, ERC20_ABI, "symbol"),
+      ]);
+      const name = await this.call<string>(address, ERC20_ABI, "name").catch(() => symbol);
+      if (!/^[A-Za-z0-9._-]{1,11}$/.test(symbol)) throw new Error("symbol");
+      if (!Number.isInteger(Number(decimals)) || Number(decimals) > 36) throw new Error("decimals");
+      return { address, symbol, name: String(name).slice(0, 40), decimals: Number(decimals) };
+    } catch {
+      throw new QuazarError("That contract doesn't look like an ERC-20 token (it has no readable symbol and decimals).");
+    }
+  }
+
+  /** `owner`'s balance of `token` (this account by default), in the token's smallest unit. */
+  async tokenBalance(token: Address, owner?: Address): Promise<bigint> {
+    return this.call<bigint>(token, ERC20_ABI, "balanceOf", [owner ?? (await this.accountAddress())]);
+  }
+
+  /** The call that sends `amount` (smallest unit) of `token` to `to`. */
+  tokenTransferCall(token: Address, to: Address, amount: bigint): Call {
+    return { to: token, value: 0n, data: encodeFunctionData({ abi: ERC20_ABI, functionName: "transfer", args: [to, amount] }) };
+  }
+
+  /** Devnet only: mint test tokens to `to` (the deployed TestToken has an open `mint`). */
+  async mintTestTokens(token: Address, to: Address, amount: bigint): Promise<Hex> {
+    const hash = await this.faucet().writeContract({ address: token, abi: ERC20_ABI, functionName: "mint", args: [to, amount] });
     await this.waitPlainReceipt(hash);
     return hash;
   }

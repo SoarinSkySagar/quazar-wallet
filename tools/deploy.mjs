@@ -6,7 +6,8 @@
 // Reads the devnet's endpoints and funded deployer key from funded.json (written by
 // `devnet/devnet.sh up`), keeps every contract already deployed at the address in
 // companion/packages/core/src/devnet.json (so accounts keep their addresses), deploys the rest
-// (LeanSphincsVerifier, QuazarFactory with the account init code, QuazarMultisigFactory), and writes
+// (LeanSphincsVerifier, QuazarFactory with the account init code, QuazarMultisigFactory, and a few
+// TestTokens: ERC-20s with an open mint, shown in the wallet as the available tokens), and writes
 // the endpoints and addresses back to devnet.json. --force deploys everything again.
 // Needs `forge build` (contracts/out) and Foundry's `cast`.
 import { execFileSync } from "node:child_process";
@@ -65,11 +66,28 @@ c.multisigFactory = live(c.multisigFactory)
   ? keep("QuazarMultisigFactory", c.multisigFactory)
   : deploy("QuazarMultisigFactory", artifact("QuazarMultisig.sol/QuazarMultisigFactory.json"));
 
+// test tokens, different decimals: the wallet lists these as the available tokens
+const TOKENS = [
+  ["Test USD", "tUSD", 6],
+  ["Test Bitcoin", "tBTC", 8],
+  ["Test Dai", "tDAI", 18],
+];
+const tokenInit = artifact("TestToken.sol/TestToken.json");
+const tokens = TOKENS.map(([name, symbol, decimals]) => {
+  const old = (config.tokens ?? []).find((t) => t.symbol === symbol);
+  const address =
+    old && live(old.address)
+      ? keep(`TestToken ${symbol}`, old.address)
+      : deploy(`TestToken ${symbol}`, tokenInit + cast("abi-encode", "constructor(string,string,uint8)", name, symbol, String(decimals)).slice(2));
+  return { address, symbol, name, decimals };
+});
+
 const next = {
   chainId: Number(cast("chain-id", "--rpc-url", RPC)),
   rpcUrl: RPC,
   explorerUrl: funded.explorerUrl ?? config.explorerUrl,
   contracts: c,
+  tokens,
   devnetFaucetKey: KEY,
 };
 writeFileSync(CONFIG, JSON.stringify(next, null, 2) + "\n");
