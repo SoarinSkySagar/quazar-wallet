@@ -15,12 +15,14 @@
 //!   collide, and the QuazarAccount contract checks ERC-1271 signatures the same way.
 //! * **Constant verify cost.** Every signature verifies in 491 keccak256 calls (515
 //!   permutations), ~130k gas in the shared verifier: there is no gas guard to re-sign for.
-//! * **Fault checks.** A glitched hash in a FORS or lower tree can give a signature that
-//!   verifies while a one-time key signs a second value (the "grafting trees" attack), so
-//!   with [`Policy::double_sign`] every signature is made twice and compared. It is then
-//!   verified with the signing backend and, with [`Policy::cpu_check`], once more with the
-//!   software Keccak on the CPU, so a faulty or glitched hash engine (the Baochip's combohash
-//!   or BIO core) can't release a signature the honest public key doesn't accept.
+//! * **Fault checks.** Every signature is made once, then verified with the signing backend
+//!   and, with [`Policy::cpu_check`], once more with the software Keccak on the CPU, so a
+//!   faulty hash engine (the Baochip's combohash or BIO core) can't release a signature the
+//!   honest public key doesn't accept. Signatures are **not** made twice and compared: a
+//!   glitched hash in a FORS or lower tree can give a signature that still verifies while a
+//!   one-time key signs a second value (the "grafting trees" fault attack), and only a second
+//!   pass catches that. It was dropped to halve the signing time, so that attack needs a
+//!   physical fault injector against the device.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -50,8 +52,6 @@ pub const KEY_CACHE: usize = 2;
 /// Signing policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Policy {
-    /// Make every signature twice and compare (against the grafting-trees fault attack).
-    pub double_sign: bool,
     /// Verify every signature again with the software Keccak (`SoftKeccak`), independent of
     /// the signing backend, before releasing it.
     pub cpu_check: bool,
@@ -59,7 +59,7 @@ pub struct Policy {
 
 impl Default for Policy {
     fn default() -> Self {
-        Self { double_sign: true, cpu_check: true }
+        Self { cpu_check: true }
     }
 }
 
@@ -287,10 +287,6 @@ impl<P: Permutation> Signer<P> {
         self.key(path)?;
         let (ctx, sk) = (&mut self.ctx, &self.cached[0].1);
         let mut ok = sk.sign_into(ctx, &digest, out);
-        if ok && policy.double_sign {
-            let mut again = alloc::boxed::Box::new([0u8; SIG_LEN]);
-            ok = sk.sign_into(ctx, &digest, &mut again) && again[..] == out[..];
-        }
         let pk = sk.public_key();
         ok = ok && verify(ctx, &pk, &digest, &out[..]);
         if ok && policy.cpu_check {

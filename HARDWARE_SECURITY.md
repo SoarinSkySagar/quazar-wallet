@@ -144,7 +144,7 @@ and kept in memory. The work runs on several parts of the chip:
 | **BIO core** (PicoRV32) | Keccak in C on a separate small core, a second, independent piece of silicon | 492 µs |
 
 Measured on the board (2026-11-15): a hardened signature (two passes, compared, verified on the
-engine and on the CPU) takes **25.5 s** with the engine and the CPU in parallel; building a key's
+engine and on the CPU; the second pass has since been removed) took **25.5 s** with the engine and the CPU in parallel; building a key's
 top tree at boot takes **22.5 s** on the CPU (~12,000 permutations/s). The per-permutation
 figures above were measured with the earlier SPHINCS- C12 signer and carry over. The device starts signing as soon as a request arrives, behind the approval and PIN
 screens, and releases the signature only after Approve and the right PIN (a reject, a timeout
@@ -155,14 +155,17 @@ came 4.5 s after the last press (25.7 s of signing in all).
 **Fault-attack defences.** A glitch during hash-based signing can produce a faulty signature,
 and faulty signatures can leak key material. Every signature therefore:
 
-1. is computed **twice** and the two results compared;
-2. is **verified** against the public key with the signing engine;
-3. is **verified again on the CPU** with the software Keccak (`Policy::cpu_check`), against a
+1. is **verified** against the public key with the signing engine;
+2. is **verified again on the CPU** with the software Keccak (`Policy::cpu_check`), against a
    key that was itself **derived on the CPU**, never on the engine.
 
+Signatures are made once; they used to be computed twice and compared, which was dropped to
+halve the signing time. That leaves the "grafting trees" fault attack (a glitch that gives a
+valid signature signing a second value) open against an attacker with a physical fault injector.
+
 A hashing engine that is faulty or tampered with in a consistent way would pass its own
-checks, but not the third one. On any mismatch the signature is wiped and the screen shows
-**FAULT: Signature withheld**. A unit test proves the third check catches a consistently wrong
+checks, but not the second one. On any mismatch the signature is wiped and the screen shows
+**FAULT: Signature withheld**. A unit test proves the second check catches a consistently wrong
 engine that the first two miss.
 
 **Stateless keys: nothing to count.** leanSPHINCS allows 2^30 signatures per key, centuries

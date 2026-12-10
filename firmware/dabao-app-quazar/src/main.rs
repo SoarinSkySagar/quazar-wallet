@@ -355,7 +355,7 @@ impl App {
                     "SIGNED",
                     vec![
                         if ms < 1000 { format!("{ms} ms on the chip") } else { format!("{:.1} s on the chip", ms as f32 / 1000.0) },
-                        "Checked twice before release".into(),
+                        "Checked before release".into(),
                     ],
                 );
                 self.refresh_idle(path);
@@ -924,7 +924,7 @@ impl App {
             "host file (emulator, not secret, not one-way)".into()
         };
         let text = format!(
-            "{VERSION}\nseed: {} (TRNG entropy, keystore slots {}..={})\nstate: {state}\nscheme: leanSPHINCS, stateless (no signature counters)\ncombohash engine: {}\nBIO keccak worker: {}\napproval: {}\nfault checks: each signature made twice and compared, verified by the signing engine, then again on the CPU (software Keccak)\n{}",
+            "{VERSION}\nseed: {} (TRNG entropy, keystore slots {}..={})\nstate: {state}\nscheme: leanSPHINCS, stateless (no signature counters)\ncombohash engine: {}\nBIO keccak worker: {}\napproval: {}\nfault checks: each signature verified by the signing engine, then again on the CPU (software Keccak); not signed twice\n{}",
             match self.origin {
                 storage::SeedOrigin::Created => "created on this boot",
                 storage::SeedOrigin::Loaded => "loaded from the keystore",

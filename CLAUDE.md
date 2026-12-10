@@ -63,8 +63,9 @@ addresses to `companion/packages/core/src/devnet.json`). Chain ID 3151908, endpo
   pk words carry the value in the high 16 bytes (low half must be zero).
 - Costs: key generation 271,361 permutations (the top tree: `SigningKey` keeps all its levels,
   ~33 KiB); one signing pass 225k–268k permutations (FORS ~74k, two 256-leaf trees ~68k each,
-  counter searches); the device signs twice and compares (grafting-trees fault defence, see
-  `quazar_signer` docs). Verify: a constant 515 permutations / 491 keccak256 calls; the
+  counter searches); the device signs once (the double-sign / compare defence against the
+  grafting-trees fault attack was removed to halve the time) and verifies the result on the
+  engine and again on the CPU. Verify: a constant 515 permutations / 491 keccak256 calls; the
   verifier alone ~130k gas, a full QuazarAccount VERIFY frame 136.7k (devnet receipt).
 - Key derivation (quazar-signer): `root = HMAC-SHA512("quazar/leansphincs/v1", bip39_seed)`,
   `SK.seed = HMAC-SHA512(root, "sk_seed" | account_be32 | generation_be32)[..32]`
@@ -149,7 +150,7 @@ addresses to `companion/packages/core/src/devnet.json`). Chain ID 3151908, endpo
 - `crates/c12` and `crates/lean-sphincs` (and future device crates) stay `no_std` (lean-sphincs
   uses `alloc` for the cached top tree), `#![forbid(unsafe_code)]`
   unless a hardware driver needs `unsafe` (keep that in the driver crate).
-- Device-side signing goes through `quazar-signer` (domain separation, double signing and
+- Device-side signing goes through `quazar-signer` (domain separation and
   CPU re-verification). Never add an API that signs a bare host-supplied 32-byte value.
 - Account contract opcodes: ethrex bogota-devnet-2 matches the EIP-8141 text (APPROVE 0xaa,
   TXPARAM 0xb0, FRAMEPARAM 0xb3, SIGPARAM 0xb4, SIGDATACOPY 0xb5; `verbatim` puts the first

@@ -157,7 +157,7 @@ flowchart LR
 | Seed to mnemonic to seed bytes | BIP-39 (24 words), PBKDF2-HMAC-SHA512 | main CPU | standard derivation, so a backup format exists later |
 | Per-key secrets | HMAC-SHA512, label `quazar/leansphincs/v1`, per (account, key generation) | main CPU | 8 accounts × 4 keys from one seed |
 | Transaction signature | **leanSPHINCS** (hash-based, post-quantum), 225k–268k Keccak permutations per pass | **combohash engine + CPU in parallel** | quantum-safe, and cheap enough to verify on chain |
-| Fault checks | each signature made twice and compared, verified by the signing engine, then **verified again with the CPU's software Keccak** | engine + CPU | a glitched or faulty engine can't release a signature the honest key doesn't accept |
+| Fault checks | each signature verified by the signing engine, then **verified again with the CPU's software Keccak** (signed once, not twice) | engine + CPU | a glitched or faulty engine can't release a signature the honest key doesn't accept |
 | Chip lifecycle | developer mode, paranoid mode, PQ-boot, glitch alarms | Baochip **one-way counters** (boot-owned) | shown on the device and in the companion ([10](#10-verify-your-device)) |
 | Keccak-f[1600] permutation | the core of every leanSPHINCS hash | combohash engine (SHA3 mode) and CPU together; optionally a **BIO core** | the engine and CPU each permute half of the hashes, 1.46× faster |
 | Signing PIN attempts | counted before each check | Baochip **one-way counter** 232 | cutting the power can't hide a wrong guess |
@@ -516,7 +516,7 @@ seven-segment digits, like the device's home screen. Use
    it isn't done by then, the screen shows **SIGNING** with a bar that continues from the
    work already done.
 6. **Signing:**
-   - **leanSPHINCS signature.** It is made over the sig hash, twice, and the two compared. On
+   - **leanSPHINCS signature.** It is made once over the sig hash. On
      the board the Keccak work is split between the combohash engine and the CPU.
    - **Constant verify cost.** Every signature verifies in the same 515 permutations, so
      every one fits the 300k verify budget.
@@ -869,9 +869,10 @@ That only happens if the chip's lifecycle changes, not on reflashing Quazar.
 
 Hash-based signatures have a known weak spot: a glitch (a voltage or clock fault) during
 signing can produce a faulty signature, and faulty signatures can leak key material. The
-signer signs each message twice and compares (a glitch off the signing path can give a
-signature that verifies yet makes a one-time key sign twice), then verifies the signature
-with the same engine. The firmware adds an independent check: it derives keys on the CPU, and
+signer signs each message once and verifies the signature with the same engine. It does
+not sign twice and compare, so a glitch off the signing path that gives a signature that
+verifies yet makes a one-time key sign twice (the "grafting trees" attack) is not caught:
+that needs a physical fault injector, and the second pass was dropped to halve the signing time. The firmware adds an independent check: it derives keys on the CPU, and
 before releasing a signature verifies it again with the **CPU's software Keccak**. A
 hash engine that is faulty or tampered with in a consistent way would pass its own checks,
 but not this one. The cost is one verification on the CPU (515 Keccak permutations). On a

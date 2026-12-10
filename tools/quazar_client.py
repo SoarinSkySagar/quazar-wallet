@@ -19,8 +19,8 @@ Commands:
   keccak-probe        run the combohash engine on a test state in every lane layout /
                       byte-swap setting and report which one is Keccak-f[1600]
   keccak-bench [-n N] time N permutations on the CPU and on the engine, check equality
-  --hw (sign-test, bench): sign with the combohash Keccak engine instead of the CPU
-  --parallel (sign-test, bench): hardware and CPU together, on paired hashes
+  sign-test and bench use the combohash engine and the CPU together by default;
+  --cpu: CPU only, --hw: engine alone, --bio / --parallel: BIO core variants
   --bio (sign-test, bench): a BIO core instead of the combohash engine
   compare             sign once per backend (CPU, engine, engine+CPU, BIO, BIO+CPU) and tabulate
 
@@ -212,10 +212,15 @@ ENGINE_NAMES = {0: "software (CPU)", 1: "combohash engine", 2: "combohash engine
 
 
 def engine_of(a):
-    par = getattr(a, "parallel", False)
+    # default: the combohash engine and the CPU together (what the wallet uses); --cpu, --hw
+    # (engine alone) or --bio pick another backend
+    if getattr(a, "cpu", False):
+        return 0
     if getattr(a, "bio", False):
-        return 4 if par else 3
-    return 2 if par else 1 if a.hw else 0
+        return 4 if getattr(a, "parallel", False) else 3
+    if getattr(a, "hw", False) and not getattr(a, "parallel", False):
+        return 1
+    return 2
 
 
 def confirm_code(h):
@@ -241,7 +246,8 @@ def main():
     p.add_argument("--port", type=int, default=int(os.environ.get("QUAZAR_PORT", 7620)),
                    help="TCP port: 7620 = quazar_display.py bridge (default), 7610 = emulator directly")
     p.add_argument("command", choices=["version", "pubkey", "sign-test", "bench", "keccak-probe", "keccak-bench", "compare", "info", "security", "bio-test"])
-    p.add_argument("--hw", action="store_true", help="sign with the combohash Keccak engine")
+    p.add_argument("--cpu", action="store_true", help="sign with the CPU only (default: engine and CPU together)")
+    p.add_argument("--hw", action="store_true", help="sign with the combohash Keccak engine alone")
     p.add_argument("--parallel", action="store_true", help="hardware + CPU on paired hashes")
     p.add_argument("--bio", action="store_true", help="use a BIO core instead of the combohash engine")
     p.add_argument("--account", type=int, default=0)

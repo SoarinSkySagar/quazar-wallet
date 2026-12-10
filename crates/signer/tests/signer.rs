@@ -128,7 +128,7 @@ fn signing_is_deterministic_and_keeps_the_key() {
 
 #[test]
 fn every_signature_reports_the_constant_verify_cost() {
-    let mut s = signer(Policy { double_sign: false, ..Policy::default() });
+    let mut s = signer(Policy::default());
     let mut out = sig_buf();
     for i in 0..3u8 {
         let r = s.sign_frame_tx(KeyPath::new(0, 0), FrameTxSigHash::from_host_unverified([i; 32]), &mut out).unwrap();
@@ -202,7 +202,7 @@ fn message_signatures_verify() {
 // ---------------------------------------------------------------- independent CPU check
 
 /// A hash engine that turns faulty on demand, but consistently: the same input always gives
-/// the same wrong output, so signing twice and verifying with the same engine all agree.
+/// the same wrong output, so verifying with the same engine agrees.
 struct FlakyEngine {
     faulty: bool,
 }
@@ -222,7 +222,7 @@ fn cpu_check_catches_a_consistently_faulty_engine() {
     let honest = signer(Policy::default()).public_key(KeyPath::new(0, 0));
     for cpu_check in [false, true] {
         // the engine is faulty from the start, so the key it derives is consistently wrong too
-        let policy = Policy { cpu_check, ..Policy::default() };
+        let policy = Policy { cpu_check };
         let mut s = Signer::new(FlakyEngine { faulty: true }, seed(), policy);
         let path = KeyPath::new(0, 0);
         let mut out = sig_buf();
@@ -239,7 +239,7 @@ fn cpu_check_catches_a_consistently_faulty_engine() {
 }
 
 /// An engine that flips one bit of one permutation output, once, after `after` calls: a
-/// transient glitch during one of the two signing passes.
+/// transient glitch during a signing pass.
 struct GlitchOnce {
     calls: u64,
     after: u64,
@@ -256,31 +256,13 @@ impl Permutation for GlitchOnce {
 }
 
 #[test]
-fn double_signing_catches_a_transient_glitch() {
+fn a_glitch_off_the_signing_path_is_not_caught_by_a_single_pass() {
+    // Known limit of signing once: a glitch in a hash off the signing path gives a signature
+    // that the honest key accepts, yet its bottom one-time key signed a wrong FORS public key
+    // (the "grafting trees" attack). Signing twice and comparing would catch it; we don't.
     let path = KeyPath::new(0, 0);
     let h = FrameTxSigHash::from_host_unverified([9; 32]);
     let mut s = Signer::new(GlitchOnce { calls: 0, after: u64::MAX }, seed(), Policy::default());
-    s.public_key(path);
-    // glitch one hash of the second pass (~55k permutations in, in the FORS trees): the
-    // passes differ, so nothing is released
-    let start = s.perm_mut().calls;
-    s.perm_mut().after = start + 300_000;
-    let mut out = sig_buf();
-    assert_eq!(s.sign_frame_tx(path, h, &mut out), Err(Error::Fault));
-    assert!(out.iter().all(|&b| b == 0));
-    // and with the engine healthy again it signs
-    s.perm_mut().after = u64::MAX;
-    assert!(s.sign_frame_tx(path, h, &mut out).is_ok());
-}
-
-#[test]
-fn a_glitch_off_the_signing_path_verifies_without_double_signing() {
-    // Why `double_sign` exists: the same glitch in a single pass gives a signature that the
-    // honest key accepts, yet its bottom one-time key signed a wrong FORS public key.
-    let path = KeyPath::new(0, 0);
-    let h = FrameTxSigHash::from_host_unverified([9; 32]);
-    let policy = Policy { double_sign: false, ..Policy::default() };
-    let mut s = Signer::new(GlitchOnce { calls: 0, after: u64::MAX }, seed(), policy);
     let pk = s.public_key(path);
     let mut honest = sig_buf();
     s.sign_frame_tx(path, h, &mut honest).unwrap();

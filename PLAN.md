@@ -55,8 +55,9 @@ dApp ──EIP-1193 / WalletConnect──▶ companion app (laptop)
 - **What gets signed:** transactions sign the EIP-8141 sig hash; messages sign
   `keccak256(0x19 0x51 | chainId | account | EIP-191/712 hash)`, which the account's ERC-1271
   check rebuilds. The signer never signs a bare host-chosen 32-byte value.
-- **Signing on device:** hardened `sign()` = two passes compared + verify-after-sign
-  (~74k keccak calls), against the "grafting trees" fault attack.
+- **Signing on device:** one pass + verify-after-sign (engine, then CPU). The earlier double
+  signing (two passes compared, against the "grafting trees" fault attack) was dropped to
+  halve the signing time; that attack now needs a physical fault injector.
 - **Approval happens on the device**, never only in the companion app.
 - **Signature budget:** 128-bit security to ~2^14 signatures per key. Count every signature
   in a one-way counter; warn early; rotate keys on chain.

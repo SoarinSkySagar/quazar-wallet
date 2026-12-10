@@ -106,10 +106,11 @@ assert!(verify(&mut ctx, &pk, &sig_hash, &sig[..]));
 - **Hardware hook:** all hashing goes through `Permutation::permute(&mut [u64; 25])`, the one
   operation the Baochip-1x combohash SHA3 mode provides; independent hashes go in pairs
   through `permute2`, so the engine and the CPU work in parallel.
-- **Fault hardening** (in `quazar-signer`): every signature is made twice and compared, then
-  verified with the signing engine and again on the CPU. This stops the "grafting trees"
-  attack, where a glitch off the signing path gives a valid signature that makes a one-time
-  key sign two values (a test in `crates/signer` shows such a signature verifying).
+- **Fault checks** (in `quazar-signer`): every signature is verified with the signing engine
+  and again on the CPU. Signatures are made once, not twice: the "grafting trees" attack (a
+  glitch off the signing path gives a valid signature that makes a one-time key sign two
+  values; a test in `crates/signer` shows such a signature verifying) is not caught, to halve
+  the signing time.
 - **Stateless:** 2^30 signatures per key, so the wallet keeps no signature counter and has no
   per-key budget.
 
