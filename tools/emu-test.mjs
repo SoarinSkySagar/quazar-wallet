@@ -132,6 +132,25 @@ if (!/host file \(emulator/.test(info)) {
 }
 console.log(`emulator via bridge :${BRIDGE}, devnet ${cfg.rpcUrl}`);
 
+await step("a fresh device has no wallet: what needs the seed is refused", async () => {
+  const sec = await w0.deviceSecurity();
+  expect(sec.walletSet === false, `expected no wallet, got ${JSON.stringify(sec)}`);
+  const e = await w0.deviceKey().catch((e) => e);
+  expect(e?.code === 15, `expected no wallet (15), got ${e?.code} ${e?.message}`);
+  return "status 15";
+});
+
+await step("create the wallet: the 24 words appear on the device only", async () => {
+  const before = screens;
+  await w0.deviceNewWallet();
+  const sec = await w0.deviceSecurity();
+  expect(sec.walletSet === true && sec.pinSet === false, JSON.stringify(sec));
+  expect(screens - before >= 5, `only ${screens - before} screens answered`);
+  const again = await w0.deviceNewWallet().catch((e) => e);
+  expect(again?.code === 1, `a second new wallet should be refused, got ${again?.code}`);
+  return `${screens - before} screens, a second one refused`;
+});
+
 const a0 = await w0.accountAddress();
 const a1 = await w1.accountAddress();
 
@@ -194,6 +213,16 @@ await step("recovery words: PIN again, then 4 pages on the device", async () => 
   expect(screens - before >= 13, `only ${screens - before} screens answered`);
   const sec = await w0.deviceSecurity();
   expect(sec.pinTriesLeft === 5, "a right PIN keeps all tries");
+  return `${screens - before} screens`;
+});
+
+await step("private key: PIN, a warning, then 2 pages of the account key on the device", async () => {
+  const before = screens;
+  await w0.deviceShowKey(0);
+  // 8 PIN digits + the warning + 2 pages
+  expect(screens - before >= 11, `only ${screens - before} screens answered`);
+  const bad = await w0.deviceShowKey(9).catch((e) => e);
+  expect(bad?.code === 1, `expected a refusal of key 9, got ${bad?.code}`);
   return `${screens - before} screens`;
 });
 

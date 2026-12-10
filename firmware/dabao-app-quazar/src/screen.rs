@@ -244,6 +244,25 @@ pub struct Home {
     pub address_ok: Option<bool>,
     /// The app has sent the home screen at least once since the device started.
     pub app_seen: bool,
+    /// A token the app picked: its balance is drawn in place of the ETH balance (`SET_ASSET`).
+    pub asset: Option<AssetView>,
+}
+
+/// A token balance for the home screen, as the app read it on chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetView {
+    pub symbol: String,
+    pub decimals: u8,
+    /// In the token's smallest unit.
+    pub amount: u128,
+}
+
+/// `v` (in units of 10^-`decimals`) with 4 decimals (truncated), for the seven-segment balance.
+pub fn units4(v: u128, decimals: u8) -> String {
+    let d = u32::from(decimals.min(36));
+    let one = 10u128.pow(d);
+    let frac = if d >= 4 { (v % one) / 10u128.pow(d - 4) } else { (v % one) * 10u128.pow(4 - d) };
+    format!("{}.{:04}", v / one, frac)
 }
 
 /// `wei` as ETH with 4 decimals (truncated), for the seven-segment balance.
@@ -480,14 +499,15 @@ fn idle(f: &mut Frame, account: u32, home: &Home, trust: crate::security::Trust,
     // accounts are numbered from 1, as in the companion app
     text_at(f, &format!("Account {}", account + 1), &FONT_7X13, MUTED, M, 36, Alignment::Left);
     // the balance, large, with its unit
-    let (s, on) = match home.balance {
-        Some(w) => (eth4(w), INK),
-        None => ("-.----".to_string(), MUTED),
+    let (s, on, unit) = match (&home.asset, home.balance) {
+        (Some(a), _) => (units4(a.amount, a.decimals), INK, a.symbol.as_str()),
+        (None, Some(w)) => (eth4(w), INK, "ETH"),
+        (None, None) => ("-.----".to_string(), MUTED, "ETH"),
     };
-    let unit_w = 3 * 7 + 6;
+    let unit_w = unit.chars().count() as i32 * 7 + 6;
     let seg = fit_seg(&s, WIDTH as i32 - 2 * M - unit_w, &[52, 44, 36, 28]);
     seg.draw(f, &s, M, 56, on, BG);
-    text_at(f, "ETH", &FONT_7X13, MUTED, M + seg.width(&s) + 6, 56 + seg.h - 13, Alignment::Left);
+    text_at(f, unit, &FONT_7X13, MUTED, M + seg.width(&s) + 6, 56 + seg.h - 13, Alignment::Left);
 
     divider(f, 124);
     text_at(f, "Address", &FONT_6X10, MUTED, M, 134, Alignment::Left);
@@ -773,6 +793,7 @@ mod tests {
             address: Some([0x5a, 0x0b, 0x54, 0xd5, 0xdc, 0x17, 0xe0, 0xaa, 0xdc, 0x38, 0x3d, 0x2d, 0xb4, 0x3b, 0x0a, 0x0d, 0x3e, 0x02, 0x9c, 0x4c]),
             address_ok: Some(true),
             app_seen: true,
+            asset: None,
         }
     }
 
@@ -781,6 +802,13 @@ mod tests {
         assert_eq!(eth4(1_234_567_000_000_000_000), "1.2345");
         assert_eq!(eth4(0), "0.0000");
         assert_eq!(eth4(5 * 10u128.pow(14)), "0.0005");
+        // tokens: 6, 8, 18 decimals, and fewer than four
+        assert_eq!(units4(95_000_000, 6), "95.0000");
+        assert_eq!(units4(1_234_567, 6), "1.2345");
+        assert_eq!(units4(12_345_678, 8), "0.1234");
+        assert_eq!(units4(100 * 10u128.pow(18), 18), "100.0000");
+        assert_eq!(units4(7, 2), "0.0700");
+        assert_eq!(units4(7, 0), "7.0000");
         // EIP-55 test vector
         let a: [u8; 20] = [0x5a, 0xae, 0xb6, 0x05, 0x3f, 0x3e, 0x94, 0xc9, 0xb9, 0xa0, 0x9f, 0x33, 0x66, 0x94, 0x35, 0xe7, 0xef, 0x1b, 0xea, 0xed];
         assert_eq!(checksum_hex(&a), "5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed");

@@ -124,6 +124,12 @@ pub fn try_derive_signing_key<P: Permutation>(ctx: &mut Ctx<P>, seed: &Seed, pat
     key
 }
 
+/// The tag of a stored public-key record (see [`Signer::public_key_record`]).
+fn record_tag(sk_seed: &[u8; 32], path: KeyPath, root: &quazar_lean_sphincs::Node) -> [u8; 16] {
+    let h = Ctx::new(SoftKeccak).keccak(&[b"quazar/pkcache/v1", sk_seed, &path.account.to_be_bytes(), &path.generation.to_be_bytes(), root]);
+    h[..16].try_into().unwrap()
+}
+
 /// The 32-byte `SK.seed` of `path` (see [`derive_signing_key`]).
 pub fn derive_sk_seed(seed: &Seed, path: KeyPath) -> [u8; 32] {
     let mut root = {
@@ -233,6 +239,40 @@ impl<P: Permutation> Signer<P> {
             return pk;
         }
         self.key(path).expect("key generation cancelled").public_key()
+    }
+
+    /// A 32-byte record of `path`'s public key, to keep across restarts: `PK.root` (16) and a
+    /// 16-byte tag keyed by this seed's `SK.seed` for the path. `None` if the key wasn't built
+    /// since the seed was set. The record holds nothing secret: `PK.seed` is derived again
+    /// from `SK.seed`, and the tag only proves the root belongs to this seed.
+    pub fn public_key_record(&self, path: KeyPath) -> Option<[u8; 32]> {
+        let pk = self.known_public_key(path)?;
+        let mut sk = derive_sk_seed(&self.seed, path);
+        let tag = record_tag(&sk, path, &pk.root);
+        sk.zeroize();
+        let mut r = [0u8; 32];
+        r[..16].copy_from_slice(&pk.root);
+        r[16..].copy_from_slice(&tag);
+        Some(r)
+    }
+
+    /// Take a [`public_key_record`](Self::public_key_record) back, without building the key
+    /// (two hashes instead of a key generation). `false` (nothing remembered) if the tag isn't
+    /// the one this seed makes for `path`: a record of another seed, an empty slot, or damage.
+    pub fn remember_public_key_record(&mut self, path: KeyPath, record: &[u8; 32]) -> bool {
+        if self.known_public_key(path).is_some() {
+            return true;
+        }
+        let mut sk = derive_sk_seed(&self.seed, path);
+        let root: quazar_lean_sphincs::Node = record[..16].try_into().unwrap();
+        let tag = record_tag(&sk, path, &root);
+        let ok = tag.iter().zip(&record[16..]).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0;
+        if ok {
+            let seed = quazar_lean_sphincs::pk_seed(&mut Ctx::new(SoftKeccak), &sk);
+            self.pks.push((path, PublicKey { seed, root }));
+        }
+        sk.zeroize();
+        ok
     }
 
     /// Whether `path`'s key is built (signing with it needs no key generation).

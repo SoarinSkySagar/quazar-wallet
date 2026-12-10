@@ -44,6 +44,8 @@ pub struct State {
     pub pin_tries: u32,
     /// The wallet in use comes from the 24 words plus a passphrase.
     pub passphrase: bool,
+    /// The device holds a wallet (false: brand new or erased, waiting for a new wallet or a restore).
+    pub wallet: bool,
 }
 
 /// The source revision this firmware was built from (`git describe`, set by build.sh).
@@ -77,17 +79,17 @@ impl State {
     }
 
     /// Wire format of CMD_GET_SECURITY: version 2, then chip u8, developer u8, paranoid u8,
-    /// require_pq u8, attacks u32, seed u8, pin_set u8, pin_tries u8, passphrase u8, firmware id
-    /// (UTF-8). (Version 1 ended with the seed byte and the firmware id.)
+    /// require_pq u8, attacks u32, seed u8, pin_set u8, pin_tries u8, passphrase u8, wallet u8, firmware id
+    /// (UTF-8). (Version 2 had no wallet byte, version 1 ended with the seed byte and the firmware id.)
     pub fn encode(&self) -> Vec<u8> {
-        let mut p = vec![2, self.chip as u8, self.developer as u8, self.paranoid as u8, self.require_pq as u8];
+        let mut p = vec![3, self.chip as u8, self.developer as u8, self.paranoid as u8, self.require_pq as u8];
         p.extend_from_slice(&self.attacks.to_be_bytes());
         p.push(match self.seed {
             SeedProtection::Raw => 0,
             SeedProtection::Wrapped => 1,
             SeedProtection::HostFile => 2,
         });
-        p.extend_from_slice(&[self.pin_set as u8, self.pin_tries.min(255) as u8, self.passphrase as u8]);
+        p.extend_from_slice(&[self.pin_set as u8, self.pin_tries.min(255) as u8, self.passphrase as u8, self.wallet as u8]);
         p.extend_from_slice(FIRMWARE_ID.as_bytes());
         p
     }
@@ -145,6 +147,7 @@ pub fn read(ks: &crate::storage::Keystore, seed: SeedProtection) -> State {
         pin_set: false,
         pin_tries: 0,
         passphrase: false,
+        wallet: true,
     }
 }
 
@@ -161,6 +164,7 @@ pub fn read(seed: SeedProtection) -> State {
         pin_set: false,
         pin_tries: 0,
         passphrase: false,
+        wallet: true,
     }
 }
 
@@ -179,6 +183,7 @@ mod tests {
             pin_set: true,
             pin_tries: 5,
             passphrase: false,
+            wallet: true,
         }
     }
 
@@ -194,8 +199,8 @@ mod tests {
     #[test]
     fn wire_format() {
         let p = State { developer: true, attacks: 3, ..chip() }.encode();
-        assert_eq!(&p[..9], &[2, 1, 1, 1, 1, 0, 0, 0, 3]);
-        assert_eq!(&p[9..13], &[1, 1, 5, 0]);
-        assert_eq!(&p[13..], FIRMWARE_ID.as_bytes());
+        assert_eq!(&p[..9], &[3, 1, 1, 1, 1, 0, 0, 0, 3]);
+        assert_eq!(&p[9..14], &[1, 1, 5, 0, 1]);
+        assert_eq!(&p[14..], FIRMWARE_ID.as_bytes());
     }
 }

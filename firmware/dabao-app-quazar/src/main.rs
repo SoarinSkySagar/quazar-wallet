@@ -35,8 +35,9 @@ mod ui;
 use flows::Io;
 use protocol::{Status, MSG_TYPE};
 use screen::{Row, Tone};
+use storage::Slots;
 use quazar_c12::{Permutation, SoftKeccak};
-use quazar_signer::{mnemonic_from_entropy, Error, FrameTxSigHash, KeyPath, Policy, Seed, Signer, SIG_LEN};
+use quazar_signer::{derive_sk_seed, mnemonic_from_entropy, Error, FrameTxSigHash, KeyPath, Policy, Seed, Signer, SIG_LEN};
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -190,10 +191,15 @@ struct App {
     chip_key: storage::Keystore,
     /// The seed's entropy (for showing the 24 words and for passphrase wallets).
     entropy: zeroize::Zeroizing<[u8; 32]>,
+    /// The device holds a wallet. False on a brand new or erased device: everything that needs
+    /// the seed is refused until NEW_WALLET or RESTORE.
+    wallet_set: bool,
     /// The account the idle screen shows.
     idle_path: KeyPath,
     /// What the app last sent for the home screen (account, balance, address, check).
     home: Option<(u32, screen::Home)>,
+    /// The token the app picked for the home screen's balance, and the account it is for.
+    asset: Option<(u32, screen::AssetView)>,
 }
 
 /// Keccak-f[1600] permutations of one signing pass (225k..268k, depending on the WOTS+C
@@ -220,7 +226,33 @@ impl App {
         );
         let pk = self.signer.public_key(path);
         ui::ui().end_working();
+        self.save_pk(path);
         pk
+    }
+
+    /// Take the stored public keys of every account back (two hashes each, no key generation).
+    /// Records of another seed fail their tag and are ignored.
+    fn load_pk_cache(&mut self) {
+        let mut n = 0;
+        for a in 0..storage::MAX_ACCOUNTS {
+            if let Some(rec) = self.store.read(storage::PK_CACHE_SLOT + a as usize) {
+                n += usize::from(self.signer.remember_public_key_record(KeyPath::new(a, 0), &rec));
+            }
+        }
+        log::info!("public keys from the chip's storage: {n} of {}", storage::MAX_ACCOUNTS);
+    }
+
+    /// Keep `path`'s public key across restarts (generation 0 only: the account's address comes
+    /// from it). A passphrase wallet is not kept: it lives in RAM until the next start.
+    fn save_pk(&mut self, path: KeyPath) {
+        if path.generation != 0 || path.account >= storage::MAX_ACCOUNTS || self.security.passphrase {
+            return;
+        }
+        let Some(rec) = self.signer.public_key_record(path) else { return };
+        let slot = storage::PK_CACHE_SLOT + path.account as usize;
+        if self.store.read(slot) != Some(rec) && !self.store.write(slot, &rec) {
+            log::warn!("could not store the public key of account {}", path.account + 1);
+        }
     }
 
     fn path(payload: &[u8]) -> Option<KeyPath> {
@@ -695,20 +727,57 @@ impl App {
         if address_ok == Some(false) {
             log::warn!("SET_HOME: the app's address for account {} is not this device's", account + 1);
         }
-        self.home = Some((account, screen::Home { balance: Some(balance), address: Some(address), address_ok, app_seen: true }));
+        self.home = Some((account, screen::Home { balance: Some(balance), address: Some(address), address_ok, app_seen: true, asset: None }));
         self.refresh_idle(KeyPath::new(account, self.idle_path.generation));
         protocol::response(Status::Ok, &[address_ok.map_or(2, |ok| ok as u8)])
+    }
+
+    /// SET_ASSET: which token the home screen shows in place of the ETH balance (kept apart from
+    /// SET_HOME, which the app sends on every refresh). An empty symbol goes back to ETH.
+    fn set_asset(&mut self, p: &[u8]) -> Vec<u8> {
+        if p.len() < 21 {
+            return protocol::error(Status::BadRequest, "expected account u32, decimals u8, amount u128, symbol");
+        }
+        let account = u32::from_be_bytes(p[0..4].try_into().unwrap());
+        if account >= storage::MAX_ACCOUNTS {
+            return protocol::error(Status::BadRequest, "no such account");
+        }
+        let (decimals, amount) = (p[4], u128::from_be_bytes(p[5..21].try_into().unwrap()));
+        let symbol = &p[21..];
+        if symbol.is_empty() {
+            if matches!(&self.asset, Some((a, _)) if *a == account) {
+                self.asset = None;
+            }
+        } else {
+            let ok = symbol.len() <= 11 && symbol.iter().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(c)) && decimals <= 36;
+            if !ok {
+                return protocol::error(Status::BadRequest, "a symbol of 1..=11 characters (letters, digits . _ -) and at most 36 decimals");
+            }
+            let symbol = String::from_utf8_lossy(symbol).into_owned();
+            self.asset = Some((account, screen::AssetView { symbol, decimals, amount }));
+        }
+        self.refresh_idle(KeyPath::new(account, self.idle_path.generation));
+        protocol::response(Status::Ok, &[])
     }
 
     fn refresh_idle(&mut self, path: KeyPath) {
         self.idle_path = path;
         self.security.pin_tries = storage::pin_tries_left(&mut self.store);
         self.security.pin_set = storage::pin_is_set(&mut self.store);
-        let home = match &self.home {
+        if !self.wallet_set {
+            ui::ui().set_idle(screen::Screen::Result {
+                tone: Tone::Warn,
+                word: "SET UP".into(),
+                lines: vec!["No wallet yet".into(), "Open the Quazar app on".into(), "your computer: create".into(), "a new wallet or restore".into()],
+            });
+            return;
+        }
+        let mut home = match &self.home {
             Some((a, h)) if *a == path.account => h.clone(),
             Some(_) => screen::Home { app_seen: true, ..Default::default() },
             None => screen::Home::default(),
         };
+        home.asset = self.asset.as_ref().filter(|(a, _)| *a == path.account).map(|(_, v)| v.clone());
         ui::ui().set_idle(screen::Screen::Idle {
             account: path.account,
             home,
@@ -722,9 +791,12 @@ impl App {
     /// Use `entropy` as the wallet seed (no passphrase) from now on.
     fn use_entropy(&mut self, entropy: zeroize::Zeroizing<[u8; 32]>, origin: storage::SeedOrigin) {
         self.signer.replace_seed(Seed::from_bytes(mnemonic_from_entropy(&entropy).to_seed_normalized("")));
+        self.load_pk_cache();
         self.entropy = entropy;
         self.origin = origin;
         self.security.passphrase = false;
+        self.wallet_set = true;
+        self.security.wallet = true;
     }
 
     /// Store `entropy` as the seed (wrapped on the device) and switch to it.
@@ -746,12 +818,41 @@ impl App {
         }
     }
 
-    /// After a wipe: a fresh seed from the TRNG; the companion then asks for a new PIN.
-    fn new_wallet(&mut self, io: &mut dyn flows::Io) {
-        storage::wipe_wallet(&mut self.store);
-        if !self.install_entropy(storage::fresh_entropy(), storage::SeedOrigin::Created) {
-            io.result(Tone::Bad, "FAILED", vec!["Couldn't store a new seed".into()]);
+    /// NEW_WALLET: a seed from the TRNG; its 24 words are shown on the device, nowhere else.
+    fn create_wallet(&mut self) -> Vec<u8> {
+        if let Some(e) = Self::no_display() {
+            return e;
         }
+        if self.wallet_set {
+            return protocol::error(Status::BadRequest, "this device already has a wallet: erase it first (Settings)");
+        }
+        let mut io = flows::DeviceIo;
+        let entropy = storage::fresh_entropy();
+        let words = mnemonic_from_entropy(&entropy);
+        let reply = if !flows::show_phrase(&mut io, &words) {
+            Self::cancelled()
+        } else if self.install_entropy(entropy, storage::SeedOrigin::Created) {
+            let _ = self.key(KeyPath::new(0, 0));
+            io.result(Tone::Good, "WALLET READY", vec!["Your words are on paper".into(), "Now choose a PIN".into()]);
+            protocol::response(Status::Ok, b"created")
+        } else {
+            io.result(Tone::Bad, "FAILED", vec!["Couldn't store the new seed".into()]);
+            protocol::error(Status::StoreFailed, "could not store the new seed")
+        };
+        self.refresh_idle(KeyPath::new(0, 0));
+        reply
+    }
+
+    /// Back to a brand new device: no seed, no PIN, no cached keys.
+    fn erase_wallet(&mut self) {
+        storage::wipe_wallet(&mut self.store);
+        self.entropy = zeroize::Zeroizing::new([0u8; 32]);
+        self.signer.replace_seed(Seed::from_bytes(mnemonic_from_entropy(&self.entropy).to_seed_normalized("")));
+        self.wallet_set = false;
+        self.security.wallet = false;
+        self.security.passphrase = false;
+        self.home = None;
+        self.asset = None;
     }
 
     /// SET_PIN: choose the signing PIN, or change it (the current one first).
@@ -828,6 +929,37 @@ impl App {
         reply
     }
 
+    /// SHOW_KEY: the PIN, then an account key's private seed on the device's screen.
+    fn show_key(&mut self, p: &[u8]) -> Vec<u8> {
+        if let Some(e) = Self::no_display() {
+            return e;
+        }
+        if p.len() != 8 {
+            return protocol::error(Status::BadRequest, "expected account u32, generation u32");
+        }
+        let (account, generation) = (u32::from_be_bytes(p[0..4].try_into().unwrap()), u32::from_be_bytes(p[4..8].try_into().unwrap()));
+        if account >= storage::MAX_ACCOUNTS || generation >= storage::MAX_GENERATIONS {
+            return protocol::error(Status::BadRequest, "no such key");
+        }
+        if self.security.passphrase {
+            return protocol::error(Status::BadRequest, "not available while a passphrase wallet is in use");
+        }
+        if let Some(e) = self.pin_refusal() {
+            return e;
+        }
+        let mut io = flows::DeviceIo;
+        let reply = match flows::check_pin(&mut io, &mut self.store, "Your PIN, to show the private key") {
+            flows::PinOk::Right => {
+                let seed = Seed::from_bytes(mnemonic_from_entropy(&self.entropy).to_seed_normalized(""));
+                let key = zeroize::Zeroizing::new(derive_sk_seed(&seed, KeyPath::new(account, generation)));
+                if flows::show_key(&mut io, account, generation, &key) { protocol::response(Status::Ok, b"shown") } else { Self::cancelled() }
+            }
+            r => Self::pin_failure(r),
+        };
+        self.refresh_idle(self.idle_path);
+        reply
+    }
+
     /// RESTORE: 24 words entered on the device replace the seed.
     fn restore(&mut self) -> Vec<u8> {
         if let Some(e) = Self::no_display() {
@@ -843,6 +975,7 @@ impl App {
                     let mut e = zeroize::Zeroizing::new([0u8; 32]);
                     e.copy_from_slice(&bytes[..32]);
                     if self.install_entropy(e, storage::SeedOrigin::Restored) {
+                        let _ = self.key(KeyPath::new(0, 0));
                         io.result(Tone::Good, "RESTORED", vec!["Your wallet is back".into()]);
                         protocol::response(Status::Ok, b"restored")
                     } else {
@@ -864,8 +997,9 @@ impl App {
         }
         let mut io = flows::DeviceIo;
         let reply = if flows::confirm_wipe(&mut io) {
-            self.new_wallet(&mut io);
-            protocol::response(Status::Ok, b"wiped: new wallet")
+            self.erase_wallet();
+            io.result(Tone::Good, "ERASED", vec!["No wallet on this device".into(), "Set it up again in the app".into()]);
+            protocol::response(Status::Ok, b"wiped")
         } else {
             Self::cancelled()
         };
@@ -903,6 +1037,7 @@ impl App {
                 let seed = mnemonic_from_entropy(&self.entropy).to_seed_normalized(&p);
                 self.signer.replace_seed(Seed::from_bytes(seed));
                 self.security.passphrase = !p.is_empty();
+                self.load_pk_cache(); // the standard wallet's keys come back; a passphrase wallet's records fail the tag
                 drop(zeroize::Zeroizing::new(p));
                 io.result(
                     Tone::Good,
@@ -1034,6 +1169,20 @@ impl transport::Handler for App {
             return protocol::error(Status::BadRequest, "not a Quazar message");
         }
         let payload = &body[2..];
+        let needs_wallet = !matches!(
+            body[1],
+            protocol::CMD_GET_VERSION
+                | protocol::CMD_GET_INFO
+                | protocol::CMD_GET_SECURITY
+                | protocol::CMD_RESTORE
+                | protocol::CMD_NEW_WALLET
+                | protocol::CMD_KECCAK_PROBE
+                | protocol::CMD_KECCAK_BENCH
+                | protocol::CMD_BIO_SELFTEST
+        );
+        if needs_wallet && !self.wallet_set {
+            return protocol::error(Status::NoWallet, "no wallet on this device yet: create or restore one first");
+        }
         match body[1] {
             protocol::CMD_GET_VERSION => protocol::response(Status::Ok, VERSION.as_bytes()),
             protocol::CMD_GET_PUBLIC_KEY => self.get_public_key(payload),
@@ -1048,7 +1197,9 @@ impl transport::Handler for App {
                 protocol::response(Status::Ok, &self.security.encode())
             }
             protocol::CMD_SHOW_PHRASE => self.show_phrase(),
+            protocol::CMD_SHOW_KEY => self.show_key(payload),
             protocol::CMD_RESTORE => self.restore(),
+            protocol::CMD_NEW_WALLET => self.create_wallet(),
             protocol::CMD_WIPE => self.wipe(),
             protocol::CMD_PASSPHRASE => self.passphrase(),
             protocol::CMD_SET_PIN => self.set_pin(),
@@ -1057,6 +1208,7 @@ impl transport::Handler for App {
             protocol::CMD_KECCAK_BENCH => self.keccak_bench(payload),
             protocol::CMD_BIO_SELFTEST => Self::bio_selftest(),
             protocol::CMD_SET_HOME => self.set_home(payload),
+            protocol::CMD_SET_ASSET => self.set_asset(payload),
             _ => protocol::error(Status::UnknownCommand, "unknown command"),
         }
     }
@@ -1069,10 +1221,12 @@ fn job_of(cmd: u8) -> u8 {
         protocol::CMD_KECCAK_PROBE => 4,
         protocol::CMD_KECCAK_BENCH => 5,
         protocol::CMD_BIO_SELFTEST => 12,
-        protocol::CMD_SET_HOME => 3,
+        protocol::CMD_SET_HOME | protocol::CMD_SET_ASSET => 3,
         protocol::CMD_GET_INFO | protocol::CMD_GET_SECURITY => 7,
         protocol::CMD_SHOW_PHRASE
+        | protocol::CMD_SHOW_KEY
         | protocol::CMD_RESTORE
+        | protocol::CMD_NEW_WALLET
         | protocol::CMD_WIPE
         | protocol::CMD_PASSPHRASE
         | protocol::CMD_SET_PIN
@@ -1185,7 +1339,21 @@ fn main() -> ! {
             let wrap: Option<&mut dyn storage::SeedWrap> = Some(&mut chip_key);
             #[cfg(not(target_os = "xous"))]
             let wrap: Option<&mut dyn storage::SeedWrap> = None;
-            let (entropy, origin, protection) = storage::load_or_create_entropy(&mut slots, wrap).expect("seed storage");
+            // a brand new (or erased) device has no seed: it waits for NEW_WALLET or RESTORE
+            // instead of making one by itself
+            let wallet_set = storage::has_seed(&mut slots);
+            let (entropy, origin, protection) = if wallet_set {
+                storage::load_or_create_entropy(&mut slots, wrap).expect("seed storage")
+            } else {
+                let protection = if wrap.is_some() {
+                    security::SeedProtection::Wrapped
+                } else if cfg!(target_os = "xous") {
+                    security::SeedProtection::Raw
+                } else {
+                    security::SeedProtection::HostFile
+                };
+                (zeroize::Zeroizing::new([0u8; 32]), storage::SeedOrigin::Created, protection)
+            };
             match origin {
                 storage::SeedOrigin::Created => log::info!("new wallet: seed created from the chip TRNG and stored"),
                 storage::SeedOrigin::Loaded => log::info!("wallet seed loaded from the keystore"),
@@ -1197,9 +1365,10 @@ fn main() -> ! {
             let seed = Seed::from_bytes(mnemonic_from_entropy(&entropy).to_seed_normalized(""));
             let policy = Policy::default();
             #[cfg(target_os = "xous")]
-            let security = security::read(&slots, protection);
+            let mut security = security::read(&slots, protection);
             #[cfg(not(target_os = "xous"))]
-            let security = security::read(protection);
+            let mut security = security::read(protection);
+            security.wallet = wallet_set;
             match security.trust() {
                 security::Trust::Secure => log::info!("chip: secure boot"),
                 t => log::warn!("chip: {t:?}: {}", security.describe().replace('\n', "; ")),
@@ -1213,19 +1382,29 @@ fn main() -> ! {
                 #[cfg(target_os = "xous")]
                 chip_key,
                 entropy,
+                wallet_set,
                 idle_path: KeyPath::new(0, 0),
                 home: None,
+                asset: None,
             };
             JOB.store(6, Ordering::Relaxed);
             let t = Instant::now();
-            let pk = app.key(KeyPath::new(0, 0));
-            log::info!(
-                "account 0 key: pkSeed 0x{} pkRoot 0x{} ({} ms, {} permutations)",
-                hex(&pk.seed),
-                hex(&pk.root),
-                t.elapsed().as_millis(),
-                PERMS.load(Ordering::Relaxed)
-            );
+            // the public keys are kept on the chip: a restart doesn't rebuild a key just to know
+            // its address. Only a first start (or a new seed) has to build account 1's key now;
+            // signing builds the key it needs behind the approval screens.
+            if app.wallet_set {
+                app.load_pk_cache();
+                let pk = app.key(KeyPath::new(0, 0));
+                log::info!(
+                    "account 0 key: pkSeed 0x{} pkRoot 0x{} ({} ms, {} permutations)",
+                    hex(&pk.seed),
+                    hex(&pk.root),
+                    t.elapsed().as_millis(),
+                    PERMS.load(Ordering::Relaxed)
+                );
+            } else {
+                log::info!("no wallet on this device yet: waiting for NEW_WALLET or RESTORE");
+            }
             app.refresh_idle(KeyPath::new(0, 0));
             worker_tx.send(protocol::response(Status::Ok, b"boot key ready")).ok();
             for body in worker_rx {

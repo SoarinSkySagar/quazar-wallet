@@ -27,8 +27,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 MSG = 0x51
 CMD_VERSION, CMD_PUBKEY, CMD_INFO, CMD_SIGN_TX, CMD_SIGN_MESSAGE, CMD_RESULT = 0x01, 0x02, 0x05, 0x06, 0x07, 0x20
 CMD_SET_HOME = 0x13
+CMD_SET_ASSET = 0x14
 CMD_SIGN_SPONSOR, CMD_SECURITY = 0x08, 0x09
 CMD_SHOW_PHRASE, CMD_RESTORE, CMD_WIPE, CMD_PASSPHRASE = 0x0A, 0x0B, 0x0C, 0x0D
+CMD_NEW_WALLET, CMD_SHOW_KEY = 0x15, 0x16
 CMD_SET_PIN, CMD_RESET_PIN = 0x0E, 0x0F
 CMD_DISPLAY_POLL, CMD_DISPLAY_INPUT = 0x30, 0x31
 PENDING, BUSY = 7, 8
@@ -266,12 +268,15 @@ SEED_STORAGE = {0: "plain", 1: "wrapped", 2: "hostfile"}
 
 def decode_security(p):
     """CMD_GET_SECURITY: the chip's lifecycle counters, PIN and wallet state (v1 or v2)."""
-    if len(p) < 10 or p[0] not in (1, 2):
+    if len(p) < 10 or p[0] not in (1, 2, 3):
         raise DeviceError(1, "unknown security report format")
     attacks, = struct.unpack(">I", p[5:9])
     r = {"chip": bool(p[1]), "developerMode": bool(p[2]), "paranoid": bool(p[3]), "requirePq": bool(p[4]),
          "possibleAttacks": attacks, "seedStorage": SEED_STORAGE.get(p[9], "unknown")}
-    if p[0] == 2:
+    if p[0] == 3:
+        r.update(pinSet=bool(p[10]), pinTriesLeft=p[11], passphrase=bool(p[12]), walletSet=bool(p[13]),
+                 firmware=p[14:].decode(errors="replace"))
+    elif p[0] == 2:
         r.update(pinSet=bool(p[10]), pinTriesLeft=p[11], passphrase=bool(p[12]), firmware=p[13:].decode(errors="replace"))
     else:
         r.update(firmware=p[10:].decode(errors="replace"))
@@ -294,9 +299,16 @@ def api(dev, method, params):
     if method == "device.showPhrase":
         call_job(dev, CMD_SHOW_PHRASE, wait=900)
         return {"shown": True}
+    if method == "device.showKey":
+        call_job(dev, CMD_SHOW_KEY, path(params), wait=900)
+        return {"shown": True}
     if method == "device.restore":
         call_job(dev, CMD_RESTORE, wait=3600)
         return {"restored": True}
+    if method == "device.newWallet":
+        # the device makes the seed and shows its 24 words on its own screen
+        call_job(dev, CMD_NEW_WALLET, wait=3600)
+        return {"created": True}
     if method == "device.wipe":
         call_job(dev, CMD_WIPE, wait=900)
         return {"wiped": True}
@@ -313,6 +325,12 @@ def api(dev, method, params):
                 + unhex(params.get("initCode", "0x")))
         p = call_job(dev, CMD_SET_HOME, body)
         return {"addressChecked": {0: False, 1: True}.get(p[0]) if p else None}
+    if method == "device.asset":
+        # the home screen shows this token's balance instead of ETH ("symbol": "" goes back to ETH)
+        body = (struct.pack(">I", int(params["account"])) + bytes([int(params.get("decimals", 18))])
+                + int(params.get("amount", "0")).to_bytes(16, "big") + str(params.get("symbol", "")).encode("ascii"))
+        call_job(dev, CMD_SET_ASSET, body)
+        return {}
     if method == "device.status":
         # leanSPHINCS keys are stateless: no signature count, just "is the device there"
         call_job(dev, CMD_VERSION)

@@ -173,6 +173,46 @@ pub fn show_phrase(io: &mut dyn Io, m: &Mnemonic) -> bool {
     }
 }
 
+/// An account key's 32 secret bytes as hex (8 digits a row, 6 rows a page), after a warning.
+pub fn show_key(io: &mut dyn Io, account: u32, generation: u32, key: &[u8; 32]) -> bool {
+    let mut warn: Vec<(Option<Tone>, &str)> = vec![
+        (None, "The private key of this account's signing key comes next."),
+        (Some(Tone::Warn), "Anyone who sees it can sign as this account. Write it on paper. Don't type or photograph it."),
+    ];
+    if LAPTOP_SCREEN {
+        warn.push((Some(Tone::Bad), "This build draws the screen on the laptop: the laptop sees the key."));
+    }
+    let title = format!("Account {} key {}", account + 1, generation + 1);
+    if !confirm(io, "KEY", &title, &warn, ("CANCEL", Btn::Bad), ("SHOW", Btn::Good)) {
+        return false;
+    }
+    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    let rows: Vec<String> = hex.as_bytes().chunks(8).map(|c| String::from_utf8_lossy(c).into_owned()).collect();
+    let pages = rows.len().div_ceil(6);
+    let mut page = 0;
+    loop {
+        let first = page * 6;
+        let list = rows[first..(first + 6).min(rows.len())].iter().enumerate().map(|(k, r)| (first + k + 1, r.clone())).collect();
+        let last = page + 1 == pages;
+        let screen = input(
+            "KEY",
+            format!("Key part {}-{} of {}", first + 1, (first + 6).min(rows.len()), rows.len()),
+            Body::Words(list),
+            (if page == 0 { "CANCEL" } else { "< BACK" }, Btn::Neutral),
+            (if last { "DONE" } else { "NEXT >" }, if last { Btn::Good } else { Btn::Neutral }),
+        );
+        match io.ask(screen, Some(STEP_TIMEOUT)) {
+            Some(true) if last => {
+                io.result(Tone::Good, "DONE", vec!["Keep it offline".into(), "The 24 words restore it too".into()]);
+                return true;
+            }
+            Some(true) => page += 1,
+            Some(false) if page > 0 => page -= 1,
+            _ => return false,
+        }
+    }
+}
+
 /// Binary search for one word of the list. `None` if a press timed out.
 fn pick_word(io: &mut dyn Io, tag: &'static str, n: usize) -> Option<usize> {
     let list = Language::English.word_list();

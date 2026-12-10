@@ -323,3 +323,49 @@ fn public_keys_are_remembered_after_their_key_is_evicted() {
     assert_eq!(s.public_key(KeyPath::new(0, 0)), pks[0]);
     assert!(!s.is_ready(KeyPath::new(0, 0)), "answered from memory, without a key build");
 }
+
+// ---------------------------------------------------------------- stored public keys
+
+#[test]
+fn a_public_key_record_restores_the_key_without_building_it() {
+    let path = KeyPath::new(0, 0);
+    let mut a = signer(Policy::default());
+    assert!(a.public_key_record(path).is_none(), "nothing to record before the key is built");
+    let pk = a.public_key(path);
+    let record = a.public_key_record(path).unwrap();
+
+    // a fresh signer with the same seed (a restart): two hashes, no key generation
+    let mut b = signer(Policy::default());
+    assert!(b.known_public_key(path).is_none());
+    assert!(b.remember_public_key_record(path, &record));
+    assert_eq!(b.known_public_key(path), Some(pk));
+    assert!(!b.is_ready(path), "only the public key is back; signing builds the key when it is needed");
+    // and it is the real key: signing with it verifies against the restored public key
+    let mut out = sig_buf();
+    let r = b.sign_frame_tx(path, FrameTxSigHash::from_host_unverified([3; 32]), &mut out).unwrap();
+    assert!(verify(&mut Ctx::new(SoftKeccak), &pk, &r.digest, &out[..]), "signed by the key the record names");
+}
+
+#[test]
+fn a_public_key_record_of_another_seed_or_path_or_damage_is_refused() {
+    let path = KeyPath::new(0, 0);
+    let mut a = signer(Policy::default());
+    a.public_key(path);
+    let record = a.public_key_record(path).unwrap();
+
+    // another seed
+    let mut other = Signer::new(SoftKeccak, Seed::from_bytes([9; 64]), Policy::default());
+    assert!(!other.remember_public_key_record(path, &record));
+    assert!(other.known_public_key(path).is_none());
+    // another account's slot
+    let mut b = signer(Policy::default());
+    assert!(!b.remember_public_key_record(KeyPath::new(1, 0), &record));
+    // a changed root, a changed tag, an empty slot
+    for i in [0usize, 20] {
+        let mut bad = record;
+        bad[i] ^= 1;
+        assert!(!b.remember_public_key_record(path, &bad));
+    }
+    assert!(!b.remember_public_key_record(path, &[0u8; 32]));
+    assert!(b.known_public_key(path).is_none());
+}

@@ -486,6 +486,12 @@ fn expand<P: Permutation>(ctx: &mut Ctx<P>, sk_seed: &[u8; SEED_LEN]) -> (Node, 
     (d0[..N].try_into().unwrap(), sk_prf)
 }
 
+/// `PK.seed` of the key made from `sk_seed`: two hashes, no tree. With a stored `PK.root` it
+/// gives the public key back without a key generation.
+pub fn pk_seed<P: Permutation>(ctx: &mut Ctx<P>, sk_seed: &[u8; SEED_LEN]) -> Node {
+    expand(ctx, sk_seed).0
+}
+
 /// A secret key with its top tree built: signs with ~1/2 of the work of the plain definition.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct SigningKey {

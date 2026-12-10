@@ -31,6 +31,10 @@ pub const SEED_SLOT: usize = 300;
 /// were per-key signature counters in earlier firmware, now unused.
 pub const OWC_BASE: usize = 200;
 pub const MAX_ACCOUNTS: u32 = 8;
+/// First of the 8 reserved keystore slots after the PIN (306..=313): slot `PK_CACHE_SLOT +
+/// account` holds that account's generation-0 public key record (`Signer::public_key_record`),
+/// so a restart doesn't rebuild the key just to know its address.
+pub const PK_CACHE_SLOT: usize = SEED_SLOT + 6;
 pub const MAX_GENERATIONS: u32 = 4;
 
 pub type Slot = [u8; 32];
@@ -175,6 +179,11 @@ fn read_plain(slots: &mut impl Slots) -> Option<Zeroizing<[u8; 32]>> {
     }
 }
 
+/// A seed is stored (wrapped or plain): false on a brand new or erased device.
+pub fn has_seed(slots: &mut impl Slots) -> bool {
+    slots.read(WRAP_SLOT + 1).is_some_and(|t| &t[8..16] == MAGIC_WRAPPED) || read_plain(slots).is_some()
+}
+
 /// Zero the plain seed slots (if anything is in them).
 fn wipe_plain(slots: &mut impl Slots) {
     for i in [SEED_SLOT, SEED_SLOT + 1] {
@@ -317,7 +326,7 @@ pub fn check_pin<S: Slots + Owc>(s: &mut S, pin: u8) -> PinCheck {
 /// Erase the seed (plain and wrapped) and the PIN. The signature counters stay: they only go
 /// up, so keys of a restored seed are never reused below their old counts.
 pub fn wipe_wallet(slots: &mut impl Slots) {
-    for i in SEED_SLOT..PIN_SLOT + 2 {
+    for i in SEED_SLOT..PK_CACHE_SLOT + 8 {
         if !slots.write(i, &[0; 32]) {
             log::error!("could not erase keystore slot {i}");
         }

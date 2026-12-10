@@ -18,7 +18,10 @@
 //! | 0x08 | SIGN_SPONSOR   | account u32, generation u32, engine u8, sponsored tx length u32, sponsored frame tx (sig-hash preimage), approval frame tx (sig-hash preimage) | verify_hashes u32, sign_ms u32, approval sig_hash (32), signature (7,740) of the approval tx |
 //! | 0x05 | GET_INFO       | -                                 | UTF-8: seed origin, scheme, engines, chip security state |
 //! | 0x13 | SET_HOME       | account u32, balance u128 (wei), address (20), factory (20), verifier (20), account init code | - (the home screen shows the balance and the address; the device recomputes the address from its own key when it knows it, and refuses to show one that differs) |
-//! | 0x09 | GET_SECURITY   | -                                 | version u8 (2), chip u8, developer u8, paranoid u8, require_pq u8, possible_attacks u32, seed storage u8 (0 plain, 1 wrapped with the chip key, 2 host file), pin_set u8, pin_tries_left u8, passphrase u8, firmware id (UTF-8 `git describe`) |
+//! | 0x16 | SHOW_KEY       | account u32, generation u32       | - (PIN first, then the key's 32 secret bytes as hex on the device's screen only) |
+//! | 0x15 | NEW_WALLET     | -                                 | - (a device with no wallet makes one and shows its 24 words on its own screen; NO_WALLET (15) from every other command until then) |
+//! | 0x14 | SET_ASSET      | account u32, decimals u8, amount u128 (smallest unit), symbol (UTF-8, 0..=11 bytes) | - (the home screen shows this token's balance in place of the ETH one; an empty symbol goes back to ETH) |
+//! | 0x09 | GET_SECURITY   | -                                 | version u8 (3), chip u8, developer u8, paranoid u8, require_pq u8, possible_attacks u32, seed storage u8 (0 plain, 1 wrapped with the chip key, 2 host file), pin_set u8, pin_tries_left u8, passphrase u8, wallet u8 (0: brand new or erased), firmware id (UTF-8 `git describe`) |
 //! | 0x0A | SHOW_PHRASE    | -                                 | "shown": the PIN again, then the 24 words on the device screen (never sent to the host) |
 //! | 0x0B | RESTORE        | -                                 | "restored": 24 words entered on the device replace the seed |
 //! | 0x0C | WIPE           | -                                 | "wiped": seed and PIN erased (two confirmations), a new seed made (then SET_PIN) |
@@ -72,11 +75,16 @@ pub const CMD_RESTORE: u8 = 0x0B;
 pub const CMD_WIPE: u8 = 0x0C;
 pub const CMD_PASSPHRASE: u8 = 0x0D;
 pub const CMD_SET_PIN: u8 = 0x0E;
+/// NEW_WALLET: a brand new or erased device makes a wallet and shows its 24 words on its own screen.
+pub const CMD_NEW_WALLET: u8 = 0x15;
+/// SHOW_KEY: account u32, generation u32: the PIN, then that key's private seed on the device's screen.
+pub const CMD_SHOW_KEY: u8 = 0x16;
 pub const CMD_RESET_PIN: u8 = 0x0F;
 pub const CMD_KECCAK_PROBE: u8 = 0x10;
 pub const CMD_KECCAK_BENCH: u8 = 0x11;
 pub const CMD_BIO_SELFTEST: u8 = 0x12;
 pub const CMD_SET_HOME: u8 = 0x13;
+pub const CMD_SET_ASSET: u8 = 0x14;
 pub const CMD_RESULT: u8 = 0x20;
 pub const CMD_DISPLAY_POLL: u8 = 0x30;
 pub const CMD_DISPLAY_INPUT: u8 = 0x31;
@@ -99,6 +107,8 @@ pub enum Status {
     NoPin = 13,
     /// 5 wrong PINs in a row: signing is locked until the PIN is reset with the words.
     PinLocked = 14,
+    /// The device has no wallet yet: create or restore one first.
+    NoWallet = 15,
 }
 
 pub fn frame(body: &[u8]) -> Vec<u8> {
