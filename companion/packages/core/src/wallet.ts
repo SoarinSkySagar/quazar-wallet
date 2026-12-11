@@ -528,8 +528,11 @@ export class QuazarWallet {
       return { gas: c.data && c.data !== "0x" ? 300_000n : 50_000n, stateGas: STATE_GAS };
     }
     const padded = (est * 13n) / 10n + 10_000n;
-    if (est <= 1_000_000n) return { gas: padded, stateGas: STATE_GAS };
-    return { gas: padded < 3_000_000n ? padded : 3_000_000n, stateGas: (est * 12n) / 10n };
+    // state gas is part of the estimate: a call that stores a lot (a multisig proposal with call
+    // data) needs more than the default budget
+    const stateGas = (est * 12n) / 10n > STATE_GAS ? (est * 12n) / 10n : STATE_GAS;
+    if (est <= 1_000_000n) return { gas: padded, stateGas };
+    return { gas: padded < 3_000_000n ? padded : 3_000_000n, stateGas };
   }
 
   /** Build the frame tx for `calls` from the device account (not yet signed). */

@@ -132,10 +132,10 @@ are in developer mode; [section 9](#9-what-is-not-protected-yet) spells out what
 
 ## 4. Signing with the chip's hardware
 
-**Signature scheme.** leanSPHINCS (SLH-DSA on Keccak-256 with WOTS+C one-time keys, the
-scheme specified in ethereum/EthLib) is a hash-based, post-quantum signature: 225k–268k Keccak
-permutations per signing pass, 7,740 bytes, a constant 515 permutations (~137k gas) to verify
-on chain, 2^30 signatures per key. A key's top tree (271k permutations) is built once per key
+**Signature scheme.** leanSPHINCS (SLH-DSA on Keccak-256 and SHAKE256 with WOTS+C one-time keys, the
+scheme specified in ethereum/lean-sphincs) is a hash-based, post-quantum signature: about 77k Keccak
+permutations per signing pass, 5,646 bytes, a constant 829 permutations (~91k gas) to verify
+on chain, 340,000 signatures per key. A key's top tree (~565k permutations) is built once per key
 and kept in memory. The work runs on several parts of the chip:
 
 | Engine | Role | Per Keccak-f[1600] |
@@ -170,14 +170,14 @@ checks, but not the second one. On any mismatch the signature is wiped and the s
 **FAULT: Signature withheld**. A unit test proves the second check catches a consistently wrong
 engine that the first two miss.
 
-**Stateless keys: nothing to count.** leanSPHINCS allows 2^30 signatures per key, centuries
+**Stateless keys: nothing to count.** leanSPHINCS allows 340,000 signatures per key (the standard profile), far more than a wallet signs; years
 of signing at the board's speed, so the device keeps no signature counter: there is no
 signing state that a crash, a reflash or a restored seed could roll back into reusing a key.
 (The SPHINCS- C12 firmware before it counted every signature in one-way counters 200–231 and
 capped each key at 8,192; those counters are no longer touched.)
 
-**Constant verify cost.** Every leanSPHINCS signature verifies in exactly 515 permutations, so
-every released signature fits the chain's verify budget (a VERIFY frame uses ~137k of 300k).
+**Constant verify cost.** Every leanSPHINCS signature verifies in exactly 829 permutations, so
+every released signature fits the chain's verify budget (a VERIFY frame uses ~91k of 300k).
 
 ## 5. What you approve is decided on the device
 

@@ -1,5 +1,5 @@
-Test vectors copied from ethereum/EthLib (CC0 1.0), `tests/cryptography/sphincs/` at commit
-b35d9e0 (2026-11-15). The `*_known_answer` cases are the known answer of an independent
-implementation (leanEthereum/leanVM at 5e3ade21d339a45e1b3b0dba97ad9300ab50e49b), as EthLib's
-`tests/sources.toml` records. The specification is `EthLib/Cryptography/Sphincs/` of the same
-commit.
+`known-answers.json` is extracted from `formal/Tests/Spec.lean` of github.com/ethereum/lean-sphincs
+(commit f3b25a4; `Scheme/Spec.lean` is identical at 164608f), MIT OR Apache-2.0. It holds the
+standard profile's known answer (seed `80 81 .. 9f`, message `a0 a1 .. c3`: public key, full
+5,646-byte signature, the key-generation intermediates and the randomizer), and signatures that
+exercise the highest top leaf, a digit sum of 341, and a flipped root bit.

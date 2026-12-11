@@ -88,14 +88,14 @@ const frames = [
 ];
 const totalGas = frames.reduce((n, f) => n + f.gas + f.stateGas, 0n) + 600_000n;
 const tx = { chainId, nonceKeys: [], nonceSeq: nonce, sender: account, frames, maxFee: totalGas * (baseFee * 2n + maxPriority), maxPriority };
-const h = hex(sigHash(tx, [{ scheme: SCHEME.ARBITRARY, signer: null, signature: new Uint8Array(7740) }]));
+const h = hex(sigHash(tx, [{ scheme: SCHEME.ARBITRARY, signer: null, signature: new Uint8Array(5646) }]));
 console.log(`sender  ${account}  nonce ${nonce}\nframes  VERIFY(account, approve execution+payment), SENDER(transfer ${Number(VALUE) / 1e18} ETH -> ${TO})`);
 console.log(`sig hash ${h}`);
 
 step("APPROVE on the device screen, then signing on the Dabao (leanSPHINCS, combohash engine + CPU)");
 // SIGN_TX: the device gets the sig-hash preimage, decodes and shows the transaction, hashes it
 // itself and signs that (never a hash chosen by this script)
-const preimage = hex(encode(tx, [{ scheme: SCHEME.ARBITRARY, signer: null, signature: intToBytes(7740) }]));
+const preimage = hex(encode(tx, [{ scheme: SCHEME.ARBITRARY, signer: null, signature: intToBytes(5646) }]));
 const resp = await (await fetch(`${BRIDGE}/rpc`, {
   method: "POST",
   headers: { "content-type": "application/json" },

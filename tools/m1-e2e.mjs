@@ -82,7 +82,7 @@ async function buildTx(master, body, { tamper = false } = {}) {
   const frames = [{ mode: MODE.VERIFY, flags: 3, target: null, gas: VERIFY_GAS, stateGas: 0n, value: 0n, data: "0x" }, ...body];
   const totalGas = frames.reduce((n, f) => n + f.gas + (f.stateGas ?? 0n), 0n) + 600_000n; // intrinsic + calldata floor
   const tx = { chainId, nonceKeys: [], nonceSeq: nonce, sender: account, frames, maxFee: totalGas * (baseFee * 2n + maxPriority), maxPriority };
-  const placeholder = [{ scheme: SCHEME.ARBITRARY, signer: null, signature: new Uint8Array(7740) }];
+  const placeholder = [{ scheme: SCHEME.ARBITRARY, signer: null, signature: new Uint8Array(5646) }];
   const h = hex(sigHash(tx, placeholder));
   const s = c12("sign", master, h);
   const sig = bytes(s.sig);

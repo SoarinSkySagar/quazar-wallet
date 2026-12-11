@@ -160,7 +160,7 @@ screens: ## render every device screen to PNGs in screens/ (no device needed)
 
 ## ---- companion + bridge (bridge on :7620 for tools, :7630 for browsers) -----
 
-.PHONY: web web-emu wallet wallet-emu web-only bridge bridge-emu extension companion info security audit harden bio-test
+.PHONY: web web-emu wallet wallet-emu web-only dapp bridge bridge-emu extension companion info security audit harden bio-test
 web: ## bridge + device window + wallet website on :5173, for the board (Ctrl+C stops all)
 	@$(ROOT)/tools/stack.sh --web $(STACK_FLAGS)
 
@@ -172,6 +172,9 @@ wallet-emu: web-emu ## same as make web-emu
 
 web-only: ## the wallet website alone (when a bridge is already running)
 	cd $(COMPANION) && npm run dev -w apps/web -- --host 127.0.0.1 --port 5173
+
+dapp: ## the demo dApp on :5175 (sign in with Ethereum, contract calls, batches): needs the extension and a bridge
+	cd $(COMPANION) && npm run dev -w apps/dapp
 
 bridge: ## the bridge (+ device window) alone, for the board over USB, e.g. for the extension
 	@$(ROOT)/tools/stack.sh $(STACK_FLAGS)

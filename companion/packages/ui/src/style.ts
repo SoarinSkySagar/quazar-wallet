@@ -277,6 +277,10 @@ html, body { margin: 0; background: #e3e6ea; }
 @media (prefers-reduced-motion: reduce) { .qz-spinner { animation-duration: 3s; } }
 @media (prefers-reduced-motion: reduce) { .qz-status.info::before { animation: none; } }
 
+/* batched transfers */
+.qz-leg { padding-bottom: 14px; border-bottom: 1px solid var(--line); }
+.qz-add { align-self: flex-start; display: inline-flex; gap: 8px; align-items: center; }
+
 /* settings menu: one row per thing to open or do */
 .qz-menu { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--paper); }
 .qz-menu-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; width: 100%; padding: 14px 16px; border: 0; border-top: 1px solid var(--line); background: transparent; color: var(--ink); font: inherit; text-align: left; cursor: pointer; }

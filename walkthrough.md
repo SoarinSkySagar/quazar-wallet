@@ -163,15 +163,17 @@ flowchart LR
 | Signing PIN attempts | counted before each check | Baochip **one-way counter** 232 | cutting the power can't hide a wrong guess |
 | Transaction hash the device signs | keccak256 of the EIP-8141 sig-hash preimage | main CPU | the device computes it from the tx it decoded, not from a hash the laptop sends |
 | Message signatures | `keccak256(0x19 0x51 ‖ chainId ‖ account ‖ hash)` over EIP-191 / EIP-712 | main CPU + engine | ERC-1271 checks; can never be confused with a transaction |
-| On-chain check | leanSPHINCS verification with the `KECCAK256` opcode | EVM (LeanSphincsVerifier) | about 137k gas per VERIFY frame, the same for every signature |
+| On-chain check | leanSPHINCS verification with the `KECCAK256` opcode | EVM (LeanSphincsVerifier) | about 91k gas per VERIFY frame, the same for every signature |
 
 **leanSPHINCS** is SLH-DSA (NIST's stateless hash-based signature, FIPS 205) on keccak256
-truncated to 16 bytes, with WOTS+C one-time keys and a three-layer hypertree (heights 8, 8,
-10), as specified for Ethereum in [EthLib](https://github.com/ethereum/EthLib/tree/master/EthLib/Cryptography/Sphincs).
-Signatures are 7,740 bytes and verify in a constant 515 Keccak permutations. Its security
+and SHAKE256 with 18-byte hashes, with WOTS+C one-time keys and a three-layer hypertree
+(heights 5, 5, 18, the top tree pruned to 2^10 leaves), as specified for Ethereum in
+[ethereum/lean-sphincs](https://github.com/ethereum/lean-sphincs).
+Signatures are 5,646 bytes and verify in a constant 829 Keccak permutations. Its security
 rests only on the hash function, which is why it is considered safe against quantum
-computers. It is **stateless**: a key allows 2^30 signatures (centuries of signing at the
-board's speed), so the device keeps no signature counter and shows no budget.
+computers. It is **stateless**: a key allows 340,000 signatures (years of continuous signing at the
+board's speed, far beyond what a wallet signs), so the device keeps no signature counter and shows no budget;
+rotating to the next key starts a fresh allowance.
 
 **The Baochip's hardware, used for real:**
 
@@ -379,7 +381,7 @@ sitting in the bootloader (the same as pressing PROG) and opens the screen.
    with this firmware and its plain slots are wiped, so the wallet stays the same. The seed
    never leaves the chip; no command exports it.
 3. **Account 1's key.** The very first time (or after a restore or a new seed), the worker
-   thread builds Account 1's leanSPHINCS key straight away: its top tree, 271,361 Keccak
+   thread builds Account 1's leanSPHINCS key straight away: its top tree, about 565,000 Keccak
    permutations on the CPU, with a **KEY** progress screen. The device then **keeps each
    account's public key** in its keystore (slots 306 to 313, a 32-byte record: `PK.root` and a
    tag only this seed can make), so a restart takes the public key back with two hashes, shows
@@ -522,12 +524,18 @@ from the token and sends them along).
 **Send** → recipient and amount → **Review on device**. (Under *Who pays the gas*, **I pay**
 is the default; **Ask a sponsor** is section 6.6.)
 
+**Several transfers in one transaction.** Under the form, **+ Add transaction** adds another
+transfer (its own asset, recipient and amount; up to 8; **Remove** drops one). They go out as
+one frame transaction: one VERIFY frame and one signature, then one SENDER frame per
+transfer. The device shows each transfer on its own page (left rejects everything, right goes
+to the next), then one approval and the PIN. A batch can be sponsored like a single send.
+
 1. **The wallet builds an EIP-8141 frame transaction** (type `0x06`):
    - frame 0, **VERIFY** (`flags 3`: approve execution and payment), targeting the sender,
      with a 280k gas limit, where the account checks the signature;
    - frame 1, **SENDER**, the transfer itself, executed as the account. Its gas is
      estimated, with a separate EIP-8037 *state gas* allowance for any new storage.
-   - one **ARBITRARY** signature slot of 7,740 bytes for the leanSPHINCS signature.
+   - one **ARBITRARY** signature slot of 5,646 bytes for the leanSPHINCS signature.
 2. **The sig-hash preimage** goes to the device: the transaction RLP-encoded, with the
    empty signature slot replaced by its length. The wallet sends the preimage, not a hash.
 3. **The device decodes the preimage itself** (`frametx.rs`, an RLP decoder). It finds the
@@ -555,9 +563,9 @@ is the default; **Ask a sponsor** is section 6.6.)
 6. **Signing:**
    - **leanSPHINCS signature.** It is made once over the sig hash. On
      the board the Keccak work is split between the combohash engine and the CPU.
-   - **Constant verify cost.** Every signature verifies in the same 515 permutations, so
+   - **Constant verify cost.** Every signature verifies in the same 829 permutations, so
      every one fits the 300k verify budget.
-7. **Back on the laptop.** The wallet puts the 7,740-byte signature into its slot and
+7. **Back on the laptop.** The wallet puts the 5,646-byte signature into its slot and
    broadcasts the transaction.
 8. **On chain**, the account's VERIFY frame reads its stored public key and copies the
    signature (`SIGDATACOPY`). It asks the LeanSphincsVerifier to check it against the transaction's
@@ -628,6 +636,11 @@ can be other Quazar accounts or any Ethereum address. Every owner account finds 
 multisig by itself (the wallet reads the factory's `MultisigCreated` events), so its
 proposals show up in the other accounts too, without adding the address by hand.
 
+**Tokens.** A multisig can hold and pay out any ERC-20: the *Propose a transfer* form has an
+asset picker (the tokens in your Tokens list), and a token proposal is a call to the token's
+`transfer`. The wallet's token balances show under *Balance*, proposals read "20 tUSD to
+0x…", and on the devnet *Fund with 100 tUSD* mints test tokens into it.
+
 ### 6.8 PIN, recovery words, passphrase, erase
 
 Everything here happens **on the device**, with its two buttons; the wallet website only
@@ -685,6 +698,16 @@ and select `companion/apps/extension/dist`.
 - **`personal_sign` and EIP-712** produce a leanSPHINCS signature over
   `keccak256(0x19 0x51 ‖ chainId ‖ account ‖ hash)`. Sites check it with **ERC-1271**
   (`isValidSignature` on your account), which recomputes the same digest.
+- **Sign in with Ethereum (EIP-4361).** A site's sign-in request is a `personal_sign` of a
+  standard message. The approval window shows it as *Sign in with Ethereum* (site, account,
+  statement, chain, nonce, expiry) and warns in red when the message names another site than
+  the one asking. On the device the whole message is read in pages (7 lines each) before the
+  approval and PIN. Sites verify the signature with ERC-1271 like any other.
+- **Sending a transaction from a site** (`eth_sendTransaction`) opens the approval window, then
+  the device screen: the same review as Send. **Batches** (`wallet_sendCalls`, EIP-5792) are
+  supported: all the calls become one transaction with one signature, each call on its own
+  device page. `wallet_getCapabilities` says atomic batches are supported and
+  `wallet_getCallsStatus` reports the result.
 - **Switching accounts** in the popup tells connected sites (`accountsChanged`).
 
 ---
@@ -702,7 +725,7 @@ make bio-test   # board: the BIO display and button engines against two BIO test
 What each one covers:
 
 - **`make test`:**
-  - the leanSPHINCS signer against the EthLib test vectors;
+  - the leanSPHINCS signer against the specification's known answer;
   - firmware logic: screens, the transaction decoder, the key-switch rules;
   - the Foundry contract tests;
   - the companion's frame-tx encoding.
@@ -915,7 +938,7 @@ verifies yet makes a one-time key sign twice (the "grafting trees" attack) is no
 that needs a physical fault injector, and the second pass was dropped to halve the signing time. The firmware adds an independent check: it derives keys on the CPU, and
 before releasing a signature verifies it again with the **CPU's software Keccak**. A
 hash engine that is faulty or tampered with in a consistent way would pass its own checks,
-but not this one. The cost is one verification on the CPU (515 Keccak permutations). On a
+but not this one. The cost is one verification on the CPU (829 Keccak permutations). On a
 failure the signature is wiped and the screen shows **FAULT: Signature withheld**.
 
 ### 10.6 Hardening switches (irreversible)
@@ -970,6 +993,7 @@ Neither leaves developer mode ([10.2](#102-developer-mode-and-why-every-quazar-b
 | 7620 | bridge for command-line tools (raw device frames, relayed as they are) |
 | 7630 | bridge for browsers (HTTP JSON API: `device.info`, `device.security`, `device.status`, `device.pubkey`, `device.signTx`, `device.signMessage`, `device.signSponsor`, `device.setPin`, `device.resetPin`, `device.showPhrase`, `device.restore`, `device.wipe`, `device.passphrase`) |
 | 5173 | wallet website |
+| 5175 | demo dApp (`make dapp`): Sign-In with Ethereum, contract calls and batches through the extension |
 
 ### Device protocol
 

@@ -1,21 +1,24 @@
 //! # quazar-lean-sphincs
 //!
-//! leanSPHINCS: SLH-DSA (FIPS 205) on Keccak-256 truncated to 16 bytes, with WOTS+C one-time
-//! signatures and a three-layer hypertree of heights 8, 8 and 10, for up to `2^30` signatures
-//! per key. A public key is 32 bytes, a signature 7,740 bytes, and verification a constant 515
-//! Keccak-f[1600] permutations.
+//! leanSPHINCS: SLH-DSA (FIPS 205) on Keccak-256 and SHAKE256 with hash values of n = 18 bytes,
+//! WOTS+C one-time signatures (36 chains of 16 positions, digit sum 340) and a three-layer
+//! hypertree of heights 5, 5 and 18 whose top tree the signer prunes to its first 2^10 leaves
+//! (the "standard" profile: 340,000 signatures per key). A public key is 36 bytes, a signature
+//! 5,646 bytes, and verification a constant 829 Keccak-f[1600] permutations.
 //!
-//! This follows the specification of ethereum/EthLib (`EthLib/Cryptography/Sphincs/`, commit
-//! b35d9e0) call for call, and is checked against its test vectors, which include the known
-//! answer of an independent implementation (`tests/vectors.rs`).
+//! This follows the specification in ethereum/lean-sphincs (`formal/Scheme/Spec.lean`, commit
+//! f3b25a4; the file is the same as at 164608f, which the reference Rust crate pins) call for
+//! call, and is checked against the known answer in `formal/Tests/Spec.lean`
+//! (`tests/vectors.rs`).
 //!
-//! Every hash goes through a [`Permutation`], so the Baochip's combohash engine, its BIO core,
-//! or the engine and the CPU in parallel ([`Permutation::permute2`], used for independent
-//! single-block hashes) can do the work.
+//! Every hash goes through a [`Permutation`]: Keccak-256 and SHAKE256 are the same sponge on
+//! Keccak-f[1600] with different padding, so the Baochip's combohash engine, its BIO core, or the
+//! engine and the CPU in parallel ([`Permutation::permute2`], used for independent single-block
+//! hashes) do all the work.
 //!
-//! The top tree (1,024 one-time keys, ~271k permutations) depends only on the key, so
-//! [`SigningKey`] builds it once and keeps all its levels (32 KiB); each signature then builds
-//! the FORS instance and the two lower trees the digest picks.
+//! The top tree (1,024 one-time keys, ~565k permutations) depends only on the key, so
+//! [`SigningKey`] builds it once and keeps all its levels (36 KiB); each signature then builds
+//! the FORS instance and the two lower trees the digest picks (~76k permutations).
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -31,136 +34,176 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 // ---------------------------------------------------------------- parameters
 
-/// `n`: bytes of a hash value, `PK.seed` and a Merkle node.
-pub const N: usize = 16;
-/// The message: a 32-byte hash.
-pub const MSG_LEN: usize = 32;
+/// `n`: bytes of a hash value, `P` and a Merkle node.
+pub const N: usize = 18;
+/// The message the scheme signs: 36 bytes.
+pub const MSG_LEN: usize = 36;
 pub const SEED_LEN: usize = 32;
 pub const PK_LEN: usize = 2 * N;
 /// `v`: chains of a WOTS+C key.
-pub const V: usize = 64;
-/// Positions of a chain, `2^w` with `w = 2`.
-pub const CHAIN_LEN: usize = 4;
+pub const V: usize = 36;
+/// Positions of a chain.
+pub const W: usize = 16;
 /// `T`: the digit sum of a codeword.
-pub const TARGET_SUM: u32 = 128;
-pub const TOP_HEIGHT: usize = 10;
-pub const LOWER_HEIGHT: usize = 8;
+pub const TARGET_SUM: u32 = 340;
+/// Heights of the three layers, bottom first.
+pub const LAYERS: [usize; 3] = [5, 5, 18];
 /// `k` FORS trees of height `a`.
-pub const FORS_TREES: usize = 24;
+pub const FORS_TREES: usize = 16;
 pub const FORS_HEIGHT: usize = 10;
-/// The signatures one key may make.
-pub const SIGNATURE_LIMIT: u32 = 1 << 30;
-/// A signature: `R | FORS (24 x 176) | bottom (1156) | middle (1156) | top (1188)`.
-pub const SIG_LEN: usize = N + FORS_TREES * (N + FORS_HEIGHT * N) + 2 * layer_sig_len(LOWER_HEIGHT) + layer_sig_len(TOP_HEIGHT);
+/// The standard profile keeps the first `2^PRUNE` leaves of the top tree.
+pub const PRUNE: usize = 10;
+/// The signatures one key may make (the standard profile's limit). The caller enforces it: the
+/// scheme is stateless.
+pub const SIGNATURE_LIMIT: u32 = 340_000;
+/// A signature: `R | FORS (16 x 198) | layer 0 (742) | layer 1 (742) | layer 2 (976)`.
+pub const SIG_LEN: usize = N + FORS_TREES * (FORS_HEIGHT + 1) * N + layer_sig_len(LAYERS[0]) + layer_sig_len(LAYERS[1]) + layer_sig_len(LAYERS[2]);
 /// Keccak-f[1600] permutations of one verification.
-pub const VERIFY_PERMUTATIONS: u32 = 515;
+pub const VERIFY_PERMUTATIONS: u32 = 829;
 /// keccak256 calls of one verification (the on-chain verifier's `KECCAK256` count).
-pub const VERIFY_HASHES: u32 = 491;
-/// Permutations of a key generation: the top tree (1,024 one-time keys) and the key expansion.
-pub const KEYGEN_PERMUTATIONS: u32 = 271_361;
+pub const VERIFY_HASHES: u32 = 812;
+/// Permutations of a key generation, about: the top tree (1,024 one-time keys of 36 chains of 15
+/// steps) and the key expansion.
+pub const KEYGEN_PERMUTATIONS: u32 = 565_000;
 
-const SEED_TAG: &[u8; 11] = b"leanSPHINCS";
+const TAG: &[u8; 11] = b"leanSPHINCS";
+const CONTEXT: &[u8; 40] = b"leanSPHINCS:n18:h5.5.18:k16a10w16v36T340";
+/// FIPS 205's framing of a message under a context: `0x00 | len(CONTEXT) | CONTEXT`.
+const FRAME_LEN: usize = 2 + CONTEXT.len();
 
 const fn layer_sig_len(h: usize) -> usize {
     4 + V * N + h * N
 }
 
-const _: () = assert!(SIG_LEN == 7740);
+const _: () = assert!(SIG_LEN == 5646);
+
+/// The 36-byte message of a 32-byte digest: the digest, then four zero bytes. The account contract
+/// builds the same message (the verifier takes it as two words: the digest, and `0` for the last
+/// four bytes), so every signature covers exactly one 32-byte digest.
+pub fn message_of(digest: &[u8; 32]) -> [u8; MSG_LEN] {
+    let mut m = [0u8; MSG_LEN];
+    m[..32].copy_from_slice(digest);
+    m
+}
+
+fn frame() -> [u8; FRAME_LEN] {
+    let mut f = [0u8; FRAME_LEN];
+    f[1] = CONTEXT.len() as u8;
+    f[2..].copy_from_slice(CONTEXT);
+    f
+}
 
 pub type Node = [u8; N];
 
 // ---------------------------------------------------------------- addresses
 
-const WOTS_HASH: u32 = 0;
-const WOTS_PK: u32 = 1;
-const TREE: u32 = 2;
-const FORS_TREE: u32 = 3;
-const FORS_ROOTS: u32 = 4;
-const WOTS_PRF: u32 = 5;
-const FORS_PRF: u32 = 6;
-const WOTS_ENC: u32 = 7;
+const CHAIN: u8 = 0;
+const WOTS_PK: u8 = 1;
+const TREE: u8 = 2;
+const FORS_TREE: u8 = 3;
+const FORS_ROOTS: u8 = 4;
+const WOTS_PRF: u8 = 5;
+const FORS_PRF: u8 = 6;
+const ENCODING: u8 = 7;
+const SURROGATE: u8 = 8;
+const KEYS: u8 = 9;
 
-/// `[ layer: 4 | tree: 12 | type: 4 | key pair: 4 | word 2: 4 | word 3: 4 ]`, big-endian.
-fn adrs(layer: u32, tree: u64, ty: u32, kp: u32, w2: u32, w3: u32) -> [u8; 32] {
-    let mut a = [0u8; 32];
-    a[0..4].copy_from_slice(&layer.to_be_bytes());
-    a[8..16].copy_from_slice(&tree.to_be_bytes());
-    a[16..20].copy_from_slice(&ty.to_be_bytes());
-    a[20..24].copy_from_slice(&kp.to_be_bytes());
-    a[24..28].copy_from_slice(&w2.to_be_bytes());
-    a[28..32].copy_from_slice(&w3.to_be_bytes());
+const ADRS_LEN: usize = 22;
+
+/// `[ layer: 1 | tree: 8 | type: 1 | key pair: 4 | word 2: 4 | word 3: 4 ]`, big-endian (the
+/// compressed address of FIPS 205).
+fn adrs(layer: u8, tree: u64, ty: u8, kp: u32, w2: u32, w3: u32) -> [u8; ADRS_LEN] {
+    let mut a = [0u8; ADRS_LEN];
+    a[0] = layer;
+    a[1..9].copy_from_slice(&tree.to_be_bytes());
+    a[9] = ty;
+    a[10..14].copy_from_slice(&kp.to_be_bytes());
+    a[14..18].copy_from_slice(&w2.to_be_bytes());
+    a[18..22].copy_from_slice(&w3.to_be_bytes());
     a
 }
 
-/// A layer of the hypertree, from the bottom.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Layer {
-    Bottom = 0,
-    Middle = 1,
-    Top = 2,
-}
-
-impl Layer {
-    pub const fn height(self) -> usize {
-        match self {
-            Layer::Top => TOP_HEIGHT,
-            _ => LOWER_HEIGHT,
-        }
-    }
-    const fn below(self) -> u32 {
-        match self {
-            Layer::Bottom => 0,
-            Layer::Middle => LOWER_HEIGHT as u32,
-            Layer::Top => 2 * LOWER_HEIGHT as u32,
-        }
-    }
+/// `(tree, leaf)` of the 28-bit hypertree `index` at `layer`.
+fn position(index: u32, layer: usize) -> (u64, u32) {
+    let below: usize = LAYERS[..layer].iter().sum();
+    let e = (index >> below) as u64;
+    (e >> LAYERS[layer], (e & ((1 << LAYERS[layer]) - 1)) as u32)
 }
 
 /// A one-time key `(layer, tree, leaf)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Key {
-    layer: Layer,
+    layer: usize,
     tree: u64,
     leaf: u32,
 }
 
 impl Key {
-    /// `K_l(idx)`: the key of a layer on the way from bottom leaf `idx` up.
-    fn of_index(layer: Layer, idx: u32) -> Self {
-        let b = layer.below();
-        Key { layer, tree: (idx >> (b + layer.height() as u32)) as u64, leaf: (idx >> b) % (1 << layer.height()) }
+    fn at(index: u32, layer: usize) -> Self {
+        let (tree, leaf) = position(index, layer);
+        Key { layer, tree, leaf }
     }
-    fn adrs(&self, ty: u32, w2: u32, w3: u32) -> [u8; 32] {
-        adrs(self.layer as u32, self.tree, ty, self.leaf, w2, w3)
+    fn adrs(&self, ty: u8, w2: u32, w3: u32) -> [u8; ADRS_LEN] {
+        adrs(self.layer as u8, self.tree, ty, self.leaf, w2, w3)
     }
 }
 
-// ---------------------------------------------------------------- the tweakable hash
+// ---------------------------------------------------------------- the hashes
 
-/// Hashing over a Keccak-f[1600] backend: `Th(PK.seed, ADRS, M) = Keccak256(PK.seed | ADRS | M)[..16]`.
+/// Hashing over a Keccak-f[1600] backend: `Th(P, ADRS, x) = Keccak256(P | ADRS | x)[..18]`, and
+/// SHAKE256 for the secrets.
 pub struct Ctx<P: Permutation> {
     pub perm: P,
 }
 
 #[inline]
-fn first16(state: &[u64; 25]) -> Node {
+fn first_n(state: &[u64; 25]) -> Node {
     let mut o = [0u8; N];
-    o[..8].copy_from_slice(&state[0].to_le_bytes());
-    o[8..].copy_from_slice(&state[1].to_le_bytes());
+    for (i, b) in o.iter_mut().enumerate() {
+        *b = (state[i / 8] >> (8 * (i % 8))) as u8;
+    }
     o
 }
 
-/// `PK.seed | ADRS | payload` in a stack buffer (single-block inputs only).
+/// `P | ADRS | payload` in a stack buffer (single-block inputs only).
 #[inline]
-fn th_input(buf: &mut [u8; RATE], seed: &Node, a: &[u8; 32], payload: &[&[u8]]) -> usize {
-    buf[..N].copy_from_slice(seed);
-    buf[N..N + 32].copy_from_slice(a);
-    let mut n = N + 32;
-    for p in payload {
-        buf[n..n + p.len()].copy_from_slice(p);
-        n += p.len();
+fn th_input(buf: &mut [u8; RATE], p: &Node, a: &[u8; ADRS_LEN], payload: &[&[u8]]) -> usize {
+    buf[..N].copy_from_slice(p);
+    buf[N..N + ADRS_LEN].copy_from_slice(a);
+    let mut n = N + ADRS_LEN;
+    for x in payload {
+        buf[n..n + x.len()].copy_from_slice(x);
+        n += x.len();
     }
     n
+}
+
+/// SHAKE256 state after absorbing a message that fits in one block, padding (`0x1F .. 0x80`)
+/// included: ready for the first permutation.
+fn shake_block_state(msg: &[u8]) -> [u64; 25] {
+    debug_assert!(msg.len() < RATE);
+    let mut s = [0u64; 25];
+    for (i, &b) in msg.iter().enumerate() {
+        s[i / 8] ^= (b as u64) << ((i % 8) * 8);
+    }
+    s[msg.len() / 8] ^= 0x1fu64 << ((msg.len() % 8) * 8);
+    s[(RATE - 1) / 8] ^= 0x80u64 << (((RATE - 1) % 8) * 8);
+    s
+}
+
+/// The first `out.len()` bytes of the squeeze of a state that already holds the first block.
+fn squeeze<P: Permutation>(perm: &mut P, state: &mut [u64; 25], out: &mut [u8]) {
+    let mut at = 0;
+    loop {
+        for i in 0..RATE.min(out.len() - at) {
+            out[at + i] = (state[i / 8] >> (8 * (i % 8))) as u8;
+        }
+        at += RATE;
+        if at >= out.len() {
+            return;
+        }
+        perm.permute(state);
+    }
 }
 
 impl<P: Permutation> Ctx<P> {
@@ -177,29 +220,29 @@ impl<P: Permutation> Ctx<P> {
         h.finalize()
     }
 
-    /// `Th` for an input that fits one Keccak block (payload up to 87 bytes).
-    pub fn th(&mut self, seed: &Node, a: &[u8; 32], payload: &[&[u8]]) -> Node {
+    /// `Th` for an input that fits one Keccak block (payload up to 95 bytes).
+    fn th(&mut self, p: &Node, a: &[u8; ADRS_LEN], payload: &[&[u8]]) -> Node {
         let mut buf = [0u8; RATE];
-        let n = th_input(&mut buf, seed, a, payload);
+        let n = th_input(&mut buf, p, a, payload);
         let mut s = single_block_state(&buf[..n]);
         self.perm.permute(&mut s);
-        first16(&s)
+        first_n(&s)
     }
 
     /// Two independent single-block `Th` calls (the backend may run them in parallel).
-    pub fn th2(&mut self, seed: &Node, a1: &[u8; 32], p1: &[&[u8]], a2: &[u8; 32], p2: &[&[u8]]) -> (Node, Node) {
+    fn th2(&mut self, p: &Node, a1: &[u8; ADRS_LEN], p1: &[&[u8]], a2: &[u8; ADRS_LEN], p2: &[&[u8]]) -> (Node, Node) {
         let (mut b1, mut b2) = ([0u8; RATE], [0u8; RATE]);
-        let n1 = th_input(&mut b1, seed, a1, p1);
-        let n2 = th_input(&mut b2, seed, a2, p2);
+        let n1 = th_input(&mut b1, p, a1, p1);
+        let n2 = th_input(&mut b2, p, a2, p2);
         let (mut s1, mut s2) = (single_block_state(&b1[..n1]), single_block_state(&b2[..n2]));
         self.perm.permute2(&mut s1, &mut s2);
-        (first16(&s1), first16(&s2))
+        (first_n(&s1), first_n(&s2))
     }
 
-    /// `Th` over many digests (`T_v`, `T_k`): several blocks.
-    fn th_long(&mut self, seed: &Node, a: &[u8; 32], nodes: &[Node]) -> Node {
+    /// `Th` over many values (`T_v`, `T_k`): several blocks.
+    fn th_long(&mut self, p: &Node, a: &[u8; ADRS_LEN], nodes: &[Node]) -> Node {
         let mut h = Keccak256::new(&mut self.perm);
-        h.update(seed);
+        h.update(p);
         h.update(a);
         for n in nodes {
             h.update(n);
@@ -210,23 +253,37 @@ impl<P: Permutation> Ctx<P> {
         o
     }
 
+    /// `count` secrets from one SHAKE256 call over `P | ADRS | S`, `N` bytes each, into `out`.
+    fn secrets(&mut self, p: &Node, s: &[u8; SEED_LEN], a: &[u8; ADRS_LEN], out: &mut [u8]) {
+        let mut buf = [0u8; N + ADRS_LEN + SEED_LEN];
+        buf[..N].copy_from_slice(p);
+        buf[N..N + ADRS_LEN].copy_from_slice(a);
+        buf[N + ADRS_LEN..].copy_from_slice(s);
+        let mut st = shake_block_state(&buf);
+        buf.zeroize();
+        self.perm.permute(&mut st);
+        squeeze(&mut self.perm, &mut st, out);
+        st.zeroize();
+    }
+
     // ------------------------------------------------------------ WOTS+C
 
-    /// The chain starts of a key: `PRF(PK.seed, SK.seed, ADRS_prf(K, i))`.
-    fn chain_starts(&mut self, seed: &Node, sk: &[u8; 32], key: Key, out: &mut [Node; V]) {
-        for i in (0..V).step_by(2) {
-            let (a, b) = self.th2(seed, &key.adrs(WOTS_PRF, i as u32, 0), &[sk], &key.adrs(WOTS_PRF, i as u32 + 1, 0), &[sk]);
-            out[i] = a;
-            out[i + 1] = b;
+    /// The chain starts of a key: 36 secrets from one SHAKE256 call.
+    fn chain_starts(&mut self, p: &Node, s: &[u8; SEED_LEN], key: Key, out: &mut [Node; V]) {
+        let mut raw = [0u8; V * N];
+        self.secrets(p, s, &key.adrs(WOTS_PRF, 0, 0), &mut raw);
+        for (i, o) in out.iter_mut().enumerate() {
+            o.copy_from_slice(&raw[i * N..(i + 1) * N]);
         }
+        raw.zeroize();
     }
 
     /// Walk every chain `i` from position `from[i]` to `to[i]` (in place), steps paired across chains.
-    fn walk(&mut self, seed: &Node, key: Key, vals: &mut [Node; V], from: &[u8; V], to: &[u8; V]) {
+    fn walk(&mut self, p: &Node, key: Key, vals: &mut [Node; V], from: &[u8; V], to: &[u8; V]) {
         // one step per chain per round, so every pair is two independent hashes
         let mut pos = *from;
         loop {
-            let mut pending: [usize; V] = [0; V];
+            let mut pending = [0usize; V];
             let mut n = 0;
             for i in 0..V {
                 if pos[i] < to[i] {
@@ -241,13 +298,7 @@ impl<P: Permutation> Ctx<P> {
             while k + 1 < n {
                 let (i, j) = (pending[k], pending[k + 1]);
                 let (vi, vj) = (vals[i], vals[j]);
-                let (a, b) = self.th2(
-                    seed,
-                    &key.adrs(WOTS_HASH, i as u32, pos[i] as u32),
-                    &[&vi],
-                    &key.adrs(WOTS_HASH, j as u32, pos[j] as u32),
-                    &[&vj],
-                );
+                let (a, b) = self.th2(p, &key.adrs(CHAIN, i as u32, pos[i] as u32), &[&vi], &key.adrs(CHAIN, j as u32, pos[j] as u32), &[&vj]);
                 vals[i] = a;
                 vals[j] = b;
                 k += 2;
@@ -255,7 +306,7 @@ impl<P: Permutation> Ctx<P> {
             if k < n {
                 let i = pending[k];
                 let vi = vals[i];
-                vals[i] = self.th(seed, &key.adrs(WOTS_HASH, i as u32, pos[i] as u32), &[&vi]);
+                vals[i] = self.th(p, &key.adrs(CHAIN, i as u32, pos[i] as u32), &[&vi]);
             }
             for &i in &pending[..n] {
                 pos[i] += 1;
@@ -263,43 +314,62 @@ impl<P: Permutation> Ctx<P> {
         }
     }
 
-    /// The Merkle leaf of a one-time key: its chain ends, hashed under `ADRS_pk`.
-    fn ots_leaf_from_ends(&mut self, seed: &Node, key: Key, ends: &[Node; V]) -> Node {
-        self.th_long(seed, &key.adrs(WOTS_PK, 0, 0), ends)
+    /// The Merkle leaf of a one-time key: its chain ends, hashed under `WOTS_PK`.
+    fn ots_leaf_from_ends(&mut self, p: &Node, key: Key, ends: &[Node; V]) -> Node {
+        self.th_long(p, &key.adrs(WOTS_PK, 0, 0), ends)
     }
 
-    fn ots_public_leaf(&mut self, seed: &Node, sk: &[u8; 32], key: Key) -> Node {
+    fn ots_public_leaf(&mut self, p: &Node, s: &[u8; SEED_LEN], key: Key) -> Node {
         let mut vals = [[0u8; N]; V];
-        self.chain_starts(seed, sk, key, &mut vals);
-        self.walk(seed, key, &mut vals, &[0; V], &[(CHAIN_LEN - 1) as u8; V]);
-        self.ots_leaf_from_ends(seed, key, &vals)
+        self.chain_starts(p, s, key, &mut vals);
+        self.walk(p, key, &mut vals, &[0; V], &[(W - 1) as u8; V]);
+        let leaf = self.ots_leaf_from_ends(p, key, &vals);
+        vals.zeroize();
+        leaf
     }
 
-    /// The digits of a WOTS+C encoding, if it is a codeword (digit sum 128).
-    fn codeword(d: &Node) -> Option<[u8; V]> {
+    /// The digits of a WOTS+C encoding (the top 36 nibbles of the hash), if it is a codeword
+    /// (digit sum 340).
+    fn codeword(h: &[u8; 32]) -> Option<[u8; V]> {
         let mut x = [0u8; V];
         let mut sum = 0u32;
         for i in 0..V {
-            x[i] = (d[i / 4] >> (6 - 2 * (i % 4))) & 3;
+            x[i] = if i % 2 == 0 { h[i / 2] >> 4 } else { h[i / 2] & 15 };
             sum += x[i] as u32;
         }
         (sum == TARGET_SUM).then_some(x)
     }
 
-    /// The least counter whose encoding of `msg` is a codeword (two trials per pass).
-    fn find_counter(&mut self, seed: &Node, key: Key, msg: &Node) -> Option<(u32, [u8; V])> {
-        let a = key.adrs(WOTS_ENC, 0, 0);
+    /// `Keccak256(P | ADRS_enc | M | counter)` as one block state.
+    fn enc_state(p: &Node, key: Key, m: &Node, counter: u32) -> [u64; 25] {
+        let mut buf = [0u8; RATE];
+        let c = counter.to_be_bytes();
+        let n = th_input(&mut buf, p, &key.adrs(ENCODING, 0, 0), &[m, &c]);
+        single_block_state(&buf[..n])
+    }
+
+    fn digest32(state: &[u64; 25]) -> [u8; 32] {
+        let mut h = [0u8; 32];
+        for (i, b) in h.iter_mut().enumerate() {
+            *b = (state[i / 8] >> (8 * (i % 8))) as u8;
+        }
+        h
+    }
+
+    /// The least counter whose encoding of `m` is a codeword (two trials per pass).
+    fn find_counter(&mut self, p: &Node, key: Key, m: &Node) -> Option<(u32, [u8; V])> {
         let mut c: u32 = 0;
         loop {
-            let (c1, c2) = (c.to_be_bytes(), c.wrapping_add(1).to_be_bytes());
-            let (d1, d2) = self.th2(seed, &a, &[msg, &c1], &a, &[msg, &c2]);
-            if let Some(x) = Self::codeword(&d1) {
+            let mut s1 = Self::enc_state(p, key, m, c);
+            let mut s2 = Self::enc_state(p, key, m, c.wrapping_add(1));
+            self.perm.permute2(&mut s1, &mut s2);
+            if let Some(x) = Self::codeword(&Self::digest32(&s1)) {
                 return Some((c, x));
             }
             if c == u32::MAX {
                 return None;
             }
-            if let Some(x) = Self::codeword(&d2) {
+            if let Some(x) = Self::codeword(&Self::digest32(&s2)) {
                 return Some((c + 1, x));
             }
             c = c.checked_add(2)?;
@@ -309,19 +379,19 @@ impl<P: Permutation> Ctx<P> {
         }
     }
 
-    /// WOTS+C signature of `msg`: the counter and one chain value per digit.
-    fn ots_sign(&mut self, seed: &Node, sk: &[u8; 32], key: Key, msg: &Node) -> Option<(u32, [Node; V])> {
-        let (counter, x) = self.find_counter(seed, key, msg)?;
+    /// WOTS+C signature of `m`: the counter and one chain value per digit.
+    fn ots_sign(&mut self, p: &Node, s: &[u8; SEED_LEN], key: Key, m: &Node) -> Option<(u32, [Node; V])> {
+        let (counter, x) = self.find_counter(p, key, m)?;
         let mut vals = [[0u8; N]; V];
-        self.chain_starts(seed, sk, key, &mut vals);
-        self.walk(seed, key, &mut vals, &[0; V], &x);
+        self.chain_starts(p, s, key, &mut vals);
+        self.walk(p, key, &mut vals, &[0; V], &x);
         Some((counter, vals))
     }
 
     // ------------------------------------------------------------ trees
 
-    /// All levels of a Merkle tree over `leaves`, with `hash(z, j, l, r)` at height `z`.
-    fn levels(&mut self, leaves: Vec<Node>, adrs_of: impl Fn(u32, u32) -> [u8; 32], seed: &Node) -> Vec<Vec<Node>> {
+    /// All levels of a Merkle tree over `leaves`, with `adrs_of(z, i)` for node `i` at height `z`.
+    fn levels(&mut self, leaves: Vec<Node>, adrs_of: impl Fn(u32, u32) -> [u8; ADRS_LEN], p: &Node) -> Vec<Vec<Node>> {
         let mut out = vec![leaves];
         while out.last().unwrap().len() > 1 {
             let z = out.len() as u32; // height of the nodes being made
@@ -331,7 +401,7 @@ impl<P: Permutation> Ctx<P> {
             while j < next.len() {
                 if j + 1 < next.len() {
                     let (a, b) = self.th2(
-                        seed,
+                        p,
                         &adrs_of(z, j as u32),
                         &[&below[2 * j], &below[2 * j + 1]],
                         &adrs_of(z, j as u32 + 1),
@@ -341,7 +411,7 @@ impl<P: Permutation> Ctx<P> {
                     next[j + 1] = b;
                     j += 2;
                 } else {
-                    next[j] = self.th(seed, &adrs_of(z, j as u32), &[&below[2 * j], &below[2 * j + 1]]);
+                    next[j] = self.th(p, &adrs_of(z, j as u32), &[&below[2 * j], &below[2 * j + 1]]);
                     j += 1;
                 }
             }
@@ -350,24 +420,29 @@ impl<P: Permutation> Ctx<P> {
         out
     }
 
-    /// Tree `tree` of a hypertree layer: all its levels (leaves are one-time keys).
+    /// Tree `tree` of a lower hypertree layer: all its levels (leaves are one-time keys).
     /// `None` when cancelled (see [`Permutation::cancelled`]).
-    fn hypertree_levels(&mut self, seed: &Node, sk: &[u8; 32], layer: Layer, tree: u64) -> Option<Vec<Vec<Node>>> {
-        let mut leaves = Vec::with_capacity(1 << layer.height());
-        for e in 0..1u32 << layer.height() {
+    fn lower_levels(&mut self, p: &Node, s: &[u8; SEED_LEN], layer: usize, tree: u64) -> Option<Vec<Vec<Node>>> {
+        self.hypertree_levels(p, s, layer, tree, 1 << LAYERS[layer])
+    }
+
+    /// The levels of the first `leaves` leaves of a hypertree tree.
+    fn hypertree_levels(&mut self, p: &Node, s: &[u8; SEED_LEN], layer: usize, tree: u64, leaves: u32) -> Option<Vec<Vec<Node>>> {
+        let mut nodes = Vec::with_capacity(leaves as usize);
+        for e in 0..leaves {
             if self.perm.cancelled() {
                 return None;
             }
-            leaves.push(self.ots_public_leaf(seed, sk, Key { layer, tree, leaf: e }));
+            nodes.push(self.ots_public_leaf(p, s, Key { layer, tree, leaf: e }));
         }
-        Some(self.levels(leaves, |z, j| adrs(layer as u32, tree, TREE, 0, z, j), seed))
+        Some(self.levels(nodes, |z, j| adrs(layer as u8, tree, TREE, 0, z, j), p))
     }
 
-    /// The root a path leads to from a leaf (`Merkle.climb`).
-    fn climb(&mut self, seed: &Node, mut node: Node, mut j: u32, path: &[Node], adrs_of: impl Fn(u32, u32) -> [u8; 32]) -> Node {
+    /// The root a path leads to from a leaf (`climb`).
+    fn climb(&mut self, p: &Node, mut node: Node, mut j: u32, path: &[Node], adrs_of: impl Fn(u32, u32) -> [u8; ADRS_LEN]) -> Node {
         for (lvl, sib) in path.iter().enumerate() {
             let (l, r) = if j.is_multiple_of(2) { (node, *sib) } else { (*sib, node) };
-            node = self.th(seed, &adrs_of(lvl as u32 + 1, j / 2), &[&l, &r]);
+            node = self.th(p, &adrs_of(lvl as u32 + 1, j / 2), &[&l, &r]);
             j /= 2;
         }
         node
@@ -375,77 +450,74 @@ impl<P: Permutation> Ctx<P> {
 
     // ------------------------------------------------------------ FORS
 
-    /// Tree `kappa` of FORS instance `idx`: (root, opening at leaf `s` = secret + path).
-    fn fors_tree(&mut self, seed: &Node, sk: &[u8; 32], idx: u32, kappa: u32, s: u32) -> (Node, Node, [Node; FORS_HEIGHT]) {
-        let k0 = Key::of_index(Layer::Bottom, idx);
-        let base = kappa << FORS_HEIGHT;
-        let mut secrets = vec![[0u8; N]; 1 << FORS_HEIGHT];
-        for l in (0..1u32 << FORS_HEIGHT).step_by(2) {
-            let (a, b) = self.th2(seed, &k0.adrs(FORS_PRF, 0, base + l), &[sk], &k0.adrs(FORS_PRF, 0, base + l + 1), &[sk]);
-            secrets[l as usize] = a;
-            secrets[l as usize + 1] = b;
-        }
+    /// Tree `c` of the FORS instance at `(tree, leaf)`: (root, secret `s`, path to leaf `s`).
+    fn fors_tree(&mut self, p: &Node, sk: &[u8; SEED_LEN], tree: u64, leaf: u32, c: u32, s: u32) -> Option<(Node, Node, [Node; FORS_HEIGHT])> {
+        let base = c << FORS_HEIGHT;
+        let mut raw = vec![0u8; (1 << FORS_HEIGHT) * N];
+        self.secrets(p, sk, &adrs(0, tree, FORS_PRF, leaf, 0, base), &mut raw);
+        let leaf_adrs = |j: u32| adrs(0, tree, FORS_TREE, leaf, 0, base + j);
         let mut leaves = vec![[0u8; N]; 1 << FORS_HEIGHT];
         for l in (0..1u32 << FORS_HEIGHT).step_by(2) {
-            let (a, b) = self.th2(
-                seed,
-                &k0.adrs(FORS_TREE, 0, base + l),
-                &[&secrets[l as usize]],
-                &k0.adrs(FORS_TREE, 0, base + l + 1),
-                &[&secrets[l as usize + 1]],
-            );
+            if l % 128 == 0 && self.perm.cancelled() {
+                raw.zeroize();
+                return None;
+            }
+            let x = |j: u32| -> Node { raw[j as usize * N..(j as usize + 1) * N].try_into().unwrap() };
+            let (xa, xb) = (x(l), x(l + 1));
+            let (a, b) = self.th2(p, &leaf_adrs(l), &[&xa], &leaf_adrs(l + 1), &[&xb]);
             leaves[l as usize] = a;
             leaves[l as usize + 1] = b;
         }
-        let secret = secrets[s as usize];
-        secrets.zeroize();
-        let lv = self.levels(leaves, |z, j| k0.adrs(FORS_TREE, z, (kappa << (FORS_HEIGHT as u32 - z)) + j), seed);
+        let secret: Node = raw[s as usize * N..(s as usize + 1) * N].try_into().unwrap();
+        raw.zeroize();
+        let lv = self.levels(leaves, |z, j| adrs(0, tree, FORS_TREE, leaf, z, (c << (FORS_HEIGHT as u32 - z)) + j), p);
         let mut path = [[0u8; N]; FORS_HEIGHT];
-        for (z, p) in path.iter_mut().enumerate() {
-            *p = lv[z][((s >> z) ^ 1) as usize];
+        for (z, x) in path.iter_mut().enumerate() {
+            *x = lv[z][((s >> z) ^ 1) as usize];
         }
-        (lv[FORS_HEIGHT][0], secret, path)
-    }
-
-    fn fors_pk(&mut self, seed: &Node, idx: u32, roots: &[Node; FORS_TREES]) -> Node {
-        let k0 = Key::of_index(Layer::Bottom, idx);
-        self.th_long(seed, &k0.adrs(FORS_ROOTS, 0, 0), roots)
+        Some((lv[FORS_HEIGHT][0], secret, path))
     }
 
     // ------------------------------------------------------------ the message digest
 
-    /// `H_msg`: 34 bytes from two Keccak-256 calls (MGF1).
-    fn h_msg(&mut self, r: &Node, seed: &Node, root: &Node, msg: &[u8; MSG_LEN]) -> [u8; 34] {
-        let mut d = [0u8; 64];
-        for i in 0..2u32 {
-            let h = self.keccak(&[r, seed, root, msg, &i.to_be_bytes()]);
-            d[32 * i as usize..32 * i as usize + 32].copy_from_slice(&h);
+    /// `H_msg`: `Keccak256(R | P | root | FRAME | m)` (one block), as the 28-bit hypertree index
+    /// and the 16 FORS indices.
+    fn digest_state(r: &Node, p: &Node, root: &Node, m: &[u8; MSG_LEN]) -> [u64; 25] {
+        let mut buf = [0u8; RATE];
+        let mut n = 0;
+        for part in [&r[..], &p[..], &root[..], &frame()[..], &m[..]] {
+            buf[n..n + part.len()].copy_from_slice(part);
+            n += part.len();
         }
-        let mut o = [0u8; 34];
-        o.copy_from_slice(&d[..34]);
-        o
+        single_block_state(&buf[..n])
+    }
+
+    fn h_msg(&mut self, r: &Node, p: &Node, root: &Node, m: &[u8; MSG_LEN]) -> (u32, [u32; FORS_TREES]) {
+        let mut s = Self::digest_state(r, p, root, m);
+        self.perm.permute(&mut s);
+        digest_fields(&Self::digest32(&s))
     }
 }
 
-/// The 24 FORS leaves and the bottom index of a digest.
-fn digest_fields(d: &[u8; 34]) -> ([u32; FORS_TREES], u32) {
-    let bit = |p: usize| ((d[p / 8] >> (7 - p % 8)) & 1) as u32;
-    let mut leaves = [0u32; FORS_TREES];
-    for (k, leaf) in leaves.iter_mut().enumerate() {
+/// The hypertree index (28 bits) and the 16 FORS indices of a digest.
+fn digest_fields(d: &[u8; 32]) -> (u32, [u32; FORS_TREES]) {
+    let mut indices = [0u32; FORS_TREES];
+    for (c, ix) in indices.iter_mut().enumerate() {
         for j in 0..FORS_HEIGHT {
-            *leaf = 2 * *leaf + bit(FORS_HEIGHT * k + j);
+            let bit = FORS_HEIGHT * c + j;
+            *ix = 2 * *ix + ((d[bit / 8] >> (7 - bit % 8)) & 1) as u32;
         }
     }
-    let tree = (u32::from_be_bytes([0, d[30], d[31], d[32]])) % (1 << (TOP_HEIGHT + LOWER_HEIGHT));
-    let leaf = d[33] as u32 % (1 << LOWER_HEIGHT);
-    (leaves, tree * (1 << LOWER_HEIGHT) + leaf)
+    let t = u32::from_be_bytes([0, d[20], d[21], d[22]]) % (1 << 23);
+    (t << 5 | (d[23] as u32 % 32), indices)
 }
 
 // ---------------------------------------------------------------- keys
 
-/// A public key: `PK.seed | PK.root`.
+/// A public key: `P | root`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PublicKey {
+    /// `P`, the public parameter.
     pub seed: Node,
     pub root: Node,
 }
@@ -457,19 +529,19 @@ impl PublicKey {
         b[N..].copy_from_slice(&self.root);
         b
     }
-    /// `PK.seed` as a contract word: the value in the high 16 bytes, the low 16 zero.
+    /// `P` as a contract word: the value in the high 18 bytes, the low 14 zero.
     pub fn seed_word(&self) -> [u8; 32] {
         let mut w = [0u8; 32];
         w[..N].copy_from_slice(&self.seed);
         w
     }
-    /// `PK.root` as a contract word.
+    /// `root` as a contract word.
     pub fn root_word(&self) -> [u8; 32] {
         let mut w = [0u8; 32];
         w[..N].copy_from_slice(&self.root);
         w
     }
-    /// From the two contract words (`None` unless both low halves are zero).
+    /// From the two contract words (`None` unless both low parts are zero).
     pub fn from_words(seed: &[u8; 32], root: &[u8; 32]) -> Option<Self> {
         (seed[N..].iter().chain(&root[N..]).all(|&b| b == 0))
             .then(|| PublicKey { seed: seed[..N].try_into().unwrap(), root: root[..N].try_into().unwrap() })
@@ -479,15 +551,27 @@ impl PublicKey {
     }
 }
 
-/// The key expansion: `PK.seed` (16 bytes) and `SK.prf` (32 bytes) from `SK.seed`.
-fn expand<P: Permutation>(ctx: &mut Ctx<P>, sk_seed: &[u8; SEED_LEN]) -> (Node, [u8; 32]) {
-    let d0 = ctx.keccak(&[SEED_TAG, sk_seed, &[0]]);
-    let sk_prf = ctx.keccak(&[SEED_TAG, sk_seed, &[1]]);
-    (d0[..N].try_into().unwrap(), sk_prf)
+/// The key expansion: `P` (18 bytes) and `SK.prf` (32 bytes) from `SK.seed`, one SHAKE256 call
+/// with the profile's `b` in the input, so every profile has its own key.
+fn expand<P: Permutation>(ctx: &mut Ctx<P>, s: &[u8; SEED_LEN]) -> (Node, [u8; 32]) {
+    let mut buf = [0u8; TAG.len() + 6 + 1 + ADRS_LEN + SEED_LEN];
+    buf[..TAG.len()].copy_from_slice(TAG);
+    buf[TAG.len() + 6] = PRUNE as u8;
+    buf[TAG.len() + 7..TAG.len() + 7 + ADRS_LEN].copy_from_slice(&adrs(0, 0, KEYS, 0, 0, 0));
+    buf[TAG.len() + 7 + ADRS_LEN..].copy_from_slice(s);
+    let mut st = shake_block_state(&buf);
+    buf.zeroize();
+    ctx.perm.permute(&mut st);
+    let mut o = [0u8; N + 32];
+    squeeze(&mut ctx.perm, &mut st, &mut o);
+    st.zeroize();
+    let (p, prf) = (o[..N].try_into().unwrap(), o[N..].try_into().unwrap());
+    o.zeroize();
+    (p, prf)
 }
 
-/// `PK.seed` of the key made from `sk_seed`: two hashes, no tree. With a stored `PK.root` it
-/// gives the public key back without a key generation.
+/// `P` of the key made from `sk_seed`: one permutation, no tree. With a stored `root` it gives
+/// the public key back without a key generation.
 pub fn pk_seed<P: Permutation>(ctx: &mut Ctx<P>, sk_seed: &[u8; SEED_LEN]) -> Node {
     expand(ctx, sk_seed).0
 }
@@ -499,93 +583,142 @@ pub struct SigningKey {
     sk_prf: [u8; 32],
     #[zeroize(skip)]
     pk: PublicKey,
-    /// Every level of the top tree, leaves first (public values).
+    /// Every level of the kept part of the top tree, leaves first (public values).
     #[zeroize(skip)]
-    top: Vec<Vec<Node>>,
+    kept: Vec<Vec<Node>>,
+    /// The surrogates above it (public values: they go in every signature).
+    #[zeroize(skip)]
+    surrogates: Vec<Node>,
 }
 
 impl SigningKey {
-    /// Key generation from the 32-byte `SK.seed`: builds the top tree (~271k permutations).
+    /// Key generation from the 32-byte `SK.seed`: builds the kept top tree (~565k permutations).
     pub fn new<P: Permutation>(ctx: &mut Ctx<P>, sk_seed: &[u8; SEED_LEN]) -> Self {
         Self::try_new(ctx, sk_seed).expect("key generation cancelled")
     }
 
     /// [`new`](Self::new), or `None` if the backend cancels the work midway.
     pub fn try_new<P: Permutation>(ctx: &mut Ctx<P>, sk_seed: &[u8; SEED_LEN]) -> Option<Self> {
-        let (seed, sk_prf) = expand(ctx, sk_seed);
-        let top = ctx.hypertree_levels(&seed, sk_seed, Layer::Top, 0)?;
-        let root = top[TOP_HEIGHT][0];
-        Some(SigningKey { sk_seed: *sk_seed, sk_prf, pk: PublicKey { seed, root }, top })
+        let (p, sk_prf) = expand(ctx, sk_seed);
+        let kept = ctx.hypertree_levels(&p, sk_seed, 2, 0, 1 << PRUNE)?;
+        // surrogates: 18 - b secrets from one SHAKE256 call
+        let mut raw = [0u8; (LAYERS[2] - PRUNE) * N];
+        ctx.secrets(&p, sk_seed, &adrs(2, 0, SURROGATE, 0, 0, 0), &mut raw);
+        let surrogates: Vec<Node> = raw.chunks(N).map(|c| c.try_into().unwrap()).collect();
+        let mut root = kept[PRUNE][0];
+        for (j, sur) in surrogates.iter().enumerate() {
+            root = ctx.th(&p, &adrs(2, 0, TREE, 0, (PRUNE + j + 1) as u32, 0), &[&root, sur]);
+        }
+        Some(SigningKey { sk_seed: *sk_seed, sk_prf, pk: PublicKey { seed: p, root }, kept, surrogates })
     }
 
     pub fn public_key(&self) -> PublicKey {
         self.pk
     }
 
-    /// Sign a 32-byte message (deterministic). `None` only if a one-time key finds no codeword
-    /// in `2^32` counters (probability below `3 exp(-2^18)`).
+    /// Sign a 36-byte message (deterministic). `None` only if a search runs out of attempts
+    /// (probability far below 2^-100).
     pub fn sign<P: Permutation>(&self, ctx: &mut Ctx<P>, msg: &[u8; MSG_LEN]) -> Option<Box<[u8; SIG_LEN]>> {
         let mut sig = Box::new([0u8; SIG_LEN]);
         self.sign_into(ctx, msg, &mut sig).then_some(sig)
     }
 
-    /// [`sign`](Self::sign) into a caller buffer; `false` (buffer zeroed) when no codeword is
-    /// found or the backend cancels the work.
-    pub fn sign_into<P: Permutation>(&self, ctx: &mut Ctx<P>, msg: &[u8; MSG_LEN], sig: &mut [u8; SIG_LEN]) -> bool {
-        let seed = self.pk.seed;
-        let sk = &self.sk_seed;
-        // the randomizer: PRF_msg(SK.prf, opt_rand = PK.seed, 0x00 | 11 | "leanSPHINCS" | M)
-        let r: Node = ctx.keccak(&[&self.sk_prf, &seed, &[0, SEED_TAG.len() as u8], SEED_TAG, msg])[..N].try_into().unwrap();
-        let d = ctx.h_msg(&r, &seed, &self.pk.root, msg);
-        let (leaves, idx) = digest_fields(&d);
+    /// The first randomizer from `R0` on whose hypertree index lands in the kept leaves, two
+    /// trials per pass.
+    fn randomizer<P: Permutation>(&self, ctx: &mut Ctx<P>, m: &[u8; MSG_LEN]) -> Option<(Node, u32, [u32; FORS_TREES])> {
+        let (p, root) = (self.pk.seed, self.pk.root);
+        let o = ctx.keccak(&[&self.sk_prf, &p, &frame(), m]);
+        let mut r: Node = o[..N].try_into().unwrap();
+        let bump = |r: &mut Node| {
+            for b in r.iter_mut().rev() {
+                *b = b.wrapping_add(1);
+                if *b != 0 {
+                    break;
+                }
+            }
+        };
+        let kept = |d: &[u8; 32]| -> Option<(u32, [u32; FORS_TREES])> {
+            let (index, indices) = digest_fields(d);
+            (position(index, 2).1 < (1 << PRUNE)).then_some((index, indices))
+        };
+        for pass in 0..(1u32 << 31) {
+            let r2 = {
+                let mut x = r;
+                bump(&mut x);
+                x
+            };
+            let mut s1 = Ctx::<P>::digest_state(&r, &p, &root, m);
+            let mut s2 = Ctx::<P>::digest_state(&r2, &p, &root, m);
+            ctx.perm.permute2(&mut s1, &mut s2);
+            if let Some((index, indices)) = kept(&Ctx::<P>::digest32(&s1)) {
+                return Some((r, index, indices));
+            }
+            if let Some((index, indices)) = kept(&Ctx::<P>::digest32(&s2)) {
+                return Some((r2, index, indices));
+            }
+            r = r2;
+            bump(&mut r);
+            if pass % 1024 == 1023 && ctx.perm.cancelled() {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// [`sign`](Self::sign) into a caller buffer; `false` (buffer zeroed) when a search fails
+    /// or the backend cancels the work.
+    pub fn sign_into<P: Permutation>(&self, ctx: &mut Ctx<P>, m: &[u8; MSG_LEN], sig: &mut [u8; SIG_LEN]) -> bool {
+        let ok = self.sign_inner(ctx, m, sig).is_some();
+        if !ok {
+            sig.fill(0);
+        }
+        ok
+    }
+
+    fn sign_inner<P: Permutation>(&self, ctx: &mut Ctx<P>, m: &[u8; MSG_LEN], sig: &mut [u8; SIG_LEN]) -> Option<()> {
+        let (p, sk) = (self.pk.seed, &self.sk_seed);
+        let (r, index, indices) = self.randomizer(ctx, m)?;
         sig[..N].copy_from_slice(&r);
         // FORS: one opening per tree
+        let (tree, leaf) = position(index, 0);
         let mut roots = [[0u8; N]; FORS_TREES];
         let mut off = N;
-        for k in 0..FORS_TREES {
-            if ctx.perm.cancelled() {
-                sig.fill(0);
-                return false;
-            }
-            let (root, secret, path) = ctx.fors_tree(&seed, sk, idx, k as u32, leaves[k]);
-            roots[k] = root;
+        for (c, root) in roots.iter_mut().enumerate() {
+            let (rt, secret, path) = ctx.fors_tree(&p, sk, tree, leaf, c as u32, indices[c])?;
+            *root = rt;
             sig[off..off + N].copy_from_slice(&secret);
-            for (z, p) in path.iter().enumerate() {
-                sig[off + N + z * N..off + 2 * N + z * N].copy_from_slice(p);
+            for (z, x) in path.iter().enumerate() {
+                sig[off + N + z * N..off + 2 * N + z * N].copy_from_slice(x);
             }
-            off += N + FORS_HEIGHT * N;
+            off += (FORS_HEIGHT + 1) * N;
         }
-        let mut msg_l = ctx.fors_pk(&seed, idx, &roots);
+        let mut msg_l = ctx.th_long(&p, &adrs(0, tree, FORS_ROOTS, leaf, 0, 0), &roots);
         // the layers, bottom up: each key signs what the layer below gives
-        for layer in [Layer::Bottom, Layer::Middle, Layer::Top] {
-            let key = Key::of_index(layer, idx);
-            let Some((counter, chain)) = ctx.ots_sign(&seed, sk, key, &msg_l) else {
-                sig.fill(0);
-                return false;
-            };
+        for layer in 0..3 {
+            let key = Key::at(index, layer);
+            let (counter, chain) = ctx.ots_sign(&p, sk, key, &msg_l)?;
             sig[off..off + 4].copy_from_slice(&counter.to_be_bytes());
             off += 4;
             for c in chain.iter() {
                 sig[off..off + N].copy_from_slice(c);
                 off += N;
             }
-            let (path, root): (Vec<Node>, Node) = if layer == Layer::Top {
-                ((0..TOP_HEIGHT).map(|z| self.top[z][((key.leaf >> z) ^ 1) as usize]).collect(), self.pk.root)
+            let (path, root): (Vec<Node>, Node) = if layer == 2 {
+                let mut path: Vec<Node> = (0..PRUNE).map(|z| self.kept[z][((key.leaf >> z) ^ 1) as usize]).collect();
+                path.extend_from_slice(&self.surrogates);
+                (path, self.pk.root)
             } else {
-                let Some(lv) = ctx.hypertree_levels(&seed, sk, layer, key.tree) else {
-                    sig.fill(0);
-                    return false;
-                };
-                ((0..layer.height()).map(|z| lv[z][((key.leaf >> z) ^ 1) as usize]).collect(), lv[layer.height()][0])
+                let lv = ctx.lower_levels(&p, sk, layer, key.tree)?;
+                ((0..LAYERS[layer]).map(|z| lv[z][((key.leaf >> z) ^ 1) as usize]).collect(), lv[LAYERS[layer]][0])
             };
-            for p in &path {
-                sig[off..off + N].copy_from_slice(p);
+            for x in &path {
+                sig[off..off + N].copy_from_slice(x);
                 off += N;
             }
             msg_l = root;
         }
         debug_assert_eq!(off, SIG_LEN);
-        true
+        Some(())
     }
 }
 
@@ -596,45 +729,45 @@ pub fn key_gen<P: Permutation>(ctx: &mut Ctx<P>, sk_seed: &[u8; SEED_LEN]) -> Pu
 
 // ---------------------------------------------------------------- verification
 
-/// `Ver(PK, M, sigma)`: a constant 515 permutations for a well-formed signature.
+/// `Ver(PK, M, sigma)`: a constant 829 permutations for a well-formed signature.
 pub fn verify<P: Permutation>(ctx: &mut Ctx<P>, pk: &PublicKey, msg: &[u8; MSG_LEN], sig: &[u8]) -> bool {
     if sig.len() != SIG_LEN {
         return false;
     }
-    let seed = pk.seed;
+    let p = pk.seed;
     let node = |o: usize| -> Node { sig[o..o + N].try_into().unwrap() };
     let r = node(0);
-    let d = ctx.h_msg(&r, &seed, &pk.root, msg);
-    let (leaves, idx) = digest_fields(&d);
-    let k0 = Key::of_index(Layer::Bottom, idx);
+    let (index, indices) = ctx.h_msg(&r, &p, &pk.root, msg);
+    let (tree, leaf) = position(index, 0);
     let mut roots = [[0u8; N]; FORS_TREES];
     let mut off = N;
-    for (k, root) in roots.iter_mut().enumerate() {
-        let s = leaves[k];
-        let base = (k as u32) << FORS_HEIGHT;
-        let leaf = ctx.th(&seed, &k0.adrs(FORS_TREE, 0, base + s), &[&node(off)]);
+    for (c, root) in roots.iter_mut().enumerate() {
+        let s = indices[c];
+        let base = (c as u32) << FORS_HEIGHT;
+        let lf = ctx.th(&p, &adrs(0, tree, FORS_TREE, leaf, 0, base + s), &[&node(off)]);
         let path: Vec<Node> = (0..FORS_HEIGHT).map(|z| node(off + N + z * N)).collect();
-        *root = ctx.climb(&seed, leaf, s, &path, |z, j| k0.adrs(FORS_TREE, z, ((k as u32) << (FORS_HEIGHT as u32 - z)) + j));
-        off += N + FORS_HEIGHT * N;
+        *root = ctx.climb(&p, lf, s, &path, |z, j| adrs(0, tree, FORS_TREE, leaf, z, ((c as u32) << (FORS_HEIGHT as u32 - z)) + j));
+        off += (FORS_HEIGHT + 1) * N;
     }
-    let mut msg_l = ctx.fors_pk(&seed, idx, &roots);
-    for layer in [Layer::Bottom, Layer::Middle, Layer::Top] {
-        let key = Key::of_index(layer, idx);
+    let mut msg_l = ctx.th_long(&p, &adrs(0, tree, FORS_ROOTS, leaf, 0, 0), &roots);
+    for (layer, &height) in LAYERS.iter().enumerate() {
+        let key = Key::at(index, layer);
         let counter = u32::from_be_bytes(sig[off..off + 4].try_into().unwrap());
         off += 4;
-        let enc = ctx.th(&seed, &key.adrs(WOTS_ENC, 0, 0), &[&msg_l, &counter.to_be_bytes()]);
-        let Some(x) = Ctx::<P>::codeword(&enc) else { return false };
+        let mut st = Ctx::<P>::enc_state(&p, key, &msg_l, counter);
+        ctx.perm.permute(&mut st);
+        let Some(x) = Ctx::<P>::codeword(&Ctx::<P>::digest32(&st)) else { return false };
         let mut vals = [[0u8; N]; V];
         for (i, v) in vals.iter_mut().enumerate() {
             *v = node(off + i * N);
         }
         off += V * N;
-        ctx.walk(&seed, key, &mut vals, &x, &[(CHAIN_LEN - 1) as u8; V]);
-        let leaf = ctx.ots_leaf_from_ends(&seed, key, &vals);
-        let path: Vec<Node> = (0..layer.height()).map(|z| node(off + z * N)).collect();
-        off += layer.height() * N;
-        let tree = key.tree;
-        msg_l = ctx.climb(&seed, leaf, key.leaf, &path, |z, j| adrs(layer as u32, tree, TREE, 0, z, j));
+        ctx.walk(&p, key, &mut vals, &x, &[(W - 1) as u8; V]);
+        let lf = ctx.ots_leaf_from_ends(&p, key, &vals);
+        let path: Vec<Node> = (0..height).map(|z| node(off + z * N)).collect();
+        off += height * N;
+        let t = key.tree;
+        msg_l = ctx.climb(&p, lf, key.leaf, &path, |z, j| adrs(layer as u8, t, TREE, 0, z, j));
     }
     msg_l == pk.root
 }

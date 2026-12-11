@@ -17,9 +17,12 @@ goals, architecture and milestones; tick milestone boxes there as work lands.
 - `make help` lists the one-line commands (Makefile at the root); prefer them in docs.
 - Chip RTL: github.com/baochip/baochip-1x (`rtl/modules/crypto_hash/rtl/hashcore_sha3.sv`,
   `rtl/modules/crypto_top/rtl/combohasha.sv`).
-- leanSPHINCS specification: github.com/ethereum/EthLib (`EthLib/Cryptography/Sphincs/`, Lean 4,
-  CC0), pinned at commit b35d9e0. Its test vectors (with leanVM's known answer) are copied into
-  `crates/lean-sphincs/tests/vectors/` (see `NOTICE.md` there).
+- leanSPHINCS specification: github.com/ethereum/lean-sphincs (`formal/Scheme/Spec.lean` is the
+  normative file; also `evm/src/LeanSphincs.sol`, the generated verifier we deploy), pinned at
+  commit f3b25a4 (Spec.lean identical at 164608f, which the reference Rust crate leansphincs-rs
+  pins). Its known answer (`formal/Tests/Spec.lean`) is in `crates/lean-sphincs/tests/vectors/`
+  (see `NOTICE.md` there). The older parameter set (n = 16, 7,740 B signatures, EthLib commit
+  b35d9e0) is gone: EthLib dropped leanSPHINCS on 2026-12-04.
 - The wallet's earlier scheme, SPHINCS- C12 (`crates/c12`, lfglabs-dev/SPHINCS-, no licence
   file: never copy its code), is no longer used for signing; `quazar-c12`'s `hash` module (the
   `Permutation` trait, the keccak256 sponge) is still the hashing layer every crate builds on.
@@ -46,27 +49,37 @@ Devnet: `make devnet` (runs `devnet/devnet.sh up` with `--mempool.max-verify-gas
 addresses to `companion/packages/core/src/devnet.json`). Chain ID 3151908, endpoints via
 `make devnet-info`, funded accounts in `devnet/funded.json`. `make devnet` restarts = wipes it.
 
-## leanSPHINCS facts (do not change without the EthLib vectors and the verifier agreeing)
+## leanSPHINCS facts (do not change without the spec's known answer and the verifier agreeing)
 
-- SLH-DSA (FIPS 205) on keccak256 truncated to n = 16 bytes. FORS k = 24 trees of height a = 10.
-  WOTS+C: v = 64 chains of 4 positions (w = 2), digit sum T = 128, a 4-byte counter instead of
-  a checksum (the least counter whose encoding is a codeword). Hypertree layers 8 / 8 / 10
-  (bottom to top), h = 26, 2^30 signatures per key (enforced by the caller).
-- PK 32 B = PK.seed 16 | PK.root 16. Signature 7,740 B = R 16 | 24 × (secret 16 | path 10×16) |
-  bottom, middle (counter 4 | 64×16 | 8×16) | top (counter 4 | 64×16 | 10×16).
-- Hash inputs are packed (16-byte values, no padding to words):
-  `Th(seed, ADRS, M) = keccak(seed16 | ADRS32 | M)[..16]`; `PRF = Th(seed, ADRS, SK.seed32)`.
-  ADRS 32 B: layer4 | tree12 (4 zero + u64) | type4 | kp4 | w2 4 | w3 4 (big-endian).
-- `PK.seed = keccak("leanSPHINCS" | SK.seed | 0x00)[..16]`, `SK.prf = keccak(... | 0x01)`.
-  Signing is deterministic (opt_rand = PK.seed).
-- On chain: `LeanSphincsVerifier.verify(bytes32 pkSeed, bytes32 pkRoot, bytes32 message, bytes sig)`;
-  pk words carry the value in the high 16 bytes (low half must be zero).
-- Costs: key generation 271,361 permutations (the top tree: `SigningKey` keeps all its levels,
-  ~33 KiB); one signing pass 225k–268k permutations (FORS ~74k, two 256-leaf trees ~68k each,
-  counter searches); the device signs once (the double-sign / compare defence against the
-  grafting-trees fault attack was removed to halve the time) and verifies the result on the
-  engine and again on the CPU. Verify: a constant 515 permutations / 491 keccak256 calls; the
-  verifier alone ~130k gas, a full QuazarAccount VERIFY frame 136.7k (devnet receipt).
+- SLH-DSA (FIPS 205) on keccak256 and SHAKE256, hash values n = 18 bytes. FORS k = 16 trees of
+  height a = 10. WOTS+C: v = 36 chains of 16 positions (w = 16), digit sum T = 340, a 4-byte
+  counter instead of a checksum (the least counter whose encoding is a codeword). Hypertree
+  layers 5 / 5 / 18 (bottom to top), h = 28; the signer prunes the top tree to its first 2^10
+  leaves (standard profile, b = 10: 340,000 signatures per key, enforced by the caller; b changes
+  the public key). Messages are 36 bytes.
+- PK 36 B = P 18 | root 18. Signature 5,646 B = R 18 | 16 × (secret 18 | path 10×18) | layer 0,
+  layer 1 (counter 4 | 36×18 | 5×18) | layer 2 (counter 4 | 36×18 | 10 tree siblings + 8
+  surrogates, 18×18).
+- Hashes are packed: `Th(P, ADRS, x) = keccak256(P18 | ADRS22 | x)[..18]`; secrets (WOTS chain
+  starts, FORS leaves, surrogates) are one SHAKE256 call each, `SHAKE256(P | ADRS | SK.seed)`.
+  ADRS 22 B (compressed): layer1 | tree8 | type1 | kp4 | w2 4 | w3 4 (big-endian); types 0-6 are
+  FIPS 205's, 7 ENCODING, 8 SURROGATE, 9 KEYS. H_msg = keccak256(R | P | root | FRAME | m) with
+  FRAME = 0x00 0x28 "leanSPHINCS:n18:h5.5.18:k16a10w16v36T340" (one block; the digest also picks the
+  hypertree leaf and the 16 FORS indices, and the signer's randomizer search retries R until the leaf
+  is among the kept ones, ~256 tries).
+- Key: `o = SHAKE256("leanSPHINCS" | 0^6 | b | ADRS(KEYS) | SK.seed, 50)`, P = o[..18],
+  SK.prf = o[18..]; signing is deterministic.
+- Our messages are 32-byte digests: the 36-byte message is the digest then four zero bytes
+  (`quazar_lean_sphincs::message_of`; in the account `m1 = 0`).
+- On chain: `LeanSphincsVerifier.verify(bytes32 P, bytes32 root, bytes32 m0, bytes32 m1, bytes sig)`
+  (selector 0xf2fd7e98; the contract is upstream's generated one, renamed); key words carry the
+  18 bytes in the high bytes (low 14 must be zero). The account stores them in slots 0 and 1.
+- Costs (permutations, all through `hash::Permutation`, so the combohash engine does the work):
+  key generation ~565,000 (the top tree: `SigningKey` keeps all its levels, ~37 KiB); one signing
+  pass ~77,000 (FORS ~35k, two 32-leaf trees ~17.7k each, ~5k counter searches, ~256 randomizer
+  tries); the device signs once (no double-sign defence against the grafting-trees fault attack)
+  and verifies the result on the engine and again on the CPU. Verify: a constant 829 permutations
+  / 812 keccak256 calls; the verifier alone ~82k gas.
 - Key derivation (quazar-signer): `root = HMAC-SHA512("quazar/leansphincs/v1", bip39_seed)`,
   `SK.seed = HMAC-SHA512(root, "sk_seed" | account_be32 | generation_be32)[..32]`
   (pinned in `crates/signer/tests/derivation-pin.txt`).
@@ -109,7 +122,7 @@ addresses to `companion/packages/core/src/devnet.json`). Chain ID 3151908, endpo
   (developer/paranoid/PQ-boot/alarms) read at boot by `security.rs`, CMD_GET_SECURITY 0x09, shown
   on the idle screen and in the companion; every signature re-verified with SoftKeccak on the CPU
   (`Policy::cpu_check`). Boot1 tools: `make audit` (read-only), `make harden WHAT=...`
-  (IRREVERSIBLE, never run it unasked). Signing is stateless (leanSPHINCS, 2^30 per key): no
+  (IRREVERSIBLE, never run it unasked). Signing is stateless (leanSPHINCS, 340,000 per key, not counted): no
   signature counters, no budget, no GET_STATUS (0x04 is free; the old C12 firmware's per-key
   counters 200..231 are left untouched, the PIN counter stays at 232). Rotation: account
   contract `rotateKey` to the next generation, only to this device's own next key
@@ -129,14 +142,14 @@ addresses to `companion/packages/core/src/devnet.json`). Chain ID 3151908, endpo
   being built: the wallet re-sends in the next block. The pay frame requires
   `extcodehash(sender) == extcodehash(address())`: only a real QuazarAccount answers
   `sponsoredBy` (a security review found any contract could otherwise make an account pay).
-- Device signing rules (security review, 2026-11-13): one call per tx (batches refused);
+- Device signing rules (security review, 2026-11-13; batches added 2026-12-11): up to 8 calls per tx, one VERIFY frame, each call on its own review page (REJECT / NEXT) before the one approval + PIN, calls decoded in `calls.rs::page`; a long UTF-8 personal_sign message (a Sign-In with Ethereum text) is read in pages of 7 lines (up to 10 pages) instead of BLIND; 
   rotateKey only as the exact checked single call (contract also requires calldatasize 68,
   recordSponsor 36); SIGN_TEST signs a domain-separated digest, never valid on chain; calls
   decoded in `calls.rs`, anything undecodable shown with an amber BLIND heading.
 - usb-bao1x drops HID reports written before the host read the previous one (5 ms poll):
   replies are paced at 8 ms/report.
 - Keccak backends measured: CPU 70 us, combohash engine 81 us, BIO core 492 us per permutation;
-  hardened signature 6.1 s (CPU), 4.16 s (engine + CPU pairs), 38 s (BIO). Engine layout: no
+  signing times of the earlier (7,740 B) scheme: 6.1 s (CPU), 4.16 s (engine + CPU pairs), 38 s (BIO) per hardened signature; the current scheme is re-measured in README.md. Engine layout: no
   OPT3 swap, lane high half first.
 - BIO custom I/O (`bioio.rs`, `bioproto.rs`): display engine (FIFO2 in, BIO pins 16-19 = PC0-3,
   opcodes cmd/data/run/pal/sync), button engine (FIFO3 out, BIO 14/13 = PB1/PB2, 1 kHz,

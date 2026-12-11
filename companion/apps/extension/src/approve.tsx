@@ -1,7 +1,7 @@
 // Approval window for a dApp request: the user confirms here, then on the Dabao screen.
 import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { ApprovalView, deviceStore, recordActivity, selectedAddress, short, walletFor, type DappRequest } from "@quazar/ui";
+import { ApprovalView, deviceStore, recordActivity, selectedAddress, sendCallsOf, short, walletFor, type DappRequest } from "@quazar/ui";
 import type { Address, Hex } from "viem";
 import { broadcast, chromeStore, connectedSites, setConnectedSites } from "./store";
 
@@ -42,6 +42,20 @@ function App() {
         );
         await recordActivity(await deviceStore(chromeStore), tx, `dApp tx to ${short(t.to, 4)}`, req.origin);
         await resolve(tx.hash);
+        break;
+      }
+      case "wallet_sendCalls": {
+        const calls = sendCallsOf(req);
+        if (calls.length === 0) throw new Error("no calls to send");
+        if (calls.some((c) => !c.to)) throw new Error("contract deployment from a dApp is not supported yet");
+        const tx = await wallet.send(calls, progress);
+        await recordActivity(
+          await deviceStore(chromeStore),
+          tx,
+          calls.length === 1 ? `dApp tx to ${short(calls[0].to, 4)}` : `dApp batch of ${calls.length} calls`,
+          req.origin,
+        );
+        await resolve({ id: tx.hash });
         break;
       }
       case "personal_sign": {

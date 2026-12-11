@@ -331,6 +331,11 @@ pub fn text_fits(s: &str) -> bool {
     wrap(s, 30).len() <= 5
 }
 
+/// The lines a text takes on a review page (30 columns).
+pub fn wrap_lines(s: &str) -> Vec<String> {
+    wrap(s, 30)
+}
+
 /// Wrap `s` to lines of at most `cols` characters, breaking at spaces where possible.
 fn wrap(s: &str, cols: usize) -> Vec<String> {
     let mut out = Vec::new();

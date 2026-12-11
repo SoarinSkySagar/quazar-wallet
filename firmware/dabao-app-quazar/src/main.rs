@@ -202,13 +202,20 @@ struct App {
     asset: Option<(u32, screen::AssetView)>,
 }
 
-/// Keccak-f[1600] permutations of one signing pass (225k..268k, depending on the WOTS+C
-/// counter searches), for the signing screen's bar.
-const SIGN_PERMS: u32 = 245_000;
+/// Keccak-f[1600] permutations of one signing pass (~77k: the FORS trees, two lower hypertree
+/// trees, and the randomizer and WOTS+C counter searches), for the signing screen's bar.
+const SIGN_PERMS: u32 = 77_000;
+
+/// Calls in one signed transaction (each is shown on its own page before the approval).
+const MAX_BATCH: usize = 8;
+
+/// A long text message is read in pages of this many lines, up to this many pages.
+const MESSAGE_PAGE_LINES: usize = 7;
+const MESSAGE_PAGES: usize = 10;
 
 impl App {
     /// The public key of `path`, building its key first if needed (a key generation: the
-    /// 1,024-leaf top tree, ~271k permutations on the CPU), with a working screen meanwhile.
+    /// 1,024-leaf top tree, ~565k permutations), with a working screen meanwhile.
     fn key(&mut self, path: KeyPath) -> quazar_signer::PublicKey {
         if let Some(pk) = self.signer.known_public_key(path) {
             return pk;
@@ -291,6 +298,19 @@ impl App {
         screen: screen::Approval,
         what: SignWhat,
     ) -> Result<(quazar_signer::Signed, u32), Vec<u8>> {
+        self.approve_pages_and_sign(path, engine, Vec::new(), screen, what)
+    }
+
+    /// Like `approve_and_sign`, with one review page per call first (a batch): each page needs a
+    /// press on NEXT, a press on REJECT on any of them rejects everything; then the usual approval.
+    fn approve_pages_and_sign(
+        &mut self,
+        path: KeyPath,
+        engine: u8,
+        pages: Vec<(String, Vec<(Option<Tone>, String)>)>,
+        screen: screen::Approval,
+        what: SignWhat,
+    ) -> Result<(quazar_signer::Signed, u32), Vec<u8>> {
         // use the requested Keccak hardware when present, otherwise the CPU (e.g. emulator)
         let engine = if self.check_engine(engine).is_ok() { engine } else { 0 };
         // the signing PIN: refused up front without one, or when locked
@@ -312,12 +332,31 @@ impl App {
         let how = ["the CPU", "the Keccak engine", "Keccak engine + CPU", "a BIO core", "BIO core + CPU"][engine.min(4) as usize];
         let start = PERMS.load(Ordering::Relaxed);
         let expect = if self.signer.is_ready(path) { 0 } else { quazar_lean_sphincs::KEYGEN_PERMUTATIONS }
-            + 2 * SIGN_PERMS
+            + SIGN_PERMS
             + quazar_lean_sphincs::VERIFY_PERMUTATIONS;
         let (signer, sig, store) = (&mut self.signer, &mut self.sig, &mut self.store);
         let (decision, pin, r, ms) = std::thread::scope(|sc| {
             let person = sc.spawn(move || {
-                let decision = ui::ui().ask(screen::Screen::Approval(screen), ui::APPROVAL_TIMEOUT);
+                let mut early = None;
+                for (heading, lines) in pages {
+                    match flows::review_page(&mut flows::DeviceIo, &heading, lines) {
+                        Some(true) => {}
+                        Some(false) => {
+                            ui::ui().show_result(Tone::Bad, "REJECTED", vec!["Nothing was signed".into()]);
+                            early = Some(ui::Decision::Reject);
+                            break;
+                        }
+                        None => {
+                            ui::ui().show_result(Tone::Warn, "TIMED OUT", vec!["Nothing was signed".into()]);
+                            early = Some(ui::Decision::Timeout);
+                            break;
+                        }
+                    }
+                }
+                let decision = match early {
+                    Some(d) => d,
+                    None => ui::ui().ask(screen::Screen::Approval(screen), ui::APPROVAL_TIMEOUT),
+                };
                 let pin = (decision == ui::Decision::Approve)
                     .then(|| flows::check_pin(&mut flows::DeviceIo, store, "Your PIN, to sign"));
                 if pin == Some(flows::PinOk::Right) {
@@ -474,7 +513,7 @@ impl App {
         };
         // our signature entry: ARBITRARY (0) with the C12 length elided
         if !tx.signatures.iter().any(|&(scheme, len)| scheme == 0 && len == SIG_LEN as u64) {
-            return protocol::error(Status::BadRequest, "no ARBITRARY signature slot of 7,740 bytes for the leanSPHINCS signature");
+            return protocol::error(Status::BadRequest, "no ARBITRARY signature slot of 5,646 bytes for the leanSPHINCS signature");
         }
         let hash = quazar_c12::hash::keccak256(&mut SoftKeccak, preimage);
         let calls: Vec<&frametx::Frame> =
@@ -485,10 +524,11 @@ impl App {
         if keypolicy::approves_sponsorship(&calls) {
             return protocol::error(Status::BadRequest, "sponsorship approvals are signed with SIGN_SPONSOR only");
         }
-        // one call per transaction: the screen shows every detail of that call
-        if calls.len() > 1 {
-            return protocol::error(Status::BadRequest, "batches of calls are not supported: the device can only show one call per transaction");
+        // a batch: every call gets its own review page, up to MAX_BATCH calls
+        if calls.len() > MAX_BATCH {
+            return protocol::error(Status::BadRequest, &format!("at most {MAX_BATCH} calls in one transaction"));
         }
+        let batch = calls.len() > 1;
         // key rotation: only to this account's own next key on this device, and only in the
         // exact form checked here (anything else that calls rotateKey is refused)
         let rotation = keypolicy::rotation_target(&tx, &calls);
@@ -507,6 +547,11 @@ impl App {
         let mut rows = Vec::new();
         let mut big_value = true;
         let (tag, heading) = match first {
+            Some(_) if batch => {
+                rows.push(Row::Kv("Calls", calls.len().to_string()));
+                big_value = total > 0;
+                ("BATCH", "Approve all calls")
+            }
             Some(f) if f.target.is_some() && f.data_len == 0 => {
                 rows.push(Row::Addr("To", f.target.unwrap()));
                 ("SEND", "Send")
@@ -554,7 +599,20 @@ impl App {
         } else {
             screen
         };
-        match self.approve_and_sign(path, engine, screen, SignWhat::Tx(FrameTxSigHash::from_host_unverified(hash))) {
+        let pages: Vec<(String, Vec<(Option<Tone>, String)>)> =
+            if batch && rotation.is_none() {
+                calls
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| {
+                        let (h, lines) = calls::page(f, &hints);
+                        (format!("Call {} of {}: {h}", i + 1, calls.len()), lines)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        match self.approve_pages_and_sign(path, engine, pages, screen, SignWhat::Tx(FrameTxSigHash::from_host_unverified(hash))) {
             Ok((s, ms)) => {
                 let mut out = Vec::with_capacity(40 + SIG_LEN);
                                 out.extend_from_slice(&s.verify_hashes.to_be_bytes());
@@ -595,7 +653,7 @@ impl App {
             return protocol::error(Status::BadRequest, "the sponsored tx has no pay frame for this account");
         }
         if !a.signatures.iter().any(|&(scheme, len)| scheme == 0 && len == SIG_LEN as u64) {
-            return protocol::error(Status::BadRequest, "no ARBITRARY signature slot of 7,740 bytes for the leanSPHINCS signature");
+            return protocol::error(Status::BadRequest, "no ARBITRARY signature slot of 5,646 bytes for the leanSPHINCS signature");
         }
         let a_hash = quazar_c12::hash::keccak256(&mut SoftKeccak, approval);
         let calls: Vec<&frametx::Frame> = s.frames.iter().filter(|f| f.mode != frametx::MODE_VERIFY).collect();
@@ -645,14 +703,27 @@ impl App {
         let who = Row::Kv("From", format!("Account {}", path.account + 1));
         let addr = Row::Kv("Address", frametx::short_addr(&account));
         let chain = Row::Kv("Chain", chain_id.to_string());
+        let mut pages: Vec<(String, Vec<(Option<Tone>, String)>)> = Vec::new();
         let (screen, what) = match kind {
             0 => {
-                // the whole message must be on the screen, or the screen says it isn't
+                // the whole message must be on the screen, or the screen says it isn't; a long
+                // text (a sign-in message) is read page by page before the approval
                 let (body, heading) = match core::str::from_utf8(data) {
                     Ok(t) if t.chars().all(|c| !c.is_control() || c == '\n') => {
                         let flat = t.replace('\n', " ");
+                        let lines = screen::wrap_lines(&flat);
                         let whole = screen::text_fits(&flat);
-                        (Row::Text(flat), if whole { "Sign a message" } else { "BLIND: only the start shown" })
+                        if !whole && lines.len() <= MESSAGE_PAGES * MESSAGE_PAGE_LINES {
+                            let chunks: Vec<&[String]> = lines.chunks(MESSAGE_PAGE_LINES).collect();
+                            pages = chunks
+                                .iter()
+                                .enumerate()
+                                .map(|(i, c)| (format!("Message part {} of {}", i + 1, chunks.len()), vec![(None, c.join(" "))]))
+                                .collect();
+                            (Row::Kv("Length", format!("{} characters", flat.chars().count())), "Sign the message you read")
+                        } else {
+                            (Row::Text(flat), if whole { "Sign a message" } else { "BLIND: only the start shown" })
+                        }
                     }
                     _ => (
                         Row::Hex("Raw bytes", data[..data.len().min(32)].to_vec()),
@@ -676,7 +747,7 @@ impl App {
             }
             _ => return protocol::error(Status::BadRequest, "kind 0 (personal) or 1 (typed: domain 32 + struct 32)"),
         };
-        match self.approve_and_sign(path, engine, screen, what) {
+        match self.approve_pages_and_sign(path, engine, pages, screen, what) {
             Ok((s, ms)) => {
                 let mut out = Vec::with_capacity(36 + SIG_LEN);
                 out.extend_from_slice(&ms.to_be_bytes());

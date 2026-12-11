@@ -12,10 +12,10 @@
 //! |------|----------------|-----------------------------------|------------------|
 //! | 0x01 | GET_VERSION    | -                                 | UTF-8 version, e.g. `quazar 0.1.0 (test seed)` |
 //! | 0x02 | GET_PUBLIC_KEY | account u32, generation u32       | pkSeed (32) or pkRoot (32), as the account contract's bytes32 words |
-//! | 0x03 | SIGN_TEST      | account u32, generation u32, hash (32) [, engine u8] | verify_hashes u32, sign_ms u32, digest (32), signature (7,740) over the digest = keccak256(0x19 "quazar test hash" 0x00 \|\| hash): never valid on chain |
-//! | 0x06 | SIGN_TX        | account u32, generation u32, engine u8 (bit 7: token hints follow: length u16, count u8, then per token address (20), decimals u8, symbol length u8, symbol), unsigned frame tx (sig-hash preimage) | verify_hashes u32, sign_ms u32, sig_hash (32), signature (7,740) |
-//! | 0x07 | SIGN_MESSAGE   | account u32, generation u32, engine u8, chain u64, account addr (20), kind u8 (0 personal, 1 EIP-712), data | sign_ms u32, digest (32), signature (7,740) |
-//! | 0x08 | SIGN_SPONSOR   | account u32, generation u32, engine u8, sponsored tx length u32, sponsored frame tx (sig-hash preimage), approval frame tx (sig-hash preimage) | verify_hashes u32, sign_ms u32, approval sig_hash (32), signature (7,740) of the approval tx |
+//! | 0x03 | SIGN_TEST      | account u32, generation u32, hash (32) [, engine u8] | verify_hashes u32, sign_ms u32, digest (32), signature (5,646) over the digest = keccak256(0x19 "quazar test hash" 0x00 \|\| hash): never valid on chain |
+//! | 0x06 | SIGN_TX        | account u32, generation u32, engine u8 (bit 7: token hints follow: length u16, count u8, then per token address (20), decimals u8, symbol length u8, symbol), unsigned frame tx (sig-hash preimage) | verify_hashes u32, sign_ms u32, sig_hash (32), signature (5,646) |
+//! | 0x07 | SIGN_MESSAGE   | account u32, generation u32, engine u8, chain u64, account addr (20), kind u8 (0 personal, 1 EIP-712), data | sign_ms u32, digest (32), signature (5,646) |
+//! | 0x08 | SIGN_SPONSOR   | account u32, generation u32, engine u8, sponsored tx length u32, sponsored frame tx (sig-hash preimage), approval frame tx (sig-hash preimage) | verify_hashes u32, sign_ms u32, approval sig_hash (32), signature (5,646) of the approval tx |
 //! | 0x05 | GET_INFO       | -                                 | UTF-8: seed origin, scheme, engines, chip security state |
 //! | 0x13 | SET_HOME       | account u32, balance u128 (wei), address (20), factory (20), verifier (20), account init code | - (the home screen shows the balance and the address; the device recomputes the address from its own key when it knows it, and refuses to show one that differs) |
 //! | 0x16 | SHOW_KEY       | account u32, generation u32       | - (PIN first, then the key's 32 secret bytes as hex on the device's screen only) |

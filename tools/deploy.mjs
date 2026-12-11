@@ -66,6 +66,9 @@ c.multisigFactory = live(c.multisigFactory)
   ? keep("QuazarMultisigFactory", c.multisigFactory)
   : deploy("QuazarMultisigFactory", artifact("QuazarMultisig.sol/QuazarMultisigFactory.json"));
 
+// the demo dApp's guestbook (companion/apps/dapp)
+c.demoBoard = live(c.demoBoard) ? keep("DemoBoard", c.demoBoard) : deploy("DemoBoard", artifact("DemoBoard.sol/DemoBoard.json"));
+
 // test tokens, different decimals: the wallet lists these as the available tokens
 const TOKENS = [
   ["Test USD", "tUSD", 6],

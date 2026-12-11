@@ -173,6 +173,13 @@ pub fn show_phrase(io: &mut dyn Io, m: &Mnemonic) -> bool {
     }
 }
 
+/// One page to read before the final approval (a call of a batch, a part of a long message): left
+/// rejects everything, right goes on. `None` = timed out.
+pub fn review_page(io: &mut dyn Io, heading: &str, lines: Vec<(Option<Tone>, String)>) -> Option<bool> {
+    let screen = input("REVIEW", heading, Body::Text(lines), ("< REJECT", Btn::Bad), ("NEXT >", Btn::Good));
+    io.ask(screen, Some(STEP_TIMEOUT))
+}
+
 /// An account key's 32 secret bytes as hex (8 digits a row, 6 rows a page), after a warning.
 pub fn show_key(io: &mut dyn Io, account: u32, generation: u32, key: &[u8; 32]) -> bool {
     let mut warn: Vec<(Option<Tone>, &str)> = vec![

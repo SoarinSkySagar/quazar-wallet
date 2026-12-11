@@ -40,7 +40,7 @@ contract QuazarAccountTest is Test {
         string memory b = string.concat(".vectors[", vm.toString(i), "]");
         s = vm.parseJsonBytes32(json, string.concat(b, ".pkSeed"));
         r = vm.parseJsonBytes32(json, string.concat(b, ".pkRoot"));
-        m = vm.parseJsonBytes32(json, string.concat(b, ".msg"));
+        m = vm.parseJsonBytes32(json, string.concat(b, ".m0"));
         sig = vm.parseJsonBytes(json, string.concat(b, ".sig"));
     }
 
@@ -70,7 +70,8 @@ contract QuazarAccountTest is Test {
         assertEq(s2, s);
         assertEq(r2, r);
         assertEq(a.verifier(), address(verifier));
-        assertEq(vm.load(address(a), 0), s | (r >> 128), "packed key slot");
+        assertEq(vm.load(address(a), 0), s, "P slot");
+        assertEq(vm.load(address(a), bytes32(uint256(1))), r, "root slot");
     }
 
     function test_rejectsMalformedKeys() public {
@@ -157,6 +158,7 @@ contract QuazarAccountTest is Test {
         address deployed = factory.createAccount(s, r, 0);
         vm.etch(at, deployed.code);
         vm.store(at, 0, vm.load(deployed, 0));
+        vm.store(at, bytes32(uint256(1)), vm.load(deployed, bytes32(uint256(1))));
         vm.chainId(vm.parseJsonUint(j, ".chainId"));
         a = IQuazarAccount(at);
     }
@@ -189,6 +191,7 @@ contract QuazarAccountTest is Test {
         IQuazarAccount other = IQuazarAccount(address(0xbeef));
         vm.etch(address(other), address(a).code);
         vm.store(address(other), 0, vm.load(address(a), 0));
+        vm.store(address(other), bytes32(uint256(1)), vm.load(address(a), bytes32(uint256(1))));
         assertEq(other.isValidSignature(h, sig), bytes4(0xffffffff), "other account");
         // different chain
         vm.chainId(1);

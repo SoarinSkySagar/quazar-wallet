@@ -1,8 +1,8 @@
-//! The EthLib leanSPHINCS test vectors (`tests/vectors/`), checked byte for byte.
+//! The known answer of ethereum/lean-sphincs (`tests/vectors/known-answers.json`), checked byte
+//! for byte: public key, key-generation intermediates, randomizer, and the whole signature.
 
 use quazar_lean_sphincs::*;
-use std::fs;
-use std::path::{Path, PathBuf};
+use serde_json::Value;
 
 /// Counts permutations.
 #[derive(Default)]
@@ -14,90 +14,57 @@ impl Permutation for Count {
     }
 }
 
-/// A case's fields (`seed`, `message`, ... and `output`), each `None` for `null`.
-type Fields = Vec<(String, Option<String>)>;
-
-/// Parse a case's `data.yaml`.
-fn case(path: &Path) -> Fields {
-    let text = fs::read_to_string(path.join("data.yaml")).unwrap();
-    text.lines()
-        .filter_map(|l| {
-            let (k, v) = l.trim().split_once(':')?;
-            let v = v.trim().trim_matches('\'');
-            (!v.is_empty()).then(|| (k.to_string(), (v != "null").then(|| v.to_string())))
-        })
-        .collect()
+fn vectors() -> Value {
+    serde_json::from_str(include_str!("vectors/known-answers.json")).unwrap()
 }
-
-fn field(c: &Fields, k: &str) -> Option<String> {
-    c.iter().find(|(n, _)| n == k).unwrap_or_else(|| panic!("no {k}")).1.clone()
-}
-
-fn bytes(s: &str) -> Vec<u8> {
-    hex::decode(s.strip_prefix("0x").unwrap()).unwrap()
-}
-
-fn cases(kind: &str) -> Vec<(String, Fields)> {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/vectors").join(kind);
-    let mut out: Vec<_> = fs::read_dir(&dir)
-        .unwrap()
-        .filter_map(|e| {
-            let p = e.unwrap().path();
-            p.is_dir().then(|| (p.file_name().unwrap().to_string_lossy().into_owned(), case(&p)))
-        })
-        .collect();
-    out.sort();
-    assert!(!out.is_empty());
-    out
+fn bytes(v: &Value, k: &str) -> Vec<u8> {
+    hex::decode(v[k].as_str().unwrap()).unwrap()
 }
 
 #[test]
-fn key_gen_vectors() {
-    for (name, c) in cases("key_gen") {
-        let seed = bytes(&field(&c, "seed").unwrap());
-        let want = field(&c, "output").map(|o| bytes(&o));
-        let got = <[u8; 32]>::try_from(seed.as_slice()).ok().map(|s| key_gen(&mut Ctx::new(SoftKeccak), &s).to_bytes().to_vec());
-        assert_eq!(got, want, "{name}");
-    }
-}
-
-#[test]
-fn sign_vectors() {
+fn known_answer() {
+    let v = vectors();
+    let seed: [u8; 32] = bytes(&v, "seed").try_into().unwrap();
+    let msg: [u8; MSG_LEN] = bytes(&v, "message").try_into().unwrap();
     let mut ctx = Ctx::new(Count::default());
-    for (name, c) in cases("sign") {
-        let seed = bytes(&field(&c, "seed").unwrap());
-        let msg = bytes(&field(&c, "message").unwrap());
-        let want = field(&c, "output").map(|o| bytes(&o));
-        let got = match (<[u8; 32]>::try_from(seed.as_slice()), <[u8; 32]>::try_from(msg.as_slice())) {
-            (Ok(s), Ok(m)) => {
-                let before = ctx.perm.0;
-                let key = SigningKey::new(&mut ctx, &s);
-                let kg = ctx.perm.0 - before;
-                let sig = key.sign(&mut ctx, &m).unwrap();
-                let sg = ctx.perm.0 - before - kg;
-                eprintln!("{name}: key gen {kg} permutations, sign {sg}");
-                let mut v = Ctx::new(Count::default());
-                assert!(verify(&mut v, &key.public_key(), &m, &sig[..]), "{name}: own signature");
-                assert_eq!(v.perm.0, VERIFY_PERMUTATIONS as u64, "{name}: verify cost");
-                Some(sig.to_vec())
-            }
-            _ => None,
-        };
-        assert_eq!(got, want, "{name}");
+    let key = SigningKey::new(&mut ctx, &seed);
+    let kg = ctx.perm.0;
+    eprintln!("key generation: {kg} permutations");
+    assert!((KEYGEN_PERMUTATIONS as u64 - 20_000..KEYGEN_PERMUTATIONS as u64 + 20_000).contains(&kg));
+    let pk = key.public_key();
+    assert_eq!(pk.to_bytes().to_vec(), bytes(&v, "publicKey"));
+    assert_eq!(pk.seed.to_vec(), bytes(&v, "P"));
+    assert_eq!(pk.root.to_vec(), bytes(&v, "root"));
+    assert_eq!(pk_seed(&mut Ctx::new(SoftKeccak), &seed).to_vec(), bytes(&v, "P"));
+    let sig = key.sign(&mut ctx, &msg).unwrap();
+    eprintln!("signature: {} permutations", ctx.perm.0 - kg);
+    assert_eq!(sig.to_vec(), bytes(&v, "signature"));
+    // the randomizer is the first from R0 on whose index lands in the kept leaves
+    assert_eq!(&sig[..N], &bytes(&v, "R")[..]);
+    let mut c = Ctx::new(Count::default());
+    assert!(verify(&mut c, &pk, &msg, &sig[..]));
+    assert_eq!(c.perm.0, VERIFY_PERMUTATIONS as u64, "verify cost");
+    // other messages, flipped bits and wrong lengths are refused
+    let mut other = msg;
+    other[0] ^= 1;
+    assert!(!verify(&mut Ctx::new(SoftKeccak), &pk, &other, &sig[..]));
+    for at in [0, N, 3000, 3200, SIG_LEN - 1] {
+        let mut bad = sig.to_vec();
+        bad[at] ^= 1;
+        assert!(!verify(&mut Ctx::new(SoftKeccak), &pk, &msg, &bad), "flip at {at}");
     }
+    assert!(!verify(&mut Ctx::new(SoftKeccak), &pk, &msg, &sig[..SIG_LEN - 1]));
 }
 
 #[test]
 fn verify_vectors() {
-    for (name, c) in cases("verify") {
-        let pk = bytes(&field(&c, "public_key").unwrap());
-        let msg = bytes(&field(&c, "message").unwrap());
-        let sig = bytes(&field(&c, "signature").unwrap());
-        let want: Option<bool> = field(&c, "output").map(|o| o == "true");
-        let got = match (PublicKey::from_bytes(&pk), <[u8; 32]>::try_from(msg.as_slice())) {
-            (Some(pk), Ok(m)) if sig.len() == SIG_LEN => Some(verify(&mut Ctx::new(SoftKeccak), &pk, &m, &sig)),
-            _ => None,
-        };
-        assert_eq!(got, want, "{name}");
-    }
+    let v = vectors();
+    let msg: [u8; MSG_LEN] = bytes(&v, "message").try_into().unwrap();
+    let check = |pk: &str, sig: &str| {
+        verify(&mut Ctx::new(SoftKeccak), &PublicKey::from_bytes(&bytes(&v, pk)).unwrap(), &msg, &bytes(&v, sig))
+    };
+    assert!(check("publicKey", "signature"));
+    assert!(check("highPublicKey", "highSignature"), "the highest top leaf");
+    assert!(!check("rootBitPublicKey", "rootBitSignature"), "a flipped root bit");
+    assert!(!check("publicKey", "highSignature"), "another key");
 }

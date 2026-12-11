@@ -96,10 +96,10 @@ fn frame_tx_signatures_verify() {
     let mut out = sig_buf();
     let r = s.sign_frame_tx(path, FrameTxSigHash::from_host_unverified(h), &mut out).unwrap();
     assert_eq!(r.digest, h, "transactions sign the sig hash itself");
-    assert!(verify(&mut Ctx::new(SoftKeccak), &pk, &h, &out[..]));
+    assert!(verify(&mut Ctx::new(SoftKeccak), &pk, &message_of(&h), &out[..]));
     // another key does not accept it
     let other = s.public_key(KeyPath::new(0, 1));
-    assert!(!verify(&mut Ctx::new(SoftKeccak), &other, &h, &out[..]));
+    assert!(!verify(&mut Ctx::new(SoftKeccak), &other, &message_of(&h), &out[..]));
 }
 
 #[test]
@@ -132,7 +132,7 @@ fn every_signature_reports_the_constant_verify_cost() {
     let mut out = sig_buf();
     for i in 0..3u8 {
         let r = s.sign_frame_tx(KeyPath::new(0, 0), FrameTxSigHash::from_host_unverified([i; 32]), &mut out).unwrap();
-        assert_eq!(r.verify_hashes, 491);
+        assert_eq!(r.verify_hashes, 812);
     }
 }
 
@@ -191,12 +191,12 @@ fn message_signatures_verify() {
     let r = s.sign_personal_message(path, 3_151_908, [0x22; 20], b"Sign in to example.org", &mut out).unwrap();
     let expect = account_message_digest(&mut SoftKeccak, 3_151_908, [0x22; 20], &eip191_hash(&mut SoftKeccak, b"Sign in to example.org"));
     assert_eq!(r.digest, expect);
-    assert!(verify(&mut Ctx::new(SoftKeccak), &pk, &expect, &out[..]));
+    assert!(verify(&mut Ctx::new(SoftKeccak), &pk, &message_of(&expect), &out[..]));
 
     let r = s.sign_typed_data(path, 1, [0x22; 20], &[3; 32], &[4; 32], &mut out).unwrap();
     let expect = account_message_digest(&mut SoftKeccak, 1, [0x22; 20], &eip712_hash(&mut SoftKeccak, &[3; 32], &[4; 32]));
     assert_eq!(r.digest, expect);
-    assert!(verify(&mut Ctx::new(SoftKeccak), &pk, &expect, &out[..]));
+    assert!(verify(&mut Ctx::new(SoftKeccak), &pk, &message_of(&expect), &out[..]));
 }
 
 // ---------------------------------------------------------------- independent CPU check
@@ -233,7 +233,7 @@ fn cpu_check_catches_a_consistently_faulty_engine() {
         } else {
             // the engine agrees with itself, so its own checks pass: released, and invalid
             r.expect("released without the CPU check");
-            assert!(!verify(&mut Ctx::new(SoftKeccak), &honest, &[7; 32], &out[..]));
+            assert!(!verify(&mut Ctx::new(SoftKeccak), &honest, &message_of(&[7; 32]), &out[..]));
         }
     }
 }
@@ -267,11 +267,11 @@ fn a_glitch_off_the_signing_path_is_not_caught_by_a_single_pass() {
     let mut honest = sig_buf();
     s.sign_frame_tx(path, h, &mut honest).unwrap();
     let start = s.perm_mut().calls;
-    s.perm_mut().after = start + 55_000;
+    s.perm_mut().after = start + 20_000;
     let mut out = sig_buf();
     s.sign_frame_tx(path, h, &mut out).expect("released");
     assert_ne!(out, honest, "the glitch changed the signature");
-    assert!(verify(&mut Ctx::new(SoftKeccak), &pk, &[9; 32], &out[..]), "and it still verifies");
+    assert!(verify(&mut Ctx::new(SoftKeccak), &pk, &message_of(&[9; 32]), &out[..]), "and it still verifies");
 }
 
 /// Cancels once `after` permutations have run (a reject while signing in the background).
@@ -343,7 +343,7 @@ fn a_public_key_record_restores_the_key_without_building_it() {
     // and it is the real key: signing with it verifies against the restored public key
     let mut out = sig_buf();
     let r = b.sign_frame_tx(path, FrameTxSigHash::from_host_unverified([3; 32]), &mut out).unwrap();
-    assert!(verify(&mut Ctx::new(SoftKeccak), &pk, &r.digest, &out[..]), "signed by the key the record names");
+    assert!(verify(&mut Ctx::new(SoftKeccak), &pk, &message_of(&r.digest), &out[..]), "signed by the key the record names");
 }
 
 #[test]

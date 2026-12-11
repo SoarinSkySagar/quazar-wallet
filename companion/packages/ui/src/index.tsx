@@ -61,8 +61,14 @@ export interface ActivityItem {
   account?: number;
 }
 
+/** The addresses and RPC of this build's devnet (devnet.json): what a saved config is tied to. */
+const buildStamp = () => JSON.stringify([DEFAULT_CONFIG.rpcUrl, DEFAULT_CONFIG.contracts]);
+
 export async function loadConfig(store: Store): Promise<QuazarConfig> {
-  const saved = await store.get<Partial<QuazarConfig>>("config");
+  let saved = await store.get<Partial<QuazarConfig> & { build?: string }>("config");
+  // a saved config belongs to the devnet build it was saved under: after a redeploy or a devnet
+  // restart (new addresses, new RPC port) it would point at contracts and a chain that are gone
+  if (saved && saved.build !== buildStamp()) saved = undefined;
   // the listed tokens always come from the build (a saved config could name another devnet's)
   return { ...DEFAULT_CONFIG, ...saved, contracts: { ...DEFAULT_CONFIG.contracts, ...(saved?.contracts ?? {}) }, tokens: DEFAULT_CONFIG.tokens };
 }
@@ -997,6 +1003,119 @@ function Tokens({
   );
 }
 
+/** One transfer of a send: an asset, a recipient and an amount. */
+type Leg = { id: number; asset: Address | "eth"; to: string; amount: string; data: string };
+/** The device shows each call of a batch on its own page, up to this many. */
+const MAX_LEGS = 8;
+
+const legToken = (leg: Leg, tokens: TokenInfo[]) =>
+  leg.asset === "eth" ? undefined : tokens.find((t) => t.address.toLowerCase() === leg.asset.toLowerCase());
+
+const legOk = (leg: Leg, tokens: TokenInfo[]) => {
+  const decimals = legToken(leg, tokens)?.decimals ?? 18;
+  return isAddress(leg.to) && /^\d*\.?\d+$/.test(leg.amount) && Number(leg.amount) > 0 && (leg.amount.split(".")[1]?.length ?? 0) <= decimals;
+};
+
+const legCall = (wallet: QuazarWallet, leg: Leg, tokens: TokenInfo[]): Call => {
+  const token = legToken(leg, tokens);
+  return token
+    ? wallet.tokenTransferCall(token.address, leg.to as Address, parseUnits(leg.amount, token.decimals))
+    : { to: leg.to as Address, value: parseEther(leg.amount || "0"), data: (leg.data || "0x") as Hex };
+};
+
+const legSummary = (leg: Leg, tokens: TokenInfo[]) => `${leg.amount} ${legToken(leg, tokens)?.symbol ?? "ETH"} to ${short(leg.to, 4)}`;
+
+function TransferFields({
+  wallet,
+  leg,
+  position,
+  count,
+  tokens,
+  balance,
+  onChange,
+  onRemove,
+}: {
+  wallet: QuazarWallet;
+  leg: Leg;
+  position: number;
+  count: number;
+  tokens: TokenInfo[];
+  balance?: bigint;
+  onChange: (patch: Partial<Leg>) => void;
+  onRemove: () => void;
+}) {
+  const [tokenBal, setTokenBal] = useState<bigint | undefined>();
+  const token = legToken(leg, tokens);
+  const symbol = token?.symbol ?? "ETH";
+  const decimals = token?.decimals ?? 18;
+  useEffect(() => setTokenBal(undefined), [token?.address]);
+  useEffect(() => {
+    if (!token) return;
+    let live = true;
+    const load = () => wallet.tokenBalance(token.address).then((b) => live && setTokenBal(b)).catch(() => {});
+    load();
+    // the gas of a send changes the ETH balance as well: read the token again then
+    const t = setTimeout(load, 1500);
+    return () => {
+      live = false;
+      clearTimeout(t);
+    };
+  }, [wallet, token, balance]);
+  const available = token ? tokenBal : balance;
+  const toBad = leg.to !== "" && !isAddress(leg.to);
+  const amountOk = /^\d*\.?\d+$/.test(leg.amount) && Number(leg.amount) > 0 && (leg.amount.split(".")[1]?.length ?? 0) <= decimals;
+  return (
+    <div className="qz-stack qz-leg" data-testid={`transfer-${position}`}>
+      {count > 1 && (
+        <div className="qz-row" style={{ justifyContent: "space-between" }}>
+          <h2 className="qz-h2" style={{ margin: 0 }}>
+            Transfer {position}
+          </h2>
+          <button type="button" className="qz-btn ghost small" onClick={onRemove} aria-label={`Remove transfer ${position}`}>
+            Remove
+          </button>
+        </div>
+      )}
+      {tokens.length > 0 && (
+        <label className="qz-field">
+          <span>Asset</span>
+          <select className="qz-select" value={leg.asset} onChange={(e) => onChange({ asset: e.target.value as Address | "eth" })}>
+            <option value="eth">ETH</option>
+            {tokens.map((t) => (
+              <option key={t.address} value={t.address}>
+                {t.symbol} · {t.name}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      <label className="qz-field">
+        <span>Recipient</span>
+        <input className="qz-input mono" placeholder="0x..." value={leg.to} aria-invalid={toBad} autoFocus={position === 1} onChange={(e) => onChange({ to: e.target.value.trim() })} />
+        {toBad && <em style={{ color: "var(--stop)" }}>Not an address: 0x followed by 40 hex characters.</em>}
+      </label>
+      <label className="qz-field">
+        <span>Amount</span>
+        <div className="qz-amount" data-unit={symbol}>
+          <input className="qz-input" inputMode="decimal" placeholder="0.0" value={leg.amount} onChange={(e) => onChange({ amount: e.target.value.trim() })} />
+        </div>
+        {available !== undefined && (
+          <em>
+            Available: {token ? fmtUnits(available, decimals) : eth(available)} {symbol}
+          </em>
+        )}
+        {leg.amount !== "" && !amountOk && <em style={{ color: "var(--stop)" }}>An amount above 0 with at most {decimals} decimals.</em>}
+      </label>
+      {!token && count === 1 && (
+        <details className="qz-details">
+          <summary>Add call data</summary>
+          <textarea className="qz-textarea" placeholder="0x" value={leg.data} onChange={(e) => onChange({ data: e.target.value.trim() })} />
+        </details>
+      )}
+    </div>
+  );
+}
+
 function Send({
   wallet,
   store,
@@ -1014,77 +1133,45 @@ function Send({
   tokens: TokenInfo[];
   initialAsset?: Address | "eth";
 }) {
-  const [asset, setAsset] = useState<Address | "eth">(initialAsset ?? "eth");
-  const [to, setTo] = useState("");
-  const [amount, setAmount] = useState("");
-  const [data, setData] = useState("");
+  const nextId = useRef(1);
+  const [legs, setLegs] = useState<Leg[]>([{ id: 0, asset: initialAsset ?? "eth", to: "", amount: "", data: "" }]);
   const [sponsored, setSponsored] = useState(false);
   const [sponsor, setSponsor] = useState("");
   const [pending, setPending] = useState<{ req: SponsorRequest; own: boolean } | null>(null);
-  const [tokenBal, setTokenBal] = useState<bigint | undefined>();
   const { status, busy, run } = useTask();
-  const token = asset === "eth" ? undefined : tokens.find((t) => t.address.toLowerCase() === asset.toLowerCase());
-  const symbol = token?.symbol ?? "ETH";
-  const decimals = token?.decimals ?? 18;
-  useEffect(() => setTokenBal(undefined), [token?.address]);
-  useEffect(() => {
-    if (!token) return;
-    let live = true;
-    const load = () => wallet.tokenBalance(token.address).then((b) => live && setTokenBal(b)).catch(() => {});
-    load();
-    // the gas of a send changes the ETH balance as well: read the token again then
-    const t = setTimeout(load, 1500);
-    return () => {
-      live = false;
-      clearTimeout(t);
-    };
-  }, [wallet, token, balance]);
-  const available = token ? tokenBal : balance;
-  const toBad = to !== "" && !isAddress(to);
   const sponsorBad = sponsored && sponsor !== "" && !isAddress(sponsor);
-  const amountOk = /^\d*\.?\d+$/.test(amount) && Number(amount) > 0 && (amount.split(".")[1]?.length ?? 0) <= decimals;
-  const valid = isAddress(to) && amountOk && (!sponsored || isAddress(sponsor));
+  const valid = legs.every((l) => legOk(l, tokens)) && (!sponsored || isAddress(sponsor));
   const others = accounts.filter((a) => a.index !== wallet.account);
+  const patch = (id: number, p: Partial<Leg>) => setLegs((ls) => ls.map((l) => (l.id === id ? { ...l, ...p } : l)));
   return (
     <section className="qz-section">
       <h1 className="qz-h1">Send</h1>
-      <p className="qz-lede">Your Quazar shows the recipient, amount and fee, and signs only after you approve on the device.</p>
+      <p className="qz-lede">
+        Your Quazar shows each transfer, the fee and signs only after you approve on the device. Several transfers go in one transaction
+        with one signature.
+      </p>
       <div className="qz-stack">
-        {tokens.length > 0 && (
-          <label className="qz-field">
-            <span>Asset</span>
-            <select className="qz-select" value={asset} onChange={(e) => setAsset(e.target.value as Address | "eth")}>
-              <option value="eth">ETH</option>
-              {tokens.map((t) => (
-                <option key={t.address} value={t.address}>
-                  {t.symbol} · {t.name}
-                </option>
-              ))}
-            </select>
-          </label>
-        )}
-        <label className="qz-field">
-          <span>Recipient</span>
-          <input className="qz-input mono" placeholder="0x..." value={to} aria-invalid={toBad} autoFocus onChange={(e) => setTo(e.target.value.trim())} />
-          {toBad && <em style={{ color: "var(--stop)" }}>Not an address: 0x followed by 40 hex characters.</em>}
-        </label>
-        <label className="qz-field">
-          <span>Amount</span>
-          <div className="qz-amount" data-unit={symbol}>
-            <input className="qz-input" inputMode="decimal" placeholder="0.0" value={amount} onChange={(e) => setAmount(e.target.value.trim())} />
-          </div>
-          {available !== undefined && (
-            <em>
-              Available: {token ? fmtUnits(available, decimals) : eth(available)} {symbol}
-            </em>
-          )}
-          {amount !== "" && !amountOk && <em style={{ color: "var(--stop)" }}>An amount above 0 with at most {decimals} decimals.</em>}
-        </label>
-        {!token && (
-          <details className="qz-details">
-            <summary>Add call data</summary>
-            <textarea className="qz-textarea" placeholder="0x" value={data} onChange={(e) => setData(e.target.value.trim())} />
-          </details>
+        {legs.map((leg, i) => (
+          <TransferFields
+            key={leg.id}
+            wallet={wallet}
+            leg={leg}
+            position={i + 1}
+            count={legs.length}
+            tokens={tokens}
+            balance={balance}
+            onChange={(p) => patch(leg.id, p)}
+            onRemove={() => setLegs((ls) => ls.filter((l) => l.id !== leg.id))}
+          />
+        ))}
+        {legs.length < MAX_LEGS && (
+          <button
+            type="button"
+            className="qz-btn ghost qz-add"
+            onClick={() => setLegs((ls) => [...ls, { id: nextId.current++, asset: ls[ls.length - 1].asset, to: "", amount: "", data: "" }])}
+          >
+            <span aria-hidden>+</span> Add transaction
+          </button>
         )}
 
         <div className="qz-field">
@@ -1120,26 +1207,31 @@ function Send({
           disabled={!valid || busy}
           onClick={() =>
             run(async (p) => {
-              const call: Call = token
-                ? wallet.tokenTransferCall(token.address, to as Address, parseUnits(amount, token.decimals))
-                : { to: to as Address, value: parseEther(amount || "0"), data: (data || "0x") as Hex };
-              const summary = `Send ${amount} ${symbol} to ${short(to, 4)}`;
+              const calls = legs.map((l) => legCall(wallet, l, tokens));
+              const summary =
+                legs.length === 1 ? `Send ${legSummary(legs[0], tokens)}` : `Send ${legs.length} transfers: ${legSummary(legs[0], tokens)} and ${legs.length - 1} more`;
               if (sponsored) {
                 setPending(null);
-                const req = await wallet.requestSponsorship([call], sponsor as Address, summary, p);
+                const req = await wallet.requestSponsorship(calls, sponsor as Address, summary, p);
                 const own = accounts.some((a) => a.address.toLowerCase() === sponsor.toLowerCase());
                 if (own) await addToInbox(store, req);
                 setPending({ req, own });
                 return;
               }
-              const tx = await wallet.send([call], p);
+              const tx = await wallet.send(calls, p);
               await recordActivity(store, tx, summary);
               refresh();
               return `${tx.success ? "Sent. Confirmed" : "Mined, but a frame failed"} in block ${tx.blockNumber}`;
             })
           }
         >
-          {sponsored ? "Sign on device, then ask the sponsor" : "Review on device"}
+          {sponsored
+            ? legs.length > 1
+              ? `Sign ${legs.length} transfers on device, then ask the sponsor`
+              : "Sign on device, then ask the sponsor"
+            : legs.length > 1
+              ? `Review ${legs.length} transfers on device`
+              : "Review on device"}
         </button>
         <StatusLine s={status} />
         {pending && <SponsorPending wallet={wallet} req={pending.req} own={pending.own} onDone={refresh} />}
@@ -1374,7 +1466,50 @@ function Pips({ have, need }: { have: number; need: number }) {
   );
 }
 
-function Multisig({ wallet, store, me, refresh }: { wallet: QuazarWallet; store: Store; me?: Address; refresh: () => void }) {
+/** An ERC-20 `transfer(to, amount)` in a proposal's call data: (recipient, amount) or null. */
+function decodeTokenTransfer(data: string): { to: Address; amount: bigint } | null {
+  if (!/^0xa9059cbb[0-9a-fA-F]{128}$/.test(data)) return null;
+  const to = `0x${data.slice(34, 74)}` as Address;
+  return data.slice(10, 34).replace(/0/g, "") === "" ? { to, amount: BigInt(`0x${data.slice(74)}`) } : null;
+}
+
+/** What a multisig proposal does, in words (a token transfer is decoded). */
+function proposalText(p: { to: Address; value: bigint; data: string }, tokens: TokenInfo[]): React.ReactNode {
+  const t = decodeTokenTransfer(p.data);
+  if (t) {
+    const token = tokens.find((x) => x.address.toLowerCase() === p.to.toLowerCase());
+    return token ? (
+      <>
+        {fmtUnits(t.amount, token.decimals)} {token.symbol} to <span className="qz-mono">{short(t.to, 4)}</span>
+      </>
+    ) : (
+      <>
+        Token transfer of {t.amount.toString()} (base units) to <span className="qz-mono">{short(t.to, 4)}</span>{" "}
+        <span className="qz-muted">token {short(p.to, 4)}</span>
+      </>
+    );
+  }
+  return (
+    <>
+      {eth(p.value)} ETH to <span className="qz-mono">{short(p.to, 4)}</span>
+      {p.data !== "0x" && <span className="qz-muted"> with call {p.data.slice(0, 10)}</span>}
+    </>
+  );
+}
+
+function Multisig({
+  wallet,
+  store,
+  me,
+  refresh,
+  tokens,
+}: {
+  wallet: QuazarWallet;
+  store: Store;
+  me?: Address;
+  refresh: () => void;
+  tokens: TokenInfo[];
+}) {
   // each account keeps its own list (account 0 keeps the original key)
   const listKey = wallet.account === 0 ? "multisigs" : `multisigs:${wallet.account}`;
   const [list, setList] = useState<Address[]>([]);
@@ -1386,7 +1521,10 @@ function Multisig({ wallet, store, me, refresh }: { wallet: QuazarWallet; store:
   const [pTo, setPTo] = useState("");
   const [pAmount, setPAmount] = useState("0.01");
   const [pData, setPData] = useState("");
+  const [pAsset, setPAsset] = useState<Address | "eth">("eth");
+  const [tokenBals, setTokenBals] = useState<Record<string, bigint>>({});
   const { status, busy, run } = useTask();
+  const pToken = pAsset === "eth" ? undefined : tokens.find((t) => t.address.toLowerCase() === pAsset.toLowerCase());
 
   useEffect(() => {
     let live = true;
@@ -1431,6 +1569,18 @@ function Multisig({ wallet, store, me, refresh }: { wallet: QuazarWallet; store:
       return `${label}: ${tx.success ? "confirmed" : "failed"} in block ${tx.blockNumber}`;
     });
   const isMe = (o: string) => !!me && o.toLowerCase() === me.toLowerCase();
+  // the wallet's own token balances
+  useEffect(() => {
+    if (!sel || !info) return;
+    let live = true;
+    Promise.all(tokens.map((t) => wallet.tokenBalance(t.address, sel).then((b) => [t.address, b] as const).catch(() => [t.address, 0n] as const))).then((rows) => {
+      if (live) setTokenBals(Object.fromEntries(rows));
+    });
+    return () => {
+      live = false;
+    };
+  }, [wallet, sel, info, tokens]);
+  const pAmountOk = /^\d*\.?\d+$/.test(pAmount) && Number(pAmount) > 0 && (pAmount.split(".")[1]?.length ?? 0) <= (pToken?.decimals ?? 18);
 
   return (
     <>
@@ -1478,8 +1628,15 @@ function Multisig({ wallet, store, me, refresh }: { wallet: QuazarWallet; store:
             <div className="qz-stack" style={{ marginTop: 16 }}>
               <dl className="qz-kv" style={{ margin: 0 }}>
                 <dt>Balance</dt>
-                <dd>
+                <dd className="qz-stack" style={{ gap: 2 }}>
                   <b>{eth(info.balance)} ETH</b>
+                  {tokens
+                    .filter((t) => (tokenBals[t.address] ?? 0n) > 0n)
+                    .map((t) => (
+                      <b key={t.address}>
+                        {fmtUnits(tokenBals[t.address], t.decimals)} {t.symbol}
+                      </b>
+                    ))}
                 </dd>
                 <dt>Approvals needed</dt>
                 <dd>
@@ -1506,10 +1663,7 @@ function Multisig({ wallet, store, me, refresh }: { wallet: QuazarWallet; store:
                       <div className="qz-li" key={p.id} style={{ alignItems: "flex-start" }}>
                         <span className="qz-tag">#{p.id}</span>
                         <div className="qz-li-main">
-                          <div className="qz-li-title">
-                            {eth(p.value)} ETH to <span className="qz-mono">{short(p.to, 4)}</span>
-                            {p.data !== "0x" && <span className="qz-muted"> with call {p.data.slice(0, 10)}</span>}
-                          </div>
+                          <div className="qz-li-title">{proposalText(p, tokens)}</div>
                           <div className="qz-li-meta">
                             <span>
                               <Pips have={Math.min(p.approvals, info.threshold)} need={info.threshold} /> {p.approvals} of {info.threshold}
@@ -1546,22 +1700,42 @@ function Multisig({ wallet, store, me, refresh }: { wallet: QuazarWallet; store:
               <div className="qz-stack" style={{ gap: 10 }}>
                 <h2 className="qz-h2" style={{ marginTop: 8 }}>Propose a transfer</h2>
                 <input className="qz-input mono" placeholder="Recipient 0x..." value={pTo} onChange={(e) => setPTo(e.target.value.trim())} />
+                {tokens.length > 0 && (
+                  <select className="qz-select" aria-label="Asset" value={pAsset} onChange={(e) => setPAsset(e.target.value as Address | "eth")}>
+                    <option value="eth">ETH</option>
+                    {tokens.map((t) => (
+                      <option key={t.address} value={t.address}>
+                        {t.symbol} · {t.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
                 <div className="qz-row">
-                  <div className="qz-amount qz-grow">
+                  <div className="qz-amount qz-grow" data-unit={pToken?.symbol ?? "ETH"}>
                     <input className="qz-input" inputMode="decimal" value={pAmount} onChange={(e) => setPAmount(e.target.value.trim())} />
                   </div>
                 </div>
-                <input className="qz-input mono" placeholder="Call data 0x (optional)" value={pData} onChange={(e) => setPData(e.target.value.trim())} />
+                {!pToken && (
+                  <input className="qz-input mono" placeholder="Call data 0x (optional)" value={pData} onChange={(e) => setPData(e.target.value.trim())} />
+                )}
                 <div className="qz-row">
                   <button
                     className="qz-btn"
-                    disabled={busy || !isAddress(pTo)}
-                    onClick={() =>
-                      act(
+                    disabled={busy || !isAddress(pTo) || !pAmountOk}
+                    onClick={() => {
+                      if (pToken) {
+                        // a token payout: the multisig calls transfer(recipient, amount) on the token
+                        const t = wallet.tokenTransferCall(pToken.address, pTo as Address, parseUnits(pAmount, pToken.decimals));
+                        return act(
+                          `Propose ${pAmount} ${pToken.symbol} to ${short(pTo, 4)} from multisig`,
+                          wallet.multisigCall(sel, "propose", [pToken.address, 0n, t.data as Hex]),
+                        );
+                      }
+                      return act(
                         `Propose ${pAmount} ETH to ${short(pTo, 4)} from multisig`,
                         wallet.multisigCall(sel, "propose", [pTo as Address, parseEther(pAmount || "0"), (pData || "0x") as Hex]),
-                      )
-                    }
+                      );
+                    }}
                   >
                     Propose on device
                   </button>
@@ -1579,6 +1753,22 @@ function Multisig({ wallet, store, me, refresh }: { wallet: QuazarWallet; store:
                   >
                     Fund with 1 devnet ETH
                   </button>
+                  {pToken && (
+                    <button
+                      className="qz-btn ghost"
+                      disabled={busy}
+                      onClick={() =>
+                        run(async (q) => {
+                          q(`Minting 100 ${pToken.symbol} to the multisig (devnet)...`);
+                          await wallet.mintTestTokens(pToken.address, sel, parseUnits("100", pToken.decimals));
+                          await load(sel);
+                          return `Multisig funded with 100 ${pToken.symbol}`;
+                        })
+                      }
+                    >
+                      Fund with 100 {pToken.symbol}
+                    </button>
+                  )}
                 </div>
                 <div className="qz-small qz-muted">Proposing counts as your approval.</div>
               </div>
@@ -2213,7 +2403,7 @@ export function WalletApp({
               )}
               {flow === "receive" && <Receive key={selected} wallet={wallet} address={acct.address} name={accountName(selected)} chainName={cfg.chainName} refresh={refresh} />}
               {flow === "sponsor" && <Sponsor key={selected} wallet={wallet} store={store} me={acct.address} refresh={refresh} incoming={incoming} />}
-              {flow === "multisig" && <Multisig key={selected} wallet={wallet} store={store} me={acct.address} refresh={refresh} />}
+              {flow === "multisig" && <Multisig key={selected} wallet={wallet} store={store} me={acct.address} refresh={refresh} tokens={tokenList.all} />}
               {flow === "settings" && !group && (
                 <section className="qz-section">
                   <Menu
@@ -2253,7 +2443,7 @@ export function WalletApp({
                 <Settings
                   cfg={cfg}
                   onSave={async (c) => {
-                    await base.set("config", c);
+                    await base.set("config", { ...c, build: buildStamp() });
                     setCfg(c);
                     refresh();
                   }}
@@ -2332,8 +2522,47 @@ export interface DappRequest {
   params: any[];
 }
 
+/** A "Sign in with Ethereum" message (EIP-4361), parsed; null for any other text. */
+export function parseSiwe(text: string): {
+  domain: string;
+  address: string;
+  statement?: string;
+  uri?: string;
+  chainId?: string;
+  nonce?: string;
+  expires?: string;
+} | null {
+  const m = /^(\S+) wants you to sign in with your Ethereum account:\n(0x[0-9a-fA-F]{40})\n/.exec(text);
+  if (!m) return null;
+  const field = (name: string) => new RegExp(`^${name}: (.+)$`, "m").exec(text)?.[1];
+  const body = text.slice(m[0].length).split("\n");
+  // the statement sits between the blank line after the address and the next blank line
+  const statement = body[0] === "" && body[1] && !/^[A-Z][A-Za-z ]*: /.test(body[1]) ? body[1] : undefined;
+  return { domain: m[1], address: m[2], statement, uri: field("URI"), chainId: field("Chain ID"), nonce: field("Nonce"), expires: field("Expiration Time") };
+}
+
+/** The calls of an EIP-5792 `wallet_sendCalls` request. */
+export function sendCallsOf(r: DappRequest): { to: Address; value: bigint; data: Hex }[] {
+  const calls: any[] = r.params?.[0]?.calls ?? [];
+  return calls.map((c) => ({ to: c.to as Address, value: BigInt(c.value ?? 0), data: (c.data ?? "0x") as Hex }));
+}
+
 export function describeRequest(r: DappRequest): { title: string; rows: [string, string][] } {
   switch (r.method) {
+    case "wallet_sendCalls": {
+      const calls = sendCallsOf(r);
+      return {
+        title: calls.length === 1 ? "Send transaction" : `Send ${calls.length} transactions`,
+        rows: [
+          ["Site", r.origin],
+          ["In one go", calls.length === 1 ? "1 call" : `${calls.length} calls, one signature`],
+          ...calls.map((c, i): [string, string] => [
+            `Call ${i + 1}`,
+            `${eth(c.value)} ETH to ${c.to}${c.data !== "0x" ? ` with ${c.data.slice(0, 10)}... (${(c.data.length - 2) / 2} bytes)` : ""}`,
+          ]),
+        ],
+      };
+    }
     case "eth_requestAccounts":
       return { title: "Connect to this site?", rows: [["Site", r.origin], ["Shares", "your Quazar account address"]] };
     case "eth_sendTransaction": {
@@ -2354,6 +2583,25 @@ export function describeRequest(r: DappRequest): { title: string; rows: [string,
       try {
         if (m.startsWith("0x")) text = new TextDecoder().decode(Uint8Array.from((m.slice(2).match(/../g) ?? []).map((b) => parseInt(b, 16))));
       } catch {}
+      const siwe = parseSiwe(text);
+      if (siwe) {
+        let host = "";
+        try {
+          host = new URL(r.origin).host;
+        } catch {}
+        const rows: [string, string][] = [
+          ["Site", r.origin],
+          ["Signing in to", siwe.domain],
+          ["Account", siwe.address],
+        ];
+        if (siwe.statement) rows.push(["Statement", siwe.statement]);
+        if (siwe.chainId) rows.push(["Chain", siwe.chainId]);
+        if (siwe.nonce) rows.push(["Nonce", siwe.nonce]);
+        if (siwe.expires) rows.push(["Expires", siwe.expires]);
+        // a sign-in message made for another site is the classic phishing signature
+        if (host && siwe.domain !== host) rows.push(["Warning", `This message is for ${siwe.domain}, but the request comes from ${host}. Don't sign it.`]);
+        return { title: "Sign in with Ethereum", rows };
+      }
       return { title: "Sign message", rows: [["Site", r.origin], ["Message", text]] };
     }
     case "eth_signTypedData_v4": {
@@ -2423,6 +2671,12 @@ export function ApprovalView({
                     <span className="qz-address qz-small">
                       <Address value={v} />
                     </span>
+                  ) : k === "Warning" ? (
+                    <span style={{ color: "var(--stop)", fontWeight: 600 }}>{v}</span>
+                  ) : k === "Account" && isAddress(v) ? (
+                    <span className="qz-address qz-small">
+                      <Address value={v} />
+                    </span>
                   ) : k === "Message" && request.method === "personal_sign" ? (
                     <div className="qz-quote">{v}</div>
                   ) : k === "Message" ? (
@@ -2445,7 +2699,7 @@ export function ApprovalView({
             Reject
           </button>
           <button className="qz-btn go" disabled={busy} onClick={() => run(onApprove)}>
-            {needsDevice ? "Continue on device" : "Connect"}
+            {request.method === "personal_sign" && d.title === "Sign in with Ethereum" ? "Sign in on device" : needsDevice ? "Continue on device" : "Connect"}
           </button>
         </div>
       </div>

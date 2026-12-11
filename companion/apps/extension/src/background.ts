@@ -12,7 +12,7 @@ const PROXIED = new Set([
   "eth_getTransactionCount", "eth_getTransactionReceipt", "eth_maxPriorityFeePerGas", "eth_feeHistory",
   "eth_syncing", "web3_clientVersion",
 ]);
-const NEEDS_APPROVAL = new Set(["eth_requestAccounts", "eth_sendTransaction", "personal_sign", "eth_signTypedData_v4"]);
+const NEEDS_APPROVAL = new Set(["eth_requestAccounts", "eth_sendTransaction", "wallet_sendCalls", "personal_sign", "eth_signTypedData_v4"]);
 
 interface Pending {
   req: DappRequest;
@@ -70,6 +70,22 @@ async function handle(origin: string, method: string, params: any[]): Promise<an
     }
     case "wallet_addEthereumChain":
       throw new RpcError(4200, "Quazar is fixed to its devnet");
+    // EIP-5792: batches of calls in one transaction (one frame each, one VERIFY frame)
+    case "wallet_getCapabilities":
+      return { [`0x${cfg.chainId.toString(16)}`]: { atomic: { status: "supported" } } };
+    case "wallet_getCallsStatus": {
+      const id = String(params?.[0] ?? "");
+      const rc = await new QuazarWallet(cfg).rpc<any>("eth_getTransactionReceipt", [id]).catch(() => null);
+      const ok = rc && (rc.status === undefined || rc.status === "0x1" || rc.status === 1);
+      return {
+        version: "2.0.0",
+        id,
+        chainId: `0x${cfg.chainId.toString(16)}`,
+        atomic: true,
+        status: !rc ? 100 : ok ? 200 : 500,
+        receipts: rc ? [{ logs: rc.logs ?? [], status: ok ? "0x1" : "0x0", blockHash: rc.blockHash, blockNumber: rc.blockNumber, gasUsed: rc.gasUsed, transactionHash: id }] : [],
+      };
+    }
     case "wallet_requestPermissions":
       await handle(origin, "eth_requestAccounts", []);
       return [{ parentCapability: "eth_accounts" }];

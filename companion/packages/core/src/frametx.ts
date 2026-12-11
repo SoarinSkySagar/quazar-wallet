@@ -9,7 +9,7 @@ import { keccak256, toRlp, type Address, type Hex } from "viem";
 export const MODE = { DEFAULT: 0, VERIFY: 1, SENDER: 2 } as const;
 export const SCHEME = { ARBITRARY: 0, SECP256K1: 1, P256: 2 } as const;
 /** A leanSPHINCS signature. */
-export const SIG_LEN = 7740;
+export const SIG_LEN = 5646;
 
 export interface Frame {
   mode: number;
@@ -77,6 +77,6 @@ export function sigHash(tx: FrameTx): Hex {
 export function encodeSigned(tx: FrameTx, signature: Hex | Hex[]): Hex {
   const sigs = Array.isArray(signature) ? signature : [signature];
   if (sigs.length !== (tx.sigCount ?? 1)) throw new Error(`expected ${tx.sigCount ?? 1} signatures`);
-  for (const s of sigs) if ((s.length - 2) / 2 !== SIG_LEN) throw new Error("leanSPHINCS signature must be 7,740 bytes");
+  for (const s of sigs) if ((s.length - 2) / 2 !== SIG_LEN) throw new Error("leanSPHINCS signature must be 5,646 bytes");
   return encode(tx, sigs);
 }

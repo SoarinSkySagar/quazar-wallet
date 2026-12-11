@@ -12,7 +12,7 @@
 //! address is always shown, so the hint can't hide which contract is called.
 
 use crate::frametx::{self, Frame};
-use crate::screen::Row;
+use crate::screen::{Row, Tone};
 
 const TRANSFER: [u8; 4] = [0xa9, 0x05, 0x9c, 0xbb]; // transfer(address,uint256)
 const APPROVE: [u8; 4] = [0x09, 0x5e, 0xa7, 0xb3]; // approve(address,uint256)
@@ -116,6 +116,34 @@ fn amount(w: &[u8; 32]) -> String {
         format!("~10^{}", d.len() - 1)
     } else {
         d
+    }
+}
+
+/// One call as lines of text for a batch review page (every detail the device knows, the address
+/// in full): `(heading, lines)`.
+pub fn page(f: &Frame, hints: &[TokenHint]) -> (String, Vec<(Option<Tone>, String)>) {
+    let hex = |a: &[u8]| -> String { a.iter().map(|x| format!("{x:02x}")).collect() };
+    let eth_line = |v: u128| format!("{}.{:04} ETH", v / 1_000_000_000_000_000_000, (v % 1_000_000_000_000_000_000) / 100_000_000_000_000);
+    match (f.target, f.data_len) {
+        (Some(t), 0) => ("Send".into(), vec![(None, format!("Send {}", eth_line(f.value))), (None, format!("To 0x{}", hex(&t)))]),
+        (None, n) => ("BLIND: deploy".into(), vec![(Some(Tone::Warn), format!("Deploys a contract ({n} bytes of code)"))]),
+        (Some(_), _) => {
+            let v = describe(f, hints);
+            let mut lines: Vec<(Option<Tone>, String)> = Vec::new();
+            if f.value > 0 {
+                lines.push((None, format!("Also sends {}", eth_line(f.value))));
+            }
+            for r in v.rows {
+                match r {
+                    Row::Addr(l, a) => lines.push((None, format!("{l} 0x{}", hex(&a)))),
+                    Row::Kv(k, val) => lines.push((None, format!("{k}: {val}"))),
+                    Row::Text(t) => lines.push((None, t)),
+                    Row::Hex(l, b) => lines.push((None, format!("{l} {}", hex(&b)))),
+                    Row::Warn(t) => lines.push((Some(Tone::Warn), t)),
+                }
+            }
+            (v.heading.to_string(), lines)
+        }
     }
 }
 

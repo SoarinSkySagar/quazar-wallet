@@ -36,8 +36,8 @@ PENDING, BUSY = 7, 8
 JOBS = {0: "idle", 1: "public key", 2: "sign", 3: "status", 4: "keccak probe", 5: "keccak bench", 6: "boot key derivation",
         8: "WAITING FOR APPROVAL on the device screen"}
 # Rough Keccak-f permutation counts per job, for the ETA (software and hardware alike).
-# leanSPHINCS: a key build (top tree) 271,361; a hardened signature two passes of ~245k + checks
-EXPECTED_PERMS = {1: 271_361, 2: 491_030, 6: 271_361}
+# leanSPHINCS: a key build (top tree) ~565,000; a signature ~77,000 + the engine's check
+EXPECTED_PERMS = {1: 565_258, 2: 78_000, 6: 565_258}
 STATUS = {0: "ok", 1: "bad request", 2: "unknown command", 3: "budget exhausted", 4: "signing failed",
           5: "store failed", 6: "no hardware engine", 7: "pending", 8: "busy", 9: "rejected",
           10: "no approval UI"}
@@ -81,7 +81,7 @@ def lanes_to_words(lanes, high_first, bswap):
 def words_to_lanes(w, high_first, bswap):
     w = [int.from_bytes(x.to_bytes(4, "little"), "big") if bswap else x for x in w]
     return [((w[2 * i] << 32) | w[2 * i + 1]) if high_first else ((w[2 * i + 1] << 32) | w[2 * i]) for i in range(25)]
-SIG_LEN = 7740
+SIG_LEN = 5646
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CLI = os.path.join(ROOT, "target", "release", "quazar-lean")
 

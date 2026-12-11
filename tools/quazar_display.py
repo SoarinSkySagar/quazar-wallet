@@ -37,7 +37,7 @@ PENDING, BUSY = 7, 8
 STATUS_TEXT = {1: "bad request", 2: "unknown command", 3: "signature budget exhausted (old firmware)", 4: "signing failed",
                5: "counter store failed", 6: "no hardware engine", 9: "rejected", 10: "no approval UI",
                13: "no PIN", 14: "PIN locked"}
-SIG_LEN = 7740
+SIG_LEN = 5646
 SCALE = 2                  # 240x240 panel shown at 2x
 POLL_S = 0.1
 

@@ -22,7 +22,7 @@ const out = join(ROOT, "tools/.cache/emu-test-core.mjs");
 await build({
   stdin: {
     contents: `export * from "./packages/core/src/index.ts";
-               export { hashMessage, hashTypedData, encodeFunctionData, parseEther, formatEther } from "viem";`,
+               export { hashMessage, hashTypedData, encodeFunctionData, parseEther, parseUnits, formatEther } from "viem";`,
     resolveDir: join(ROOT, "companion"),
     loader: "ts",
   },
@@ -33,7 +33,7 @@ await build({
   logLevel: "silent",
 });
 const core = await import(out);
-const { QuazarWallet, DEFAULT_CONFIG, hashMessage, hashTypedData, encodeFunctionData, parseEther, formatEther } = core;
+const { QuazarWallet, DEFAULT_CONFIG, hashMessage, hashTypedData, encodeFunctionData, parseEther, parseUnits, formatEther } = core;
 
 // ---------------------------------------------------------------- device screen driver
 
@@ -284,12 +284,91 @@ const erc1271 = [{ type: "function", name: "isValidSignature", stateMutability: 
 const valid = async (account, hash, sig) =>
   (await w0.rpc("eth_call", [{ to: account, data: encodeFunctionData({ abi: erc1271, functionName: "isValidSignature", args: [hash, sig] }) }, "latest"])).slice(0, 10) === "0x1626ba7e";
 
+const TOKEN = cfg.tokens[0];
+const tokenBal = (owner) => w0.tokenBalance(TOKEN.address, owner);
+
+await step("batch: 3 transfers (ETH, token, ETH) in one transaction, one VERIFY frame", async () => {
+  expect(!!TOKEN, "no test token in devnet.json: run `make deploy`");
+  await w0.mintTestTokens(TOKEN.address, a0, parseUnits("100", TOKEN.decimals));
+  const before = { eth: BigInt(await w0.rpc("eth_getBalance", [RECIPIENT, "latest"])), tok: await tokenBal(RECIPIENT) };
+  const t = await w0.buildTx([
+    { to: RECIPIENT, value: parseEther("0.01") },
+    w0.tokenTransferCall(TOKEN.address, RECIPIENT, parseUnits("5", TOKEN.decimals)),
+    { to: RECIPIENT, value: parseEther("0.02") },
+  ]);
+  expect(t.frames.filter((f) => f.mode === 1).length === 1, "more than one VERIFY frame");
+  const screensBefore = screens;
+  const tx = await w0.send([
+    { to: RECIPIENT, value: parseEther("0.01") },
+    w0.tokenTransferCall(TOKEN.address, RECIPIENT, parseUnits("5", TOKEN.decimals)),
+    { to: RECIPIENT, value: parseEther("0.02") },
+  ]);
+  expect(tx.success, `frames ${tx.frames.map((f) => f.status).join(", ")}`);
+  expect(tx.frames.length === 4, `expected 1 VERIFY + 3 calls, got ${tx.frames.length} frames`);
+  const after = { eth: BigInt(await w0.rpc("eth_getBalance", [RECIPIENT, "latest"])), tok: await tokenBal(RECIPIENT) };
+  expect(after.eth - before.eth === parseEther("0.03"), "the ETH did not arrive");
+  expect(after.tok - before.tok === parseUnits("5", TOKEN.decimals), "the token did not arrive");
+  // 3 review pages + the approval + 8 PIN digits
+  expect(screens - screensBefore >= 12, `only ${screens - screensBefore} screens answered`);
+  return `block ${tx.blockNumber}, 3 review pages, VERIFY ${tx.frames[0].gasUsed} gas`;
+});
+
+await step("batch rejected on a review page: nothing sent", async () => {
+  const before = await nonceOf(a0);
+  inputs = "left"; // REJECT on the first page
+  const e = await w0.send([{ to: RECIPIENT, value: parseEther("0.01") }, { to: RECIPIENT, value: parseEther("0.01") }]).catch((e) => e);
+  inputs = "right";
+  expect(e?.code === 9, `expected rejected (9), got ${e?.code} ${e?.message}`);
+  expect((await nonceOf(a0)) === before, "nonce moved");
+  return "device status 9, nonce unchanged";
+});
+
+await step("a batch can be sponsored too (one VERIFY frame for the sender, one for the payer)", async () => {
+  const bal = BigInt(await w0.rpc("eth_getBalance", [a1, "latest"]));
+  const calls = [{ to: RECIPIENT, value: parseEther("0.01") }, { to: RECIPIENT, value: parseEther("0.02") }];
+  const req = await w1.requestSponsorship(calls, a0, "e2e sponsored batch");
+  const tx = await w0.sponsor(req);
+  expect(tx.success, "a frame failed");
+  expect((await receipt(tx.hash)).payer.toLowerCase() === a0.toLowerCase(), "wrong payer");
+  const after = BigInt(await w0.rpc("eth_getBalance", [a1, "latest"]));
+  expect(bal - after === parseEther("0.03"), `sender paid ${formatEther(bal - after)} ETH (expected exactly 0.03)`);
+  return `block ${tx.blockNumber}`;
+});
+
+await step("more than 8 calls are refused by the device", async () => {
+  const calls = Array.from({ length: 9 }, () => ({ to: RECIPIENT, value: 1n }));
+  const e = await w0.send(calls).catch((e) => e);
+  expect(e?.code === 1 && /at most 8/.test(e.message), `expected a refusal, got ${e?.code} ${e?.message}`);
+  return "status 1";
+});
+
 await step("personal_sign, valid through ERC-1271", async () => {
   const msg = "Quazar emulator test";
   const sig = await w0.signPersonal(msg);
   expect(await valid(a0, hashMessage(msg), sig), "isValidSignature rejected it");
   expect(!(await valid(a0, hashMessage(msg + "!"), sig)), "accepted for another message");
   return `${(sig.length - 2) / 2} bytes`;
+});
+
+await step("sign in with Ethereum: a long message is read page by page on the device, then signed", async () => {
+  const msg = [
+    "app.example wants you to sign in with your Ethereum account:",
+    a0,
+    "",
+    "Sign in to Example. This only proves you own this account and costs no gas.",
+    "",
+    "URI: https://app.example",
+    "Version: 1",
+    `Chain ID: ${cfg.chainId}`,
+    "Nonce: 32891756",
+    "Issued At: 2026-12-11T10:00:00.000Z",
+  ].join("\n");
+  const before = screens;
+  const sig = await w0.signPersonal(msg);
+  // review pages + the approval + 8 PIN digits
+  expect(screens - before >= 11, `only ${screens - before} screens answered (no review pages?)`);
+  expect(await valid(a0, hashMessage(msg), sig), "isValidSignature rejected it");
+  return `${screens - before} screens, valid through ERC-1271`;
 });
 
 await step("EIP-712 typed data, valid through ERC-1271", async () => {
@@ -347,6 +426,22 @@ await step("multisig 2-of-3: create, fund, propose, approve, execute", async () 
   const bal = BigInt(await w0.rpc("eth_getBalance", [ms, "latest"]));
   expect(bal === parseEther("0.9"), `multisig holds ${formatEther(bal)} ETH`);
   return `${ms}, 0.1 ETH paid out`;
+});
+
+await step("multisig pays out an ERC-20 token: propose transfer, approve, execute", async () => {
+  const w1now = new QuazarWallet(cfg, 1);
+  const { address: ms, tx } = await w1now.createMultisig([a1, a0, OUTSIDER], 2);
+  expect(tx.success, "create failed");
+  await w0.mintTestTokens(TOKEN.address, ms, parseUnits("50", TOKEN.decimals));
+  const t = w1now.tokenTransferCall(TOKEN.address, RECIPIENT, parseUnits("20", TOKEN.decimals));
+  const before = await tokenBal(RECIPIENT);
+  expect((await w1now.send([w1now.multisigCall(ms, "propose", [TOKEN.address, 0n, t.data])])).success, "propose failed");
+  const id = (await w0.multisigInfo(ms)).proposals[0].id;
+  expect((await w0.send([w0.multisigCall(ms, "approve", [BigInt(id)])])).success, "approve failed");
+  expect((await w0.send([w0.multisigCall(ms, "execute", [BigInt(id)])])).success, "execute failed");
+  expect((await tokenBal(RECIPIENT)) - before === parseUnits("20", TOKEN.decimals), "the token payout did not arrive");
+  expect((await tokenBal(ms)) === parseUnits("30", TOKEN.decimals), "the multisig balance is wrong");
+  return `${ms}, 20 ${TOKEN.symbol} paid out`;
 });
 
 stop = true;

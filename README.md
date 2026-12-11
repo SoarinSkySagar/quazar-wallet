@@ -69,7 +69,7 @@ with software keys), `make screens` (every device screen as a PNG, no device nee
 
 | Path | What |
 |---|---|
-| `crates/lean-sphincs` | `quazar-lean-sphincs`: leanSPHINCS signer + verifier (`no_std` + `alloc`), swappable Keccak permutation, checked against the EthLib vectors |
+| `crates/lean-sphincs` | `quazar-lean-sphincs`: leanSPHINCS signer + verifier (`no_std` + `alloc`), swappable Keccak permutation, checked against the specification's known answer |
 | `crates/signer` | `quazar-signer`: wallet policy: BIP-39 seed, per-account keys, domain-separated tx/message signing, fault checks (`no_std`) |
 | `crates/lean-cli` | `quazar-lean` host CLI (public key, sign, verify, ERC-1271 message digest) for tools and tests |
 | `crates/c12` | `quazar-c12`: the earlier SPHINCS- C12 scheme (no longer used to sign); its `hash` module (Keccak sponge, `Permutation`) is the hashing layer of every crate |
@@ -78,31 +78,32 @@ with software keys), `make screens` (every device screen as a PNG, no device nee
 
 ## quazar-lean-sphincs
 
-leanSPHINCS = SLH-DSA (FIPS 205) on keccak256 truncated to 16 bytes, with WOTS+C one-time
-signatures and a three-layer hypertree, as specified in
-[ethereum/EthLib](https://github.com/ethereum/EthLib/tree/master/EthLib/Cryptography/Sphincs)
-(Lean 4, CC0):
+leanSPHINCS = SLH-DSA (FIPS 205) on keccak256 and SHAKE256 with 18-byte hash values, WOTS+C
+one-time signatures and a three-layer hypertree whose top tree the signer prunes, as specified in
+[ethereum/lean-sphincs](https://github.com/ethereum/lean-sphincs) (`formal/Scheme/Spec.lean`,
+Lean 4, MIT OR Apache-2.0; commit f3b25a4):
 
 | n | FORS | WOTS+C | layers | signatures / key | PK | signature | verify | verify gas |
 |---|---|---|---|---|---|---|---|---|
-| 16 | 24 trees × height 10 | 64 chains of 4, digit sum 128 | 8 / 8 / 10 | 2^30 | 32 B | 7,740 B | 515 permutations, constant | ~130k (verifier), 136.7k full VERIFY frame |
+| 18 | 16 trees × height 10 | 36 chains of 16, digit sum 340 | 5 / 5 / 18 (top pruned to 2^10 leaves) | 340,000 | 36 B | 5,646 B | 829 permutations, constant | ~82k (verifier) |
 
 ```rust
-use quazar_lean_sphincs::{verify, Ctx, SigningKey, SoftKeccak};
+use quazar_lean_sphincs::{message_of, verify, Ctx, SigningKey, SoftKeccak};
 
 let mut ctx = Ctx::new(SoftKeccak);              // or a hardware Permutation
-let sk = SigningKey::new(&mut ctx, &sk_seed);    // builds and keeps the top tree (271k permutations)
+let sk = SigningKey::new(&mut ctx, &sk_seed);    // builds and keeps the top tree (~565k permutations)
 let pk = sk.public_key();                         // pk.seed_word(), pk.root_word() -> bytes32
-let sig = sk.sign(&mut ctx, &sig_hash).unwrap();  // deterministic, 225k-268k permutations
-assert!(verify(&mut ctx, &pk, &sig_hash, &sig[..]));
+let sig = sk.sign(&mut ctx, &message_of(&sig_hash)).unwrap();  // deterministic, ~77k permutations, 36-byte message
+assert!(verify(&mut ctx, &pk, &message_of(&sig_hash), &sig[..]));
 ```
 
-- **Checked against the specification:** all 35 EthLib test vectors pass (key generation,
-  signing, and 26 verification cases, including the known answer of leanVM, an independent
-  implementation): `cargo test -p quazar-lean-sphincs`.
-- **On-chain compatible:** `LeanSphincsVerifier.verify(bytes32 pkSeed, bytes32 pkRoot, bytes32
-  message, bytes sig)` accepts the same signatures (Foundry tests use the crate's vectors,
-  including the known answer, and flip every value of a signature).
+- **Checked against the specification:** the known answer of the spec's own tests (seed
+  `80 81 .. 9f`: public key, key-generation intermediates, randomizer, and the whole 5,646-byte
+  signature) is reproduced byte for byte, with the highest top leaf and a flipped root bit also
+  checked: `cargo test -p quazar-lean-sphincs`.
+- **On-chain compatible:** `LeanSphincsVerifier.verify(bytes32 P, bytes32 root, bytes32 m0,
+  bytes32 m1, bytes sig)` (the spec's generated verifier) accepts the same signatures (Foundry
+  tests use the crate's vectors, including the known answer, and flip every value of a signature).
 - **Hardware hook:** all hashing goes through `Permutation::permute(&mut [u64; 25])`, the one
   operation the Baochip-1x combohash SHA3 mode provides; independent hashes go in pairs
   through `permute2`, so the engine and the CPU work in parallel.
@@ -111,10 +112,10 @@ assert!(verify(&mut ctx, &pk, &sig_hash, &sig[..]));
   glitch off the signing path gives a valid signature that makes a one-time key sign two
   values; a test in `crates/signer` shows such a signature verifying) is not caught, to halve
   the signing time.
-- **Stateless:** 2^30 signatures per key, so the wallet keeps no signature counter and has no
-  per-key budget.
+- **Stateless:** 340,000 signatures per key (the standard profile), so the wallet keeps no
+  signature counter and has no per-key budget; rotating the key starts a fresh budget.
 
-The test vectors in `crates/lean-sphincs/tests/vectors/` are copied from EthLib (CC0, see
+The known answer in `crates/lean-sphincs/tests/vectors/` is extracted from the spec repository's tests (see
 `NOTICE.md` there).
 
-**Status:** research prototype, unaudited. leanSPHINCS is a proposal, not a NIST parameter set, and its EthLib specification is still being proven.
+**Status:** research prototype, unaudited. leanSPHINCS is a proposal, not a NIST parameter set, and its specification is under audit and may change.
