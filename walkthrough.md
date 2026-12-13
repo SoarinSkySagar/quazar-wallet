@@ -548,7 +548,7 @@ to the next), then one approval and the PIN. A batch can be sponsored like a sin
    transaction**, so nothing can hide behind the first one. Contract calls it knows are
    shown in full: ERC-20 `transfer` / `approve` / `transferFrom`, ERC-721 and ERC-1155
    transfers, `setApprovalForAll` (with an *EVERY NFT* warning), WETH wrap / unwrap,
-   multisig actions, key switches. Anything it can't decode gets an amber **BLIND** heading.
+   multisig actions, key switches. Calls with an ERC-7730 descriptor in the signed release (tuples, arrays, enums, dates, amounts and inner calls are read on the device; typed data is not yet) are read in the descriptor's words (every descriptor is proven by a Merkle proof to a root the firmware's release key signed; the contract address is always shown). Anything else it can't decode gets an amber **BLIND** heading.
    **Token names:** the device doesn't know tokens, so the wallet reads `symbol()` and
    `decimals()` from the token contract and sends them along; the device then shows
    *1.5 USDC\** and notes that the name and decimals come from the app. The token's address
@@ -1017,6 +1017,7 @@ progress, and the client polls `RESULT` (0x20) until the job finishes.
 | 0x0E | SET_PIN | choose the signing PIN on the device, or change it (current PIN first) |
 | 0x0F | RESET_PIN | forgot it: this wallet's 24 words on the device, then a new PIN |
 | 0x13 | SET_HOME | balance and address for the home screen; the device checks the address against its key |
+| 0x17 | SET_CLEAR_ROOT | empty, or root (32) and the release key's signature (5,646 bytes): the root of the clear-signing descriptors (ERC-7730); taken only if the firmware's built-in release key signed it |
 | 0x16 | SHOW_KEY | account u32, generation u32: the PIN, then that key's 32 secret bytes as hex on the device's screen only |
 | 0x15 | NEW_WALLET | a device with no wallet makes one and shows its 24 words on its own screen; every command that needs the seed answers NO_WALLET (15) until then |
 | 0x14 | SET_ASSET | a token's balance, decimals and symbol for the home screen, shown in place of the ETH balance (an empty symbol goes back to ETH) |

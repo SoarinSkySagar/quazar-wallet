@@ -59,6 +59,7 @@ mod tests {
             data_len: data.len(),
             selector: (data.len() >= 4).then(|| data[..4].try_into().unwrap()),
             head: data[..data.len().min(crate::frametx::HEAD_LEN)].to_vec(),
+            data: data.clone(),
         }
     }
 

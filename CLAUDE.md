@@ -146,6 +146,25 @@ addresses to `companion/packages/core/src/devnet.json`). Chain ID 3151908, endpo
   rotateKey only as the exact checked single call (contract also requires calldatasize 68,
   recordSponsor 36); SIGN_TEST signs a domain-separated digest, never valid on chain; calls
   decoded in `calls.rs`, anything undecodable shown with an amber BLIND heading.
+- Clear signing (ERC-7730, `clear.rs`, `tools/clear-release.mjs`, `clear/*.json`): descriptors are
+  compiled to signed leaves (descriptor / token), Merkle tree (keccak256, sorted pairs), root signed
+  by the **release key** (`tools/.release-seed`, gitignored; leanSPHINCS; its public key is
+  `firmware/.../clear_pk.bin`, committed: a new key means rebuild + reflash). The companion
+  (`core/src/clear.ts`, `clear.json`) sends SET_CLEAR_ROOT (0x17: root + signature, once per device
+  boot) and, with SIGN_TX engine bit 6, the descriptors a transaction needs with their proofs; the
+  device refuses a bundle whose proofs fail, shows a call with a verified descriptor on review pages
+  ("Words from a signed descriptor", the contract address always) and any other call the old way
+  (`calls.rs` or BLIND). `make deploy` re-makes the release (leaves name the devnet's contracts).
+  Supported ERC-7730 (calldata descriptors): `includes`, `$ref` and constants (resolved by the tool),
+  the function's ABI with tuples and arrays (the leaf carries the types; the device walks paths like
+  `orders.[].amount`, `[n]`, `[a:b]`, byte slices, `#.` and group fields over arrays), `@.value/@.to/@.from`,
+  `visible` rules, and the formats raw, addressName, amount, tokenAmount (with threshold messages),
+  date, unit, duration, enum, nftName, tokenTicker, chainId and calldata (inner calls, 2 deep). Not
+  read: EIP-712 typed-data descriptors (typed data is still shown as hashes), `addressName` name
+  lookups (the address is shown), tokenAmount without a token, a few enum/visible forms. On the EF
+  registry (684 files, 15,987 functions) the tool compiles 96.7% (`node tools/clear-release.mjs --stats
+  --registry <checkout>/registry`); the device reads real Aave and Uniswap descriptors in its tests
+  (`clear/registry.rs`). A token with no signed entry shows raw units with a warning.
 - usb-bao1x drops HID reports written before the host read the previous one (5 ms poll):
   replies are paced at 8 ms/report.
 - Keccak backends measured: CPU 70 us, combohash engine 81 us, BIO core 492 us per permutation;

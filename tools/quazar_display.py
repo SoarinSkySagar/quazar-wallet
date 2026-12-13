@@ -28,6 +28,7 @@ MSG = 0x51
 CMD_VERSION, CMD_PUBKEY, CMD_INFO, CMD_SIGN_TX, CMD_SIGN_MESSAGE, CMD_RESULT = 0x01, 0x02, 0x05, 0x06, 0x07, 0x20
 CMD_SET_HOME = 0x13
 CMD_SET_ASSET = 0x14
+CMD_SET_CLEAR_ROOT = 0x17
 CMD_SIGN_SPONSOR, CMD_SECURITY = 0x08, 0x09
 CMD_SHOW_PHRASE, CMD_RESTORE, CMD_WIPE, CMD_PASSPHRASE = 0x0A, 0x0B, 0x0C, 0x0D
 CMD_NEW_WALLET, CMD_SHOW_KEY = 0x15, 0x16
@@ -331,12 +332,16 @@ def api(dev, method, params):
                 + int(params.get("amount", "0")).to_bytes(16, "big") + str(params.get("symbol", "")).encode("ascii"))
         call_job(dev, CMD_SET_ASSET, body)
         return {}
+    if method == "device.setClearRoot":
+        # the clear-signing release root (with the release key's signature), or ask which root is in force
+        body = unhex(params["root"]) + unhex(params["signature"]) if params.get("root") else b""
+        return {"root": "0x" + call_job(dev, CMD_SET_CLEAR_ROOT, body).hex()}
     if method == "device.status":
         # leanSPHINCS keys are stateless: no signature count, just "is the device there"
         call_job(dev, CMD_VERSION)
         return {}
     if method == "device.signTx":
-        engine = int(params.get("engine", 2)) & 0x7F
+        engine = int(params.get("engine", 2)) & 0x3F
         hints = b""
         if params.get("tokens"):
             # token symbol + decimals the app read on chain; the device shows them as "from the app"
@@ -346,7 +351,13 @@ def api(dev, method, params):
                 h += unhex(t["address"]) + bytes([int(t["decimals"]), len(sym)]) + sym
             engine |= 0x80
             hints = struct.pack(">H", len(h)) + h
-        p = call_job(dev, CMD_SIGN_TX, path(params) + bytes([engine]) + hints + unhex(params["preimage"]))
+        clear = b""
+        if params.get("clear"):
+            # descriptors with Merkle proofs to the signed release root (SET_CLEAR_ROOT): the device checks them
+            c = unhex(params["clear"])
+            engine |= 0x40
+            clear = struct.pack(">H", len(c)) + c
+        p = call_job(dev, CMD_SIGN_TX, path(params) + bytes([engine]) + hints + clear + unhex(params["preimage"]))
         vh, ms = struct.unpack(">II", p[:8])
         return {"verifyHashes": vh, "ms": ms, "sigHash": "0x" + p[8:40].hex(),
                 "signature": "0x" + p[40:40 + SIG_LEN].hex()}

@@ -117,6 +117,7 @@ contracts: ## build the contracts (forge build)
 
 deploy: contracts ## deploy missing contracts to the running devnet, update the companion config
 	node $(ROOT)/tools/deploy.mjs --funded $(FUNDED)
+	node $(ROOT)/tools/clear-release.mjs
 
 ## ---- firmware (Xous app on the Dabao) ---------------------------------
 

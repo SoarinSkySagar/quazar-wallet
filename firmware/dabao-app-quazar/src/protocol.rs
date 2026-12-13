@@ -20,6 +20,7 @@
 //! | 0x13 | SET_HOME       | account u32, balance u128 (wei), address (20), factory (20), verifier (20), account init code | - (the home screen shows the balance and the address; the device recomputes the address from its own key when it knows it, and refuses to show one that differs) |
 //! | 0x16 | SHOW_KEY       | account u32, generation u32       | - (PIN first, then the key's 32 secret bytes as hex on the device's screen only) |
 //! | 0x15 | NEW_WALLET     | -                                 | - (a device with no wallet makes one and shows its 24 words on its own screen; NO_WALLET (15) from every other command until then) |
+//! | 0x17 | SET_CLEAR_ROOT | empty, or root (32) and the release key's signature (5,646) | the root in force (32 bytes, zeros: none); a root is taken only if the signature verifies under the release key built into the firmware (clear.rs) |
 //! | 0x14 | SET_ASSET      | account u32, decimals u8, amount u128 (smallest unit), symbol (UTF-8, 0..=11 bytes) | - (the home screen shows this token's balance in place of the ETH one; an empty symbol goes back to ETH) |
 //! | 0x09 | GET_SECURITY   | -                                 | version u8 (3), chip u8, developer u8, paranoid u8, require_pq u8, possible_attacks u32, seed storage u8 (0 plain, 1 wrapped with the chip key, 2 host file), pin_set u8, pin_tries_left u8, passphrase u8, wallet u8 (0: brand new or erased), firmware id (UTF-8 `git describe`) |
 //! | 0x0A | SHOW_PHRASE    | -                                 | "shown": the PIN again, then the 24 words on the device screen (never sent to the host) |
@@ -85,6 +86,7 @@ pub const CMD_KECCAK_BENCH: u8 = 0x11;
 pub const CMD_BIO_SELFTEST: u8 = 0x12;
 pub const CMD_SET_HOME: u8 = 0x13;
 pub const CMD_SET_ASSET: u8 = 0x14;
+pub const CMD_SET_CLEAR_ROOT: u8 = 0x17;
 pub const CMD_RESULT: u8 = 0x20;
 pub const CMD_DISPLAY_POLL: u8 = 0x30;
 pub const CMD_DISPLAY_INPUT: u8 = 0x31;

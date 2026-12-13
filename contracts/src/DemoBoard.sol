@@ -26,6 +26,33 @@ contract DemoBoard {
         emit Posted(msg.sender, id, text);
     }
 
+    struct Tip {
+        address who;
+        uint256 cents;
+    }
+
+    event Tipped(address indexed from, address indexed who, uint256 cents);
+
+    /// Several notes in one call (an array argument).
+    function postMany(string[] calldata texts) external {
+        require(texts.length > 0 && texts.length <= 8, "1 to 8 notes");
+        for (uint256 i; i < texts.length; i++) {
+            require(bytes(texts[i]).length > 0 && bytes(texts[i]).length <= 140, "1 to 140 bytes");
+            notes.push(Note(msg.sender, uint64(block.timestamp), texts[i]));
+            emit Posted(msg.sender, notes.length - 1, texts[i]);
+        }
+    }
+
+    /// A note with tips for some people (an array of tuples and a string).
+    function postWithTips(Tip[] calldata tips, string calldata text) external {
+        require(tips.length <= 8 && bytes(text).length > 0 && bytes(text).length <= 140, "bad call");
+        notes.push(Note(msg.sender, uint64(block.timestamp), text));
+        emit Posted(msg.sender, notes.length - 1, text);
+        for (uint256 i; i < tips.length; i++) {
+            emit Tipped(msg.sender, tips[i].who, tips[i].cents);
+        }
+    }
+
     function bump() external {
         bumps[msg.sender]++;
         emit Bumped(msg.sender, ++totalBumps);

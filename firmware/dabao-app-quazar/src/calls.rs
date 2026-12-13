@@ -366,6 +366,7 @@ mod tests {
             data_len: data.len(),
             selector: Some(sel),
             head: data[..data.len().min(frametx::HEAD_LEN)].to_vec(),
+            data: data.clone(),
         }
     }
     fn addr_word(a: u8) -> [u8; 32] {

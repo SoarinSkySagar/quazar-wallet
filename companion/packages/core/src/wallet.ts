@@ -1,3 +1,4 @@
+import { clearBundle, clearRelease } from "./clear";
 import {
   createWalletClient,
   decodeEventLog,
@@ -610,8 +611,26 @@ export class QuazarWallet {
     return out;
   }
 
+  /** The signed descriptors for `tx`'s calls, with the release root checked into the device first (null: none apply). */
+  private async clearFor(tx: FrameTx): Promise<Hex | null> {
+    const calls = tx.frames.filter((f) => f.target && f.data.length >= 10).map((f) => ({ to: f.target as string, data: f.data }));
+    const bundle = clearBundle(this.cfg.chainId, calls);
+    if (!bundle) return null;
+    try {
+      const { root } = await this.bridge<{ root: Hex }>("device.setClearRoot", {});
+      if (root.toLowerCase() !== clearRelease.root.toLowerCase()) {
+        await this.bridge("device.setClearRoot", { root: clearRelease.root, signature: clearRelease.signature });
+      }
+      return bundle;
+    } catch {
+      // an older firmware, or one built with another release key: the calls are shown the old way
+      return null;
+    }
+  }
+
   private async signAsSender(tx: FrameTx, onStatus?: (s: string) => void) {
     const tokens = await this.tokenHints(tx);
+    const clear = await this.clearFor(tx);
     onStatus?.("Approve on the Quazar device screen...");
     const signed = await this.bridge<{ signature: Hex; sigHash: Hex; ms: number }>("device.signTx", {
       account: this.account,
@@ -619,6 +638,7 @@ export class QuazarWallet {
       engine: this.cfg.engine,
       preimage: sigHashPreimage(tx),
       ...(tokens.length ? { tokens } : {}),
+      ...(clear ? { clear } : {}),
     });
     onStatus?.(`Signed on the device in ${(signed.ms / 1000).toFixed(1)} s`);
     return signed;

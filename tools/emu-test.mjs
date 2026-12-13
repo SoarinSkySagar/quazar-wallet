@@ -11,6 +11,7 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import net from "node:net";
+import { readFileSync } from "node:fs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const BRIDGE = Number(process.argv[process.argv.indexOf("--bridge") + 1] || 7620) || 7620;
@@ -311,6 +312,59 @@ await step("batch: 3 transfers (ETH, token, ETH) in one transaction, one VERIFY 
   // 3 review pages + the approval + 8 PIN digits
   expect(screens - screensBefore >= 12, `only ${screens - screensBefore} screens answered`);
   return `block ${tx.blockNumber}, 3 review pages, VERIFY ${tx.frames[0].gasUsed} gas`;
+});
+
+await step("clear signing: a signed descriptor puts the call in words (DemoBoard.post)", async () => {
+  const board = JSON.parse(readFileSync(join(ROOT, "companion/packages/core/src/devnet.json"), "utf8")).contracts.demoBoard;
+  expect(!!board, "no demoBoard in devnet.json: run `make deploy`");
+  const boardAbi = [
+    { type: "function", name: "post", stateMutability: "nonpayable", inputs: [{ type: "string" }], outputs: [{ type: "uint256" }] },
+    { type: "function", name: "noteCount", stateMutability: "view", inputs: [], outputs: [{ type: "uint256" }] },
+  ];
+  const count = async () => BigInt(await w0.rpc("eth_call", [{ to: board, data: encodeFunctionData({ abi: boardAbi, functionName: "noteCount" }) }, "latest"]));
+  const before = await count();
+  const screensBefore = screens;
+  const tx = await w0.send([{ to: board, data: encodeFunctionData({ abi: boardAbi, functionName: "post", args: ["hello from the emulator"] }) }]);
+  expect(tx.success, `frames ${tx.frames.map((f) => f.status).join(", ")}`);
+  expect((await count()) === before + 1n, "the note was not posted");
+  // the review page of the descriptor's words, then the approval, then 8 PIN digits
+  expect(screens - screensBefore >= 10, `only ${screens - screensBefore} screens answered (no review page?)`);
+  return `block ${tx.blockNumber}, ${screens - screensBefore} screens (a review page of the descriptor's words)`;
+});
+
+await step("clear signing: arrays and tuples (DemoBoard.postMany, postWithTips) read on the device", async () => {
+  const board = JSON.parse(readFileSync(join(ROOT, "companion/packages/core/src/devnet.json"), "utf8")).contracts.demoBoard;
+  const abi = [
+    { type: "function", name: "postMany", stateMutability: "nonpayable", inputs: [{ type: "string[]" }], outputs: [] },
+    { type: "function", name: "postWithTips", stateMutability: "nonpayable", inputs: [{ type: "tuple[]", components: [{ name: "who", type: "address" }, { name: "cents", type: "uint256" }] }, { type: "string" }], outputs: [] },
+    { type: "function", name: "noteCount", stateMutability: "view", inputs: [], outputs: [{ type: "uint256" }] },
+  ];
+  const count = async () => BigInt(await w0.rpc("eth_call", [{ to: board, data: encodeFunctionData({ abi, functionName: "noteCount" }) }, "latest"]));
+  const before = await count();
+  let screensBefore = screens;
+  let tx = await w0.send([{ to: board, data: encodeFunctionData({ abi, functionName: "postMany", args: [["first note", "second note", "third note"]] }) }]);
+  expect(tx.success, `postMany: frames ${tx.frames.map((f) => f.status).join(", ")}`);
+  const pagesMany = screens - screensBefore;
+  screensBefore = screens;
+  tx = await w0.send([
+    { to: board, data: encodeFunctionData({ abi, functionName: "postWithTips", args: [[{ who: RECIPIENT, cents: 250n }, { who: a1, cents: 1000n }], "thanks both"] }) },
+  ]);
+  expect(tx.success, `postWithTips: frames ${tx.frames.map((f) => f.status).join(", ")}`);
+  const pagesTips = screens - screensBefore;
+  expect((await count()) === before + 4n, "the notes were not posted");
+  // each call: review pages of its words (a note per line, a tip block per person), the approval, 8 PIN digits
+  expect(pagesMany >= 10 && pagesTips >= 10, `screens answered ${pagesMany} / ${pagesTips}`);
+  return `postMany ${pagesMany} screens, postWithTips ${pagesTips} screens`;
+});
+
+await step("clear signing: a release root the firmware's key didn't sign is refused", async () => {
+  const { clearRelease } = core;
+  const flipped = clearRelease.signature.slice(0, 200) + (clearRelease.signature[200] === "0" ? "1" : "0") + clearRelease.signature.slice(201);
+  const e = await w0.bridge("device.setClearRoot", { root: clearRelease.root, signature: flipped }).catch((e) => e);
+  expect(e instanceof Error, "a tampered signature was accepted");
+  const ok = await w0.bridge("device.setClearRoot", { root: clearRelease.root, signature: clearRelease.signature });
+  expect(ok.root.toLowerCase() === clearRelease.root.toLowerCase(), "the real release was refused");
+  return "tampered signature refused, the release's accepted";
 });
 
 await step("batch rejected on a review page: nothing sent", async () => {

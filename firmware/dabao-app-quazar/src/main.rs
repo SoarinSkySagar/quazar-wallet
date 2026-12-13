@@ -18,6 +18,7 @@ mod bioproto;
 #[cfg(target_os = "xous")]
 mod hwkeccak;
 mod calls;
+mod clear;
 mod flows;
 mod keypolicy;
 #[cfg(all(target_os = "xous", feature = "board-dabao"))]
@@ -200,7 +201,13 @@ struct App {
     home: Option<(u32, screen::Home)>,
     /// The token the app picked for the home screen's balance, and the account it is for.
     asset: Option<(u32, screen::AssetView)>,
+    /// The release root of the clear-signing descriptors (SET_CLEAR_ROOT), once its signature
+    /// by the release key built into this firmware checked out. Kept in RAM only.
+    clear_root: Option<[u8; 32]>,
 }
+
+/// The release key's public key (leanSPHINCS, 36 bytes): the signer of the descriptors this device reads.
+const CLEAR_PK: &[u8] = include_bytes!("clear_pk.bin");
 
 /// Keccak-f[1600] permutations of one signing pass (~77k: the FORS trees, two lower hypertree
 /// trees, and the randomizer and WOTS+C counter searches), for the signing screen's bar.
@@ -212,6 +219,19 @@ const MAX_BATCH: usize = 8;
 /// A long text message is read in pages of this many lines, up to this many pages.
 const MESSAGE_PAGE_LINES: usize = 7;
 const MESSAGE_PAGES: usize = 10;
+
+/// A clear-signed call's lines as review pages: the lines wrapped to the screen, a page of
+/// [`MESSAGE_PAGE_LINES`] each, the heading numbered when there are several pages.
+fn clear_review_pages(heading: &str, lines: &[(Option<Tone>, String)]) -> Vec<(String, Vec<(Option<Tone>, String)>)> {
+    let wrapped: Vec<(Option<Tone>, String)> =
+        lines.iter().flat_map(|(t, l)| screen::wrap_lines(l).into_iter().map(move |w| (*t, w))).collect();
+    let n = wrapped.len().div_ceil(MESSAGE_PAGE_LINES).max(1);
+    wrapped
+        .chunks(MESSAGE_PAGE_LINES)
+        .enumerate()
+        .map(|(i, c)| (if n > 1 { format!("{heading} ({}/{n})", i + 1) } else { heading.to_string() }, c.to_vec()))
+        .collect()
+}
 
 impl App {
     /// The public key of `path`, building its key first if needed (a key generation: the
@@ -493,8 +513,9 @@ impl App {
         let (Some(path), true) = (Self::path(payload), payload.len() > 9) else {
             return protocol::error(Status::BadRequest, "expected account u32, generation u32, engine u8, unsigned tx");
         };
-        // engine byte bit 7: token hints follow (u16 length, then calls::parse_hints)
-        let (engine, mut rest) = (payload[8] & 0x7f, &payload[9..]);
+        // engine byte bit 7: token hints follow (u16 length, then calls::parse_hints); bit 6: a
+        // clear-signing bundle follows them (u16 length, then clear::Bundle: descriptors with proofs)
+        let (engine, mut rest) = (payload[8] & 0x3f, &payload[9..]);
         let mut hints = Vec::new();
         if payload[8] & 0x80 != 0 {
             let Some(n) = rest.get(..2).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize) else {
@@ -503,6 +524,20 @@ impl App {
             match rest.get(2..2 + n).and_then(calls::parse_hints) {
                 Some(h) => hints = h,
                 None => return protocol::error(Status::BadRequest, "token hints: malformed"),
+            }
+            rest = &rest[2 + n..];
+        }
+        let mut bundle = clear::Bundle::default();
+        if payload[8] & 0x40 != 0 {
+            let Some(n) = rest.get(..2).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize) else {
+                return protocol::error(Status::BadRequest, "clear signing bundle: missing length");
+            };
+            let Some(root) = self.clear_root else {
+                return protocol::error(Status::BadRequest, "clear signing bundle without a signed release root (SET_CLEAR_ROOT first)");
+            };
+            match rest.get(2..2 + n).and_then(|b| clear::Bundle::parse(b, &root)) {
+                Some(b) => bundle = b,
+                None => return protocol::error(Status::BadRequest, "clear signing bundle: malformed or not from the signed release"),
             }
             rest = &rest[2 + n..];
         }
@@ -544,6 +579,8 @@ impl App {
                 return protocol::error(Status::BadRequest, "rotateKey to a key that is not this account's next key on this device: refused");
             }
         }
+        // each call in the words of its signed descriptor, where the bundle has one that fits
+        let clear_pages: Vec<Option<clear::Rendered>> = calls.iter().map(|f| clear::render(&bundle, tx.chain_id, tx.sender, f)).collect();
         let mut rows = Vec::new();
         let mut big_value = true;
         let (tag, heading) = match first {
@@ -559,6 +596,13 @@ impl App {
             Some(f) if f.target.is_none() => {
                 rows.push(Row::Kv("Code", format!("{} bytes", f.data_len)));
                 ("DEPLOY", "BLIND: deploy a contract")
+            }
+            // a call with a signed descriptor: its words, each on a review page before this screen
+            Some(f) if clear_pages.first().is_some_and(|p| p.is_some()) => {
+                let r = clear::render(&bundle, tx.chain_id, tx.sender, f).unwrap();
+                big_value = total > 0;
+                rows.push(Row::Kv("Action", r.intent.clone()));
+                ("CLEAR", "Approve")
             }
             // a contract call: decoded where the device knows it, marked BLIND where not
             Some(f) => {
@@ -600,17 +644,26 @@ impl App {
             screen
         };
         let pages: Vec<(String, Vec<(Option<Tone>, String)>)> =
-            if batch && rotation.is_none() {
+            if rotation.is_some() {
+                Vec::new()
+            } else if batch {
                 calls
                     .iter()
+                    .zip(&clear_pages)
                     .enumerate()
-                    .map(|(i, f)| {
-                        let (h, lines) = calls::page(f, &hints);
-                        (format!("Call {} of {}: {h}", i + 1, calls.len()), lines)
+                    .flat_map(|(i, (f, r))| match r {
+                        Some(r) => clear_review_pages(&format!("Call {} of {}: {}", i + 1, calls.len(), r.intent), &r.lines),
+                        None => {
+                            let (h, lines) = calls::page(f, &hints);
+                            vec![(format!("Call {} of {}: {h}", i + 1, calls.len()), lines)]
+                        }
                     })
                     .collect()
             } else {
-                Vec::new()
+                match clear_pages.first() {
+                    Some(Some(r)) => clear_review_pages(&r.intent, &r.lines),
+                    _ => Vec::new(),
+                }
             };
         match self.approve_pages_and_sign(path, engine, pages, screen, SignWhat::Tx(FrameTxSigHash::from_host_unverified(hash))) {
             Ok((s, ms)) => {
@@ -801,6 +854,23 @@ impl App {
         self.home = Some((account, screen::Home { balance: Some(balance), address: Some(address), address_ok, app_seen: true, asset: None }));
         self.refresh_idle(KeyPath::new(account, self.idle_path.generation));
         protocol::response(Status::Ok, &[address_ok.map_or(2, |ok| ok as u8)])
+    }
+
+    /// SET_CLEAR_ROOT: empty payload answers the root in force (32 zero bytes: none). Otherwise
+    /// root (32) and the release key's signature (5,646 bytes): the root is taken only if the
+    /// signature verifies under the key built into this firmware.
+    fn set_clear_root(&mut self, p: &[u8]) -> Vec<u8> {
+        if p.is_empty() {
+            return protocol::response(Status::Ok, &self.clear_root.unwrap_or([0; 32]));
+        }
+        let Some(root) = p.get(..32).and_then(|r| <[u8; 32]>::try_from(r).ok()) else {
+            return protocol::error(Status::BadRequest, "expected root (32), signature");
+        };
+        if !clear::verify_release(CLEAR_PK, &root, &p[32..]) {
+            return protocol::error(Status::BadRequest, "the descriptor release is not signed by this firmware's release key");
+        }
+        self.clear_root = Some(root);
+        protocol::response(Status::Ok, &root)
     }
 
     /// SET_ASSET: which token the home screen shows in place of the ETH balance (kept apart from
@@ -1280,6 +1350,7 @@ impl transport::Handler for App {
             protocol::CMD_BIO_SELFTEST => Self::bio_selftest(),
             protocol::CMD_SET_HOME => self.set_home(payload),
             protocol::CMD_SET_ASSET => self.set_asset(payload),
+            protocol::CMD_SET_CLEAR_ROOT => self.set_clear_root(payload),
             _ => protocol::error(Status::UnknownCommand, "unknown command"),
         }
     }
@@ -1292,7 +1363,7 @@ fn job_of(cmd: u8) -> u8 {
         protocol::CMD_KECCAK_PROBE => 4,
         protocol::CMD_KECCAK_BENCH => 5,
         protocol::CMD_BIO_SELFTEST => 12,
-        protocol::CMD_SET_HOME | protocol::CMD_SET_ASSET => 3,
+        protocol::CMD_SET_HOME | protocol::CMD_SET_ASSET | protocol::CMD_SET_CLEAR_ROOT => 3,
         protocol::CMD_GET_INFO | protocol::CMD_GET_SECURITY => 7,
         protocol::CMD_SHOW_PHRASE
         | protocol::CMD_SHOW_KEY
@@ -1457,6 +1528,7 @@ fn main() -> ! {
                 idle_path: KeyPath::new(0, 0),
                 home: None,
                 asset: None,
+                clear_root: None,
             };
             JOB.store(6, Ordering::Relaxed);
             let t = Instant::now();

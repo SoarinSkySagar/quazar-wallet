@@ -58,3 +58,4 @@ screens/
 
 # ---- tool caches ----
 tools/.cache/
+tools/.release-seed

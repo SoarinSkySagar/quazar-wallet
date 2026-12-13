@@ -1,0 +1,141 @@
+{
+  "$schema": "https://eips.ethereum.org/assets/eip-7730/erc7730-v1.schema.json",
+  "context": {
+    "$id": "Quazar demo board",
+    "contract": {
+      "deployments": [
+        {
+          "chainId": 3151908,
+          "address": "$demoBoard"
+        }
+      ],
+      "abi": [
+        {
+          "type": "function",
+          "name": "post",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            {
+              "name": "text",
+              "type": "string"
+            }
+          ],
+          "outputs": [
+            {
+              "name": "id",
+              "type": "uint256"
+            }
+          ]
+        },
+        {
+          "type": "function",
+          "name": "bump",
+          "stateMutability": "nonpayable",
+          "inputs": [],
+          "outputs": []
+        },
+        {
+          "type": "function",
+          "name": "postMany",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            {
+              "name": "texts",
+              "type": "string[]"
+            }
+          ],
+          "outputs": []
+        },
+        {
+          "type": "function",
+          "name": "postWithTips",
+          "stateMutability": "nonpayable",
+          "inputs": [
+            {
+              "name": "tips",
+              "type": "tuple[]",
+              "components": [
+                {
+                  "name": "who",
+                  "type": "address"
+                },
+                {
+                  "name": "cents",
+                  "type": "uint256"
+                }
+              ]
+            },
+            {
+              "name": "text",
+              "type": "string"
+            }
+          ],
+          "outputs": []
+        }
+      ]
+    }
+  },
+  "metadata": {
+    "owner": "Quazar demo",
+    "contractName": "DemoBoard"
+  },
+  "display": {
+    "formats": {
+      "post(string text)": {
+        "intent": "Post a note",
+        "fields": [
+          {
+            "path": "text",
+            "label": "Note",
+            "format": "raw"
+          }
+        ]
+      },
+      "bump()": {
+        "intent": "Bump the counter",
+        "fields": []
+      },
+      "postMany(string[] texts)": {
+        "intent": "Post several notes",
+        "fields": [
+          {
+            "path": "texts.[]",
+            "label": "Note",
+            "format": "raw"
+          }
+        ]
+      },
+      "postWithTips((address who,uint256 cents)[] tips,string text)": {
+        "intent": "Post a note with tips",
+        "fields": [
+          {
+            "path": "text",
+            "label": "Note",
+            "format": "raw"
+          },
+          {
+            "path": "tips.[]",
+            "label": "Tip",
+            "fields": [
+              {
+                "path": "who",
+                "label": "To",
+                "format": "addressName"
+              },
+              {
+                "path": "cents",
+                "label": "Amount",
+                "format": "unit",
+                "params": {
+                  "decimals": 2,
+                  "base": "USD",
+                  "prefix": true
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}
