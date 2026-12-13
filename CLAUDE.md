@@ -165,6 +165,20 @@ addresses to `companion/packages/core/src/devnet.json`). Chain ID 3151908, endpo
   registry (684 files, 15,987 functions) the tool compiles 96.7% (`node tools/clear-release.mjs --stats
   --registry <checkout>/registry`); the device reads real Aave and Uniswap descriptors in its tests
   (`clear/registry.rs`). A token with no signed entry shows raw units with a warning.
+- Tripwire (`tripwire.rs`, TRIPWIRE 0x18): a wire between PC11 (sender, header pin 4) and PC10
+  (receiver, pin 5). The device drives 64 random bits (TRNG, fresh every test) on the sender and the
+  receiver must read the same pattern; a cut, held, shorted or floating wire fails (2^-64 to pass by
+  chance). Opt-in: the companion arms it (Settings, Tripwire; only with a PIN set and a wire that
+  reads right), disarm needs the PIN on the device. Armed, it is tested at boot, every 3 s while idle
+  (the worker's `recv_timeout`), before every command that is not VERSION/INFO/SECURITY/TRIPWIRE/
+  RESET_PIN, and again right after the PIN before a signature leaves. A failed test **trips**: state
+  saved in slot 314 (`tripwire::SLOT`), the PIN tries burned on the one-way counter
+  (`storage::burn_pin_tries`, same lock as five wrong PINs), locked screen, every other command
+  answers status 16. Unlock = PIN reset with the 24 words, and only while the wire reads right
+  (`tripwire::reset`); with it still broken the owner may disarm at that screen. Hardware pins are
+  compile-checked only (no wire fitted yet); the emulator's `SimWire` reads noise while
+  `<QUAZAR_STATE>.tripwire-cut` exists (emu-test cuts it). Not covered: an attacker who relays the
+  sender's pattern in real time, or who edits the keystore slots (the lock rests on the one-way counter).
 - usb-bao1x drops HID reports written before the host read the previous one (5 ms poll):
   replies are paced at 8 ms/report.
 - Keccak backends measured: CPU 70 us, combohash engine 81 us, BIO core 492 us per permutation;

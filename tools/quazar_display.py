@@ -29,6 +29,7 @@ CMD_VERSION, CMD_PUBKEY, CMD_INFO, CMD_SIGN_TX, CMD_SIGN_MESSAGE, CMD_RESULT = 0
 CMD_SET_HOME = 0x13
 CMD_SET_ASSET = 0x14
 CMD_SET_CLEAR_ROOT = 0x17
+CMD_TRIPWIRE = 0x18
 CMD_SIGN_SPONSOR, CMD_SECURITY = 0x08, 0x09
 CMD_SHOW_PHRASE, CMD_RESTORE, CMD_WIPE, CMD_PASSPHRASE = 0x0A, 0x0B, 0x0C, 0x0D
 CMD_NEW_WALLET, CMD_SHOW_KEY = 0x15, 0x16
@@ -336,6 +337,11 @@ def api(dev, method, params):
         # the clear-signing release root (with the release key's signature), or ask which root is in force
         body = unhex(params["root"]) + unhex(params["signature"]) if params.get("root") else b""
         return {"root": "0x" + call_job(dev, CMD_SET_CLEAR_ROOT, body).hex()}
+    if method == "device.tripwire":
+        # the tripwire: status (armed, tripped, whether the wire reads right), arm, disarm (PIN on the device)
+        act = {"status": 0, "arm": 1, "disarm": 2}[params.get("action", "status")]
+        p = call_job(dev, CMD_TRIPWIRE, bytes([act]), wait=900 if act == 2 else 60)
+        return {"armed": bool(p[0]), "tripped": bool(p[1]), "wireOk": bool(p[2])}
     if method == "device.status":
         # leanSPHINCS keys are stateless: no signature count, just "is the device there"
         call_job(dev, CMD_VERSION)
@@ -422,7 +428,10 @@ def serve_http(dev, port, status):
                 return
             try:
                 req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+                t0 = time.time()
                 result = api(dev, req.get("method", ""), req.get("params", {}))
+                # one line per browser request: what was asked and how long the device took
+                print(f"[{time.strftime('%H:%M:%S')}] {req.get('method')} {json.dumps(req.get('params', {}))[:80]} -> {time.time() - t0:.1f} s", flush=True)
                 self._headers(200, ok_origin)
                 self.wfile.write(json.dumps({"result": result}).encode())
             except DeviceError as e:

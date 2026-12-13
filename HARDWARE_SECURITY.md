@@ -284,3 +284,17 @@ them.
 | `firmware/dabao-app-quazar/target/firmware-hashes.txt` | the source revision and image hashes of your build |
 | IRIS | photograph the die through its back at about 1050 nm and compare with the published layout ([the IRIS paper](https://arxiv.org/abs/2303.07406)) |
 | `make harden WHAT=paranoid\|require-pq` | the chip's irreversible hardening switches (typed confirmation; see [walkthrough 10.6](walkthrough.md#106-hardening-switches-irreversible)) |
+
+## Tripwire (tamper detection)
+
+Fit a wire from pin 4 (PC11) to pin 5 (PC10) of the Dabao, routed so that opening the case cuts it,
+and arm it in the companion (Settings, Tripwire). The device then sends a fresh random 64-bit pattern
+on one pin and checks that the other reads exactly the same: at start, every few seconds while idle,
+before every command, and again right before a signature is released. A cut, a held or shorted pin or a
+floating line gives another pattern. The device then **locks**: it burns the PIN attempts on the chip's
+one-way counter (the same lock as five wrong PINs, so it survives a restart), shows a locked screen and
+refuses every command except the version, the security report, the tripwire status and the PIN reset.
+The PIN reset (your 24 recovery words, then a new PIN) unlocks it only while the wire reads right again;
+with the wire still broken you can disarm the tripwire at that screen instead. Limits: this detects a
+cut or changed wire, not an attacker who feeds the receiver the sender's pattern in real time, and the
+lock rests on the one-way counter, not on the stored state byte. Not yet tried on hardware.

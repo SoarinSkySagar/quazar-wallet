@@ -1017,6 +1017,7 @@ progress, and the client polls `RESULT` (0x20) until the job finishes.
 | 0x0E | SET_PIN | choose the signing PIN on the device, or change it (current PIN first) |
 | 0x0F | RESET_PIN | forgot it: this wallet's 24 words on the device, then a new PIN |
 | 0x13 | SET_HOME | balance and address for the home screen; the device checks the address against its key |
+| 0x18 | TRIPWIRE | action u8: 0 status, 1 arm, 2 disarm (PIN on the device) | armed, tripped, wire reads right (the tripwire: a wire from PC11 (pin 4) to PC10 (pin 5), tested with random patterns; a failed test locks the device like five wrong PINs, status 16) |
 | 0x17 | SET_CLEAR_ROOT | empty, or root (32) and the release key's signature (5,646 bytes): the root of the clear-signing descriptors (ERC-7730); taken only if the firmware's built-in release key signed it |
 | 0x16 | SHOW_KEY | account u32, generation u32: the PIN, then that key's 32 secret bytes as hex on the device's screen only |
 | 0x15 | NEW_WALLET | a device with no wallet makes one and shows its 24 words on its own screen; every command that needs the seed answers NO_WALLET (15) until then |

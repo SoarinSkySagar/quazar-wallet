@@ -571,6 +571,52 @@ function Menu({ items }: { items: { label: string; onClick: () => void; disabled
   );
 }
 
+function TripwireSection({ wallet }: { wallet: QuazarWallet }) {
+  const { status, busy, run } = useTask();
+  const [t, setT] = useState<{ armed: boolean; tripped: boolean; wireOk: boolean } | null>(null);
+  const [error, setError] = useState("");
+  const load = useCallback(() => {
+    wallet.deviceTripwire("status").then((x) => (setT(x), setError(""))).catch((e) => setError(e?.message ?? String(e)));
+  }, [wallet]);
+  useEffect(load, [load]);
+  const act = (a: "arm" | "disarm", done: string) =>
+    run(async (p) => {
+      p(a === "disarm" ? "Disarm: enter your PIN on the device" : "Arming...");
+      setT(await wallet.deviceTripwire(a));
+      return done;
+    });
+  return (
+    <section className="qz-section">
+      <h1 className="qz-h1">Tripwire</h1>
+      <p className="qz-lede">
+        A wire from pin 4 (PC11) to pin 5 (PC10) of the board. The device sends a fresh random pattern on one pin and checks that the
+        other reads exactly the same. Run the wire so that opening the case cuts it: if the pattern doesn't come back, the device locks
+        like five wrong PINs and only the PIN reset (your 24 words, with the wire back in place) unlocks it.
+      </p>
+      {error ? (
+        <div className="qz-notice warn">{error}</div>
+      ) : !t ? (
+        <div className="qz-empty">Asking the device...</div>
+      ) : (
+        <div className="qz-kv">
+          <span>State</span>
+          <span>{t.tripped ? "Tripped: locked" : t.armed ? "Armed" : "Off"}</span>
+          <span>Wire</span>
+          <span>{t.wireOk ? "Reads right" : "Not connected or broken"}</span>
+        </div>
+      )}
+      <Menu
+        items={[
+          { label: "Arm the tripwire", disabled: busy || !t || t.armed || t.tripped || !t.wireOk, onClick: () => act("arm", "Armed: the device tests the wire now") },
+          { label: "Disarm (PIN on the device)", disabled: busy || !t || !t.armed || t.tripped, onClick: () => act("disarm", "Disarmed") },
+          { label: "Test the wire", disabled: busy, onClick: () => run(async () => (load(), "Tested")) },
+        ]}
+      />
+      <StatusLine s={status} />
+    </section>
+  );
+}
+
 function RecoverySection({
   wallet,
   generation,
@@ -2161,7 +2207,7 @@ export function WalletApp({
   // the home screen (balance, Send / Receive / Sponsor, then these tabs) or one of the three flows
   const [flow, setFlow] = useState<View | null>(incoming ? "sponsor" : null);
   // which group of Settings is open (null: the list of groups)
-  const [group, setGroup] = useState<"key" | "recovery" | "device" | "network" | "sites" | null>(null);
+  const [group, setGroup] = useState<"key" | "recovery" | "device" | "tripwire" | "network" | "sites" | null>(null);
   const [tab, setTab] = useState<Tab>("tokens");
   // the asset Send opens with (set by the Send button on a token's row)
   const [sendAsset, setSendAsset] = useState<Address | "eth" | undefined>();
@@ -2219,7 +2265,10 @@ export function WalletApp({
       const done = (await ds.get<boolean>("setupDone")) || ((await ds.get<AccountEntry[]>("accounts")) ?? []).length > 0;
       if (!live) return;
       setStore((old) => (old && old.id === ds.id ? old : ds));
-      setGate(done ? "ready" : "new");
+      // no "create your wallet" step after the PIN: the home page opens at once, and the account is made on the
+      // devnet in the background (see `ensureAccount` below)
+      void done;
+      setGate("ready");
     })();
     return () => {
       live = false;
@@ -2259,9 +2308,37 @@ export function WalletApp({
   }, [accounts, acct.address, selected, store, gate]);
   // every account the wallet creates is deployed at once (on the devnet the faucet pays), so
   // there is no deploy step to see: a new account appears as "Setting up", then it is ready
-  // first set-up only: Accounts 2 and 3 are made after the home page is up, one at a time, and
-  // each joins the account menu only once the device has made its key
-  const [seedMore, setSeedMore] = useState(false);
+  // The data above is loaded from the first render, while the set-up screens are still up (a device with no
+  // wallet answers "no wallet"): load it again the moment the home page opens, so no old error stays.
+  // The saved accounts are those of the device this store belongs to: after a new wallet they are read again
+  // (the set-up screen's "continue" used to do this), or the old wallet's address would still be shown.
+  useEffect(() => {
+    if (gate !== "ready") return;
+    if (store) loadAccounts(store).then(setAccounts);
+    refresh();
+  }, [gate, store, refresh]);
+  // The device has made Account 1's key; its account contract is deployed on the devnet (the faucet pays) once,
+  // in the background, when the home page first opens: there is no step for it.
+  const ensured = useRef("");
+  useEffect(() => {
+    if (gate !== "ready" || !store || !cfg || !acct.address || ensured.current === acct.address) return;
+    ensured.current = acct.address;
+    (async () => {
+      try {
+        const w = new QuazarWallet(cfg, selected);
+        const st = await w.accountState();
+        if (!st.deployed) await w.deployAccount();
+        await store.set("setupDone", true);
+        refresh();
+      } catch {
+        ensured.current = ""; // the devnet or the device wasn't ready: tried again on the next refresh
+      }
+    })();
+  }, [gate, store, cfg, acct.address, selected, refresh]);
+  // Accounts 2 and 3 used to be made automatically after the first set-up. Each one has the device build a
+  // whole leanSPHINCS key (about 45 s, during which it answers nothing else), so they are made only when
+  // "Add account" asks for them; `seedMore` stays false.
+  const [seedMore] = useState(false);
   const seeding = useRef(false);
   useEffect(() => {
     if (!seedMore || gate !== "ready" || !cfg || !store || seeding.current) return;
@@ -2282,7 +2359,6 @@ export function WalletApp({
           break; // the device is busy or gone: "Add account" in the menu still makes them
         }
       }
-      setSeedMore(false);
     })();
   }, [seedMore, gate, cfg, store]);
   const deployTried = useRef(new Set<string>());
@@ -2315,7 +2391,6 @@ export function WalletApp({
         popup={mode === "popup"}
         onRetry={retry}
         onReady={() => {
-          if (gate === "new") setSeedMore(true);
           if (store) loadAccounts(store).then(setAccounts);
           setGate("ready");
           refresh();
@@ -2379,7 +2454,7 @@ export function WalletApp({
               {flow === "settings" ? (
                 <span className="qz-flowbar-title">
                   {group
-                    ? `Settings · ${{ key: "Signing key", recovery: "Recovery", device: "Device check", network: "Network and device", sites: "Connected sites" }[group]}`
+                    ? `Settings · ${{ key: "Signing key", recovery: "Recovery", tripwire: "Tripwire", device: "Device check", network: "Network and device", sites: "Connected sites" }[group]}`
                     : "Settings"}
                 </span>
               ) : (
@@ -2410,6 +2485,7 @@ export function WalletApp({
                     items={[
                       { label: "Signing key", onClick: () => setGroup("key") },
                       { label: "Recovery", disabled: !deviceUp, onClick: () => setGroup("recovery") },
+                      { label: "Tripwire", disabled: !deviceUp, onClick: () => setGroup("tripwire") },
                       { label: "Device check", onClick: () => setGroup("device") },
                       { label: "Network and device", onClick: () => setGroup("network") },
                       ...(settingsExtra ? [{ label: "Connected sites", onClick: () => setGroup("sites") }] : []),
@@ -2419,6 +2495,7 @@ export function WalletApp({
               )}
               {flow === "settings" && group === "key" && <KeySection wallet={wallet} store={store} acct={acct} refresh={refresh} />}
               {flow === "settings" && group === "device" && <DeviceCheck sec={security.sec} error={security.error} deviceUp={deviceUp} />}
+              {flow === "settings" && group === "tripwire" && deviceUp && <TripwireSection wallet={wallet} />}
               {flow === "settings" && group === "sites" && settingsExtra && <section className="qz-section">{settingsExtra}</section>}
               {flow === "settings" && group === "recovery" && deviceUp && (
                 <RecoverySection

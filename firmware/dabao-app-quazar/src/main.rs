@@ -31,6 +31,7 @@ mod screen;
 mod security;
 mod storage;
 mod transport;
+mod tripwire;
 mod ui;
 
 use flows::Io;
@@ -204,6 +205,10 @@ struct App {
     /// The release root of the clear-signing descriptors (SET_CLEAR_ROOT), once its signature
     /// by the release key built into this firmware checked out. Kept in RAM only.
     clear_root: Option<[u8; 32]>,
+    /// The tripwire: armed and tripped, remembered across restarts (tripwire.rs).
+    tw: tripwire::State,
+    /// The wire's pins, set up when first needed.
+    wire: Option<Box<dyn tripwire::Wire>>,
 }
 
 /// The release key's public key (leanSPHINCS, 36 bytes): the signer of the descriptors this device reads.
@@ -215,6 +220,9 @@ const SIGN_PERMS: u32 = 77_000;
 
 /// Calls in one signed transaction (each is shown on its own page before the approval).
 const MAX_BATCH: usize = 8;
+
+/// How often an idle device tests its tripwire.
+const TRIPWIRE_EVERY: Duration = Duration::from_secs(3);
 
 /// A long text message is read in pages of this many lines, up to this many pages.
 const MESSAGE_PAGE_LINES: usize = 7;
@@ -418,7 +426,14 @@ impl App {
         JOB.store(2, Ordering::Relaxed);
         match decision {
             ui::Decision::Approve => match pin {
-                Some(flows::PinOk::Right) => log::info!("approved on the device, PIN right"),
+                Some(flows::PinOk::Right) => {
+                    // the wire is tested once more right before a signature leaves
+                    if !self.tripwire_check() {
+                        self.sig.fill(0);
+                        return Err(Self::tripped_reply());
+                    }
+                    log::info!("approved on the device, PIN right")
+                }
                 Some(p) => {
                     self.sig.fill(0);
                     return Err(Self::pin_failure(p));
@@ -905,6 +920,19 @@ impl App {
         self.idle_path = path;
         self.security.pin_tries = storage::pin_tries_left(&mut self.store);
         self.security.pin_set = storage::pin_is_set(&mut self.store);
+        if self.tw.tripped {
+            ui::ui().set_idle(screen::Screen::Result {
+                tone: Tone::Bad,
+                word: "LOCKED".into(),
+                lines: vec![
+                    "Tripwire tripped".into(),
+                    "The wire was cut or".into(),
+                    "changed. Reset the PIN".into(),
+                    "with your 24 words".into(),
+                ],
+            });
+            return;
+        }
         if !self.wallet_set {
             ui::ui().set_idle(screen::Screen::Result {
                 tone: Tone::Warn,
@@ -1026,7 +1054,108 @@ impl App {
         match flows::forgot_pin(&mut io, &self.entropy) {
             None => Self::cancelled(),
             Some(None) => protocol::error(Status::Rejected, "those words are another wallet's: PIN unchanged"),
-            Some(Some(p)) => self.store_pin(&mut io, p),
+            Some(Some(p)) => {
+                // the words are right: the tripwire's lock lifts only for a wire that tests right
+                let mut tw = self.tw;
+                let outcome = tripwire::reset(&mut tw, || self.wire_test().is_ok(), || flows::confirm_disarm(&mut io));
+                if outcome == tripwire::Reset::StillLocked {
+                    io.result(Tone::Bad, "STILL LOCKED", vec!["The tripwire still reads wrong".into(), "Fix the wire, or disarm".into()]);
+                    return protocol::error(Status::Tripped, "the tripwire wire still tests wrong: the device stays locked");
+                }
+                if outcome != tripwire::Reset::Nothing {
+                    self.tw = tw;
+                    self.tw.save(&mut self.store);
+                }
+                self.store_pin(&mut io, p)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ the tripwire
+
+    fn tripped_reply() -> Vec<u8> {
+        protocol::error(Status::Tripped, "tripwire tripped: the device is locked until the PIN is reset with your 24 recovery words (and the wire reads right)")
+    }
+
+    /// One test of the wire (a fresh random pattern from the TRNG).
+    fn wire_test(&mut self) -> Result<(), tripwire::Fault> {
+        let wire = self.wire.get_or_insert_with(|| {
+            #[cfg(target_os = "xous")]
+            let w: Box<dyn tripwire::Wire> = Box::new(tripwire::IoxWire::new());
+            #[cfg(not(target_os = "xous"))]
+            let w: Box<dyn tripwire::Wire> = Box::new(tripwire::SimWire::new());
+            w
+        });
+        tripwire::test(&mut **wire, &mut |b| getrandom::getrandom(b).is_ok())
+    }
+
+    /// Test the wire when the tripwire is armed; a failed test trips it. `true`: carry on.
+    fn tripwire_check(&mut self) -> bool {
+        if self.tw.tripped {
+            return false;
+        }
+        if !self.tw.armed {
+            return true;
+        }
+        match self.wire_test() {
+            Ok(()) => true,
+            Err(fault) => {
+                log::error!("tripwire tripped: {fault:?}");
+                self.sig.fill(0);
+                if !tripwire::trip(&mut self.store, &mut self.tw) {
+                    log::error!("could not store the tripwire state");
+                }
+                self.refresh_idle(self.idle_path);
+                false
+            }
+        }
+    }
+
+    /// TRIPWIRE: 0 status, 1 arm (only with a wire that reads right and a PIN set), 2 disarm (the PIN).
+    fn tripwire_cmd(&mut self, p: &[u8]) -> Vec<u8> {
+        let status = |app: &mut Self| {
+            let ok = app.wire_test().is_ok() as u8;
+            protocol::response(Status::Ok, &[app.tw.armed as u8, app.tw.tripped as u8, ok])
+        };
+        match p.first() {
+            Some(0) => status(self),
+            Some(1) => {
+                if self.tw.tripped {
+                    return Self::tripped_reply();
+                }
+                if !storage::pin_is_set(&mut self.store) {
+                    return protocol::error(Status::NoPin, "set the signing PIN first: a tripped device is unlocked by resetting it");
+                }
+                if let Err(f) = self.wire_test() {
+                    return protocol::error(Status::BadRequest, &format!("the wire doesn't read back ({f:?}): connect PC11 (pin 4) to PC10 (pin 5), then arm"));
+                }
+                self.tw.armed = true;
+                if !self.tw.save(&mut self.store) {
+                    self.tw.armed = false;
+                    return protocol::error(Status::StoreFailed, "could not store the tripwire state");
+                }
+                self.refresh_idle(self.idle_path);
+                status(self)
+            }
+            Some(2) => {
+                if let Some(e) = Self::no_display() {
+                    return e;
+                }
+                if let Some(e) = self.pin_refusal() {
+                    return e;
+                }
+                let mut io = flows::DeviceIo;
+                match flows::check_pin(&mut io, &mut self.store, "Your PIN, to disarm the tripwire") {
+                    flows::PinOk::Right => {
+                        self.tw.armed = false;
+                        self.tw.save(&mut self.store);
+                        self.refresh_idle(self.idle_path);
+                        status(self)
+                    }
+                    other => Self::pin_failure(other),
+                }
+            }
+            _ => protocol::error(Status::BadRequest, "expected action u8: 0 status, 1 arm, 2 disarm"),
         }
     }
 
@@ -1310,6 +1439,17 @@ impl transport::Handler for App {
             return protocol::error(Status::BadRequest, "not a Quazar message");
         }
         let payload = &body[2..];
+        // a tripped device answers only what lets the owner see why and reset it; an armed one tests
+        // its wire before anything else
+        let open = matches!(
+            body[1],
+            protocol::CMD_GET_VERSION | protocol::CMD_GET_INFO | protocol::CMD_GET_SECURITY | protocol::CMD_TRIPWIRE | protocol::CMD_RESET_PIN
+        );
+        if !open {
+            if self.tw.tripped || (self.tw.armed && !self.tripwire_check()) {
+                return Self::tripped_reply();
+            }
+        }
         let needs_wallet = !matches!(
             body[1],
             protocol::CMD_GET_VERSION
@@ -1351,6 +1491,7 @@ impl transport::Handler for App {
             protocol::CMD_SET_HOME => self.set_home(payload),
             protocol::CMD_SET_ASSET => self.set_asset(payload),
             protocol::CMD_SET_CLEAR_ROOT => self.set_clear_root(payload),
+            protocol::CMD_TRIPWIRE => self.tripwire_cmd(payload),
             _ => protocol::error(Status::UnknownCommand, "unknown command"),
         }
     }
@@ -1363,7 +1504,7 @@ fn job_of(cmd: u8) -> u8 {
         protocol::CMD_KECCAK_PROBE => 4,
         protocol::CMD_KECCAK_BENCH => 5,
         protocol::CMD_BIO_SELFTEST => 12,
-        protocol::CMD_SET_HOME | protocol::CMD_SET_ASSET | protocol::CMD_SET_CLEAR_ROOT => 3,
+        protocol::CMD_SET_HOME | protocol::CMD_SET_ASSET | protocol::CMD_SET_CLEAR_ROOT | protocol::CMD_TRIPWIRE => 3,
         protocol::CMD_GET_INFO | protocol::CMD_GET_SECURITY => 7,
         protocol::CMD_SHOW_PHRASE
         | protocol::CMD_SHOW_KEY
@@ -1529,7 +1670,10 @@ fn main() -> ! {
                 home: None,
                 asset: None,
                 clear_root: None,
+                tw: tripwire::State::default(),
+                wire: None,
             };
+            app.tw = tripwire::State::load(&mut app.store);
             JOB.store(6, Ordering::Relaxed);
             let t = Instant::now();
             // the public keys are kept on the chip: a restart doesn't rebuild a key just to know
@@ -1548,13 +1692,26 @@ fn main() -> ! {
             } else {
                 log::info!("no wallet on this device yet: waiting for NEW_WALLET or RESTORE");
             }
+            // an armed tripwire is tested at start; a tripped one stays locked
+            if app.tw.armed && !app.tw.tripped {
+                app.tripwire_check();
+            }
             app.refresh_idle(KeyPath::new(0, 0));
             worker_tx.send(protocol::response(Status::Ok, b"boot key ready")).ok();
-            for body in worker_rx {
-                let reply = transport::Handler::handle(&mut app, &body);
-                JOB.store(0, Ordering::Relaxed);
-                if worker_tx.send(reply).is_err() {
-                    break;
+            loop {
+                // while nothing is asked, the wire is tested every few seconds
+                match worker_rx.recv_timeout(TRIPWIRE_EVERY) {
+                    Ok(body) => {
+                        let reply = transport::Handler::handle(&mut app, &body);
+                        JOB.store(0, Ordering::Relaxed);
+                        if worker_tx.send(reply).is_err() {
+                            break;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        app.tripwire_check();
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
         })

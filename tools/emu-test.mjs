@@ -498,6 +498,56 @@ await step("multisig pays out an ERC-20 token: propose transfer, approve, execut
   return `${ms}, 20 ${TOKEN.symbol} paid out`;
 });
 
+// ---- the tripwire (last: a tripped device is locked) ----
+const cutFile = `${process.env.QUAZAR_STATE ?? ""}.tripwire-cut`;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+await step("tripwire: off at first, and the wire reads right", async () => {
+  expect(!!process.env.QUAZAR_STATE, "QUAZAR_STATE is not set (run through tools/emu-test.sh)");
+  const t = await w0.deviceTripwire("status");
+  expect(!t.armed && !t.tripped, `expected off, got ${JSON.stringify(t)}`);
+  expect(t.wireOk, "the wire does not read right");
+  return "off, wire ok";
+});
+
+await step("tripwire: arm it, and signing still works with the wire intact", async () => {
+  const t = await w0.deviceTripwire("arm");
+  expect(t.armed && !t.tripped && t.wireOk, `expected armed, got ${JSON.stringify(t)}`);
+  const tx = await w0.send([{ to: RECIPIENT, value: parseEther("0.001") }]);
+  expect(tx.success, "the send failed with an intact wire");
+  return "armed; sent 0.001 ETH";
+});
+
+await step("tripwire: cut the wire, and an idle device notices on its own", async () => {
+  const { writeFileSync } = await import("node:fs");
+  writeFileSync(cutFile, "cut");
+  await sleep(6000); // the idle device tests its wire every few seconds
+  const t = await w0.deviceTripwire("status");
+  expect(t.tripped && !t.wireOk, `expected tripped, got ${JSON.stringify(t)}`);
+  const sec = await w0.deviceSecurity();
+  expect(sec?.pinTriesLeft === 0, `the PIN should be locked like five wrong tries, got ${sec?.pinTriesLeft} tries left`);
+  return "tripped, PIN tries 0";
+});
+
+await step("tripwire: a tripped device refuses everything but the reset", async () => {
+  const e = await w0.bridge("device.pubkey", { account: 0, generation: 0 }).catch((e) => e);
+  expect(e?.code === 16, `expected status 16 (tripped), got ${e?.code} ${e?.message}`);
+  const e2 = await w0.send([{ to: RECIPIENT, value: parseEther("0.001") }]).catch((e) => e);
+  expect(e2?.code === 16, `a send should be refused with 16, got ${e2?.code} ${e2?.message}`);
+  return "public key and send refused (16)";
+});
+
+await step("tripwire: putting the wire back does not unlock it", async () => {
+  const { rmSync } = await import("node:fs");
+  rmSync(cutFile);
+  await sleep(4000);
+  const t = await w0.deviceTripwire("status");
+  expect(t.tripped && t.wireOk, `expected still tripped with the wire back, got ${JSON.stringify(t)}`);
+  const e = await w0.bridge("device.pubkey", { account: 0, generation: 0 }).catch((e) => e);
+  expect(e?.code === 16, `still locked expected, got ${e?.code}`);
+  return "wire ok again, still locked: only the PIN reset unlocks";
+});
+
 stop = true;
 console.log(
   `\n${failed ? `${failed} FAILED` : "all passed"}: ${screens} device screens answered, ${((Date.now() - t0) / 1000).toFixed(0)} s`,

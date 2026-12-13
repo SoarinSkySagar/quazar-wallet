@@ -72,7 +72,13 @@ function App() {
   }, [wallets, w]);
   useEffect(() => {
     if (!w) return;
-    const onAcc = (a: string[]) => { setAccount(a[0] ?? ""); setSession(null); };
+    // the wallet repeats accountsChanged (after connecting, after a signature): the sign-in only ends when the
+    // account is really another one, not for the same address again (in any letter case)
+    const onAcc = (a: string[]) => {
+      const next = a[0] ?? "";
+      setAccount(next);
+      setSession((s) => (s && next && s.address.toLowerCase() === next.toLowerCase() ? s : null));
+    };
     w.provider.on?.("accountsChanged", onAcc);
     w.provider.request({ method: "eth_accounts" }).then(onAcc).catch(() => {});
     return () => w.provider.removeListener?.("accountsChanged", onAcc);
@@ -153,7 +159,7 @@ function App() {
     await done(typeof r === "string" ? r : r.id);
   });
 
-  const signedIn = session?.valid && session.address === account;
+  const signedIn = !!session?.valid && session.address.toLowerCase() === account.toLowerCase();
   const needs = useMemo(() => (!w ? "wallet" : !account ? "connect" : !signedIn ? "signin" : ""), [w, account, signedIn]);
 
   return (

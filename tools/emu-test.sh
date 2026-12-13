@@ -38,4 +38,4 @@ setsid "$PY" -u "$ROOT/tools/quazar_display.py" --emu --headless --listen 7621 -
 pids+=($!)
 for _ in $(seq 1 30); do port_busy 7631 && break; sleep 1; done
 
-node "$ROOT/tools/emu-test.mjs" --bridge 7621 --http 7631
+QUAZAR_STATE="$state/quazar-state.bin" node "$ROOT/tools/emu-test.mjs" --bridge 7621 --http 7631

@@ -287,6 +287,17 @@ pub fn pin_tries_left<S: Slots + Owc>(s: &mut S) -> u32 {
     PIN_TRIES.saturating_sub(used)
 }
 
+/// Use up the PIN tries that are left, as if that many wrong PINs had been entered: the PIN stays
+/// locked (also after a restart: the counter only goes up) until it is reset with the recovery
+/// words. The tripwire does this when it trips.
+pub fn burn_pin_tries<S: Slots + Owc>(s: &mut S) {
+    for _ in 0..=PIN_TRIES {
+        if pin_tries_left(s) == 0 || s.owc_inc(PIN_OWC).is_err() {
+            break;
+        }
+    }
+}
+
 /// Store a new PIN (and reset the tries).
 pub fn set_pin<S: Slots + Owc>(s: &mut S, pin: u8) -> bool {
     let mut salt = [0u8; 8];
@@ -506,17 +517,17 @@ impl SeedWrap for Keystore {
 #[cfg(not(target_os = "xous"))]
 pub struct HostFile(std::path::PathBuf);
 
-/// Slots SEED_SLOT.. (plain seed, wrapped seed, PIN, then 8 reserved), then the counters from
+/// Slots SEED_SLOT.. (plain seed, wrapped seed, PIN, then 8 reserved, then the tripwire's), then the counters from
 /// OWC_BASE: 32 key counters and the PIN counter.
 #[cfg(not(target_os = "xous"))]
-const HOST_SLOTS: usize = 6 + 8;
+const HOST_SLOTS: usize = 6 + 8 + 1;
 #[cfg(not(target_os = "xous"))]
 const HOST_COUNTERS: usize = (MAX_ACCOUNTS * MAX_GENERATIONS) as usize + 1;
 #[cfg(not(target_os = "xous"))]
 const HOST_LEN: usize = 32 * HOST_SLOTS + 4 * HOST_COUNTERS;
-/// Earlier layouts, as (slots, counters): the first one, then with the PIN.
+/// Earlier layouts, as (slots, counters): the first one, then with the PIN, then before the tripwire's slot.
 #[cfg(not(target_os = "xous"))]
-const HOST_OLD: [(usize, usize); 2] = [(2, 32), (6, 33)];
+const HOST_OLD: [(usize, usize); 3] = [(2, 32), (6, 33), (14, 33)];
 
 #[cfg(not(target_os = "xous"))]
 impl HostFile {
