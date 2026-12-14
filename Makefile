@@ -32,14 +32,17 @@ VERIFY_GAS ?= 300000
 # ST7789 and the buttons are wired to the board (src/panel.rs; untested on hardware so far).
 # Flashing turns boot1's "boot wait" off so a normal plug-in starts Quazar. BOOTWAIT=keep
 # leaves it as it is (handy for development: a board with boot wait on stops in its
-# bootloader on every plug-in, ready for the next flash), e.g. `make flash BOOTWAIT=keep`.
+# bootloader on every plug-in, ready for the next flash), e.g. `make flash BOOTWAIT=keep`;
+# BOOTWAIT=on turns it on (no PROG needed to flash; `make boot` starts the app).
 BOOTWAIT ?= off
 ifeq ($(BOOTWAIT),keep)
   FLASH_FLAGS := --keep-bootwait
+else ifeq ($(BOOTWAIT),on)
+  FLASH_FLAGS := --bootwait-on
 else ifeq ($(BOOTWAIT),off)
   FLASH_FLAGS :=
 else
-  $(error BOOTWAIT must be `off` (default) or `keep`, not `$(BOOTWAIT)`)
+  $(error BOOTWAIT must be `off` (default), `on` or `keep`, not `$(BOOTWAIT)`)
 endif
 
 SCREEN ?= virtual

@@ -25,6 +25,8 @@ getrandom = "0.2"
 quazar-c12 = { path = "../../crates/c12" }
 quazar-signer = { path = "../../crates/signer" }
 quazar-lean-sphincs = { path = "../../crates/lean-sphincs" }
+# the CPU's Keccak kernel (RISC-V assembly, bit-interleaved, lane complementing)
+quazar-keccak-fast = { path = "../../crates/keccak-fast" }
 
 # device builds only: USB HID transport
 usb-bao1x = { path = "../../xous-core/services/usb-bao1x", optional = true }

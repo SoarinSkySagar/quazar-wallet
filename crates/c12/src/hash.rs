@@ -18,10 +18,106 @@ pub trait Permutation {
         self.permute(b);
     }
 
+    /// Permute many independent states. The default goes two at a time through [`permute2`]
+    /// (`Self::permute2`); a backend with several compute units hands them out to all of them.
+    /// Results must equal one `permute` call per state.
+    fn permute_many(&mut self, states: &mut [[u64; 25]]) {
+        let mut it = states.chunks_exact_mut(2);
+        for pair in &mut it {
+            let (a, b) = pair.split_at_mut(1);
+            self.permute2(&mut a[0], &mut b[0]);
+        }
+        if let [last] = it.into_remainder() {
+            self.permute(last);
+        }
+    }
+
+    /// [`permute_many`](Self::permute_many) when only the first `lanes` lanes of each result are
+    /// read: the rest may be left as anything. Lets a backend skip reading back (or computing in a
+    /// form it can return) what the caller ignores; the default permutes the whole states.
+    fn permute_many_lanes(&mut self, states: &mut [[u64; 25]], lanes: usize) {
+        let _ = lanes;
+        self.permute_many(states);
+    }
+
+    /// Walk independent hash chains (see [`HashChain`]). The default walks them two at a time,
+    /// a step of each per [`permute2`](Self::permute2) call; a backend with several compute units
+    /// may instead run each chain where it sits (a whole chain per job, no data moved between the
+    /// steps). Results must equal the plain definition, step by step.
+    fn chains(&mut self, jobs: &mut [HashChain]) {
+        let mut it = jobs.chunks_exact_mut(2);
+        for pair in &mut it {
+            let (a, b) = pair.split_at_mut(1);
+            let (a, b) = (&mut a[0], &mut b[0]);
+            let mut j = 0;
+            while j < a.steps.max(b.steps) {
+                match (j < a.steps, j < b.steps) {
+                    (true, true) => {
+                        let (mut sa, mut sb) = (a.state(j), b.state(j));
+                        self.permute2(&mut sa, &mut sb);
+                        a.x = HashChain::out(&sa);
+                        b.x = HashChain::out(&sb);
+                    }
+                    (true, false) => a.step(self, j),
+                    _ => b.step(self, j),
+                }
+                j += 1;
+            }
+        }
+        if let [last] = it.into_remainder() {
+            for j in 0..last.steps {
+                last.step(self, j);
+            }
+        }
+    }
+
     /// Whether the work in progress should stop (e.g. the user rejected while the device was
     /// already signing in the background). Long computations poll it and give up early.
     fn cancelled(&self) -> bool {
         false
+    }
+}
+
+/// Bytes of a chain value.
+pub const CHAIN_N: usize = 18;
+
+/// A chain of single-block Keccak-256 hashes of the shape `prefix (40 bytes) | x (18 bytes)`:
+/// step `j` hashes `prefix` with its bytes 36..40 set to `start + j` (big-endian), then the
+/// current `x`, and `x` becomes the first 18 bytes of the hash. These are the WOTS chains of
+/// SLH-DSA with n = 18 (`P | ADRS | x`, the hash address in ADRS's last word). After
+/// [`Permutation::chains`], `x` is the end of the chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HashChain {
+    pub prefix: [u8; 40],
+    pub start: u32,
+    pub steps: u32,
+    pub x: [u8; CHAIN_N],
+}
+
+impl HashChain {
+    /// The block of step `j` as a padded single-block state.
+    pub fn state(&self, j: u32) -> [u64; 25] {
+        let mut b = [0u8; 40 + CHAIN_N];
+        b[..40].copy_from_slice(&self.prefix);
+        b[36..40].copy_from_slice(&self.start.wrapping_add(j).to_be_bytes());
+        b[40..].copy_from_slice(&self.x);
+        single_block_state(&b)
+    }
+
+    /// Step `j` on its own.
+    pub fn step<P: Permutation + ?Sized>(&mut self, perm: &mut P, j: u32) {
+        let mut s = self.state(j);
+        perm.permute(&mut s);
+        self.x = Self::out(&s);
+    }
+
+    /// The next `x` from a permuted state.
+    pub fn out(state: &[u64; 25]) -> [u8; CHAIN_N] {
+        let mut o = [0u8; CHAIN_N];
+        for (i, b) in o.iter_mut().enumerate() {
+            *b = (state[i / 8] >> (8 * (i % 8))) as u8;
+        }
+        o
     }
 }
 

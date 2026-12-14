@@ -161,6 +161,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "quazar-keccak-fast"
+version = "0.1.0"
+dependencies = [
+ "keccak",
+]
+
+[[package]]
 name = "quazar-lean-cli"
 version = "0.1.0"
 dependencies = [

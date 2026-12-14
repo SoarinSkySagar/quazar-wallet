@@ -68,3 +68,54 @@ fn verify_vectors() {
     assert!(!check("rootBitPublicKey", "rootBitSignature"), "a flipped root bit");
     assert!(!check("publicKey", "highSignature"), "another key");
 }
+
+/// A batch backend that does the work in another order: states last to first, every chain on its
+/// own from start to end. Any backend honouring the `permute_many` / `chains` contract (the device's
+/// pool of CPU, engine and BIO cores among them) must give the known answer byte for byte.
+#[derive(Default)]
+struct OtherOrder {
+    many: u64,
+    chains: u64,
+}
+impl Permutation for OtherOrder {
+    fn permute(&mut self, s: &mut [u64; 25]) {
+        SoftKeccak.permute(s);
+    }
+    fn permute_many(&mut self, states: &mut [[u64; 25]]) {
+        self.many += 1;
+        for s in states.iter_mut().rev() {
+            SoftKeccak.permute(s);
+        }
+    }
+    fn permute_many_lanes(&mut self, states: &mut [[u64; 25]], lanes: usize) {
+        self.permute_many(states);
+        // what the caller says it won't read is spoilt, to prove it doesn't
+        for s in states.iter_mut() {
+            for l in s[lanes..].iter_mut() {
+                *l = 0xdead_beef_dead_beef;
+            }
+        }
+    }
+    fn chains(&mut self, jobs: &mut [HashChain]) {
+        self.chains += 1;
+        for job in jobs.iter_mut().rev() {
+            for j in 0..job.steps {
+                job.step(&mut SoftKeccak, j);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_batch_backend_gives_the_known_answer() {
+    let v = vectors();
+    let seed: [u8; 32] = bytes(&v, "seed").try_into().unwrap();
+    let msg: [u8; MSG_LEN] = bytes(&v, "message").try_into().unwrap();
+    let mut ctx = Ctx::new(OtherOrder::default());
+    let key = SigningKey::new(&mut ctx, &seed);
+    assert_eq!(key.public_key().to_bytes().to_vec(), bytes(&v, "publicKey"));
+    let sig = key.sign(&mut ctx, &msg).unwrap();
+    assert_eq!(sig.to_vec(), bytes(&v, "signature"));
+    assert!(ctx.perm.many > 0 && ctx.perm.chains > 0, "the batch calls are used");
+    eprintln!("batches: {} permute_many, {} chains", ctx.perm.many, ctx.perm.chains);
+}
