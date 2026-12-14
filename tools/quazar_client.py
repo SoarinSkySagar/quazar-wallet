@@ -216,6 +216,8 @@ def engine_of(a):
     # (engine alone) or --bio pick another backend
     if getattr(a, "cpu", False):
         return 0
+    if getattr(a, "all", False):
+        return 5  # engine, BIO cores and CPU
     if getattr(a, "bio", False):
         return 4 if getattr(a, "parallel", False) else 3
     if getattr(a, "hw", False) and not getattr(a, "parallel", False):
@@ -250,6 +252,7 @@ def main():
     p.add_argument("--hw", action="store_true", help="sign with the combohash Keccak engine alone")
     p.add_argument("--parallel", action="store_true", help="hardware + CPU on paired hashes")
     p.add_argument("--bio", action="store_true", help="use a BIO core instead of the combohash engine")
+    p.add_argument("--all", action="store_true", help="engine, BIO cores and CPU together")
     p.add_argument("--account", type=int, default=0)
     p.add_argument("--generation", type=int, default=0)
     p.add_argument("--hash", help="0x-prefixed 32-byte hash for sign-test (default: random)")

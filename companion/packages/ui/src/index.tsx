@@ -1924,7 +1924,7 @@ function Settings({ cfg, onSave, extra }: { cfg: QuazarConfig; onSave: (c: Quaza
 
 // ------------------------------------------------------------ first launch: connect a Quazar
 
-type Gate = "checking" | "no-device" | "setup" | "pin" | "new" | "ready";
+type Gate = "checking" | "no-device" | "setup" | "locked" | "pin" | "new" | "ready";
 
 function Onboarding({
   gate,
@@ -1956,7 +1956,7 @@ function Onboarding({
       .then(([st]) => setPreview({ address: st.address, deployed: st.deployed, balance: st.balance }))
       .catch(() => setPreview(null));
   }, [gate, cfg]);
-  const found = gate === "new" || gate === "setup" || gate === "pin";
+  const found = gate === "new" || gate === "setup" || gate === "pin" || gate === "locked";
   return (
     <div className={`qz ${popup ? "qz-popup" : "qz-web"}`}>
       <style>{CSS}</style>
@@ -2029,6 +2029,46 @@ function Onboarding({
               </div>
               <StatusLine s={status} />
             </div>
+          </>
+        ) : gate === "locked" ? (
+          <>
+            <h1 className="qz-h1">Your Quazar is locked</h1>
+            <p className="qz-lede">
+              The tripwire wire between pin 4 and pin 5 was cut or taken out, so the device locked itself. Putting the wire back does not
+              unlock it. Make sure the wire is in place, then reset the PIN with your 24 recovery words on the device.
+            </p>
+            <div className="qz-row">
+              <button
+                className="qz-btn"
+                disabled={busy}
+                onClick={() =>
+                  run(async (p) => {
+                    p("Enter your 24 recovery words on the device, then a new PIN...");
+                    await new QuazarWallet(cfg, 0).deviceResetPin();
+                    onRetry();
+                    return "Unlocked";
+                  })
+                }
+              >
+                Reset PIN with my 24 words
+              </button>
+              <button
+                className="qz-btn"
+                disabled={busy}
+                onClick={() =>
+                  run(async (p) => {
+                    p("Confirm twice on the device to erase this wallet...");
+                    await new QuazarWallet(cfg, 0).deviceWipe();
+                    onRetry();
+                    return "Erased";
+                  })
+                }
+              >
+                I lost the words: erase the wallet
+              </button>
+            </div>
+            <p className="qz-lede">Erasing deletes the keys on this device. Without your 24 words the funds on it can't be recovered.</p>
+            <StatusLine s={status} />
           </>
         ) : gate === "pin" ? (
           <>
@@ -2202,6 +2242,15 @@ export function WalletApp({
       if (sec?.walletSet === false) {
         if (live) setGate("setup");
         return;
+      }
+      // the tripwire tripped: the device is locked (it refuses everything else, so it must be asked first)
+      try {
+        if ((await w.deviceTripwire()).tripped) {
+          if (live) setGate("locked");
+          return;
+        }
+      } catch {
+        // an older firmware without the command: carry on
       }
       try {
         await w.deviceKey();

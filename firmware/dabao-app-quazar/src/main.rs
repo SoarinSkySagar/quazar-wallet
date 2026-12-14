@@ -49,6 +49,10 @@ use std::time::{Duration, Instant};
 pub(crate) static PERMS: AtomicU32 = AtomicU32::new(0);
 /// Current job (see protocol.rs), 0 when idle.
 static JOB: AtomicU8 = AtomicU8::new(0);
+/// Diagnostics (KECCAK_BENCH engine 9): microseconds inside batched Keccak calls, their number, single permutations.
+static BATCH_US: AtomicU32 = AtomicU32::new(0);
+static BATCH_CALLS: AtomicU32 = AtomicU32::new(0);
+static SINGLES: AtomicU32 = AtomicU32::new(0);
 /// Set to stop signing that runs behind an approval screen (rejected, timed out, wrong PIN).
 static CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Log progress to the serial console every this many permutations.
@@ -115,12 +119,12 @@ impl Keccak {
         cfg!(target_os = "xous")
     }
 
-    /// Set the units from the engine byte of a signing request: 0 the CPU, 1 the engine, 2 everything (CPU,
-    /// engine, BIO cores), 3 and 4 the BIO cores and the CPU.
+    /// Set the units from the engine byte of a signing request: 0 the CPU, 1 the engine alone, 2 the engine and the CPU,
+    /// 3 the BIO cores alone, 4 the BIO cores and the CPU, 5 everything (engine, BIO cores, CPU).
     fn select(&mut self, engine: u8) {
-        self.use_hw = engine == 1 || engine == 2;
-        self.use_bio = engine >= 2;
-        self.parallel = engine >= 2;
+        self.use_hw = matches!(engine, 1 | 2 | 5);
+        self.use_bio = matches!(engine, 3 | 4 | 5);
+        self.parallel = matches!(engine, 2 | 4 | 5);
     }
 
     /// Back to the CPU alone, and the BIO cores handed back (scrubbed).
@@ -166,7 +170,10 @@ impl Keccak {
             units.cpu = Some(self.cpu);
         }
         let before = PERMS.load(Ordering::Relaxed);
+        let t0 = Instant::now();
         pool::run(&mut units, &mut work, &CANCEL, &PERMS);
+        BATCH_US.fetch_add(t0.elapsed().as_micros() as u32, Ordering::Relaxed);
+        BATCH_CALLS.fetch_add(1, Ordering::Relaxed);
         let after = PERMS.load(Ordering::Relaxed);
         if after / LOG_EVERY != before / LOG_EVERY {
             log::info!("job {}: {after} keccak permutations", JOB.load(Ordering::Relaxed));
@@ -187,6 +194,7 @@ const YIELD_EVERY: u32 = 16;
 
 impl Permutation for Keccak {
     fn permute(&mut self, state: &mut [u64; 25]) {
+        SINGLES.fetch_add(1, Ordering::Relaxed);
         let n = PERMS.fetch_add(1, Ordering::Relaxed) + 1;
         if n % YIELD_EVERY == 0 {
             std::thread::yield_now();
@@ -372,10 +380,10 @@ impl App {
         protocol::response(Status::Ok, &out)
     }
 
-    /// Engine byte: 0 the CPU, 1 the combohash engine, 2 everything (CPU, engine, BIO cores), 3 and 4 the BIO
-    /// cores and the CPU.
+    /// Engine byte: 0 the CPU, 1 the combohash engine alone, 2 engine and CPU, 3 BIO cores alone, 4 BIO cores and CPU,
+    /// 5 everything.
     fn check_engine(&mut self, engine: u8) -> Result<(), Vec<u8>> {
-        let (use_hw, use_bio) = (engine == 1, engine >= 3);
+        let (use_hw, use_bio) = (matches!(engine, 1 | 2 | 5), matches!(engine, 3 | 4 | 5));
         let k = self.signer.perm_mut();
         if (use_hw && !k.has_hw()) || (use_bio && !k.has_bio()) {
             return Err(protocol::error(Status::NoHardware, "requested Keccak hardware not available (emulator?)"));
@@ -461,25 +469,32 @@ impl App {
                 }
                 (decision, pin)
             });
+            // The screens come first, alone: nothing is computed behind them (a signature computing meanwhile left
+            // the buttons unanswered). The signature starts once Approve and the right PIN are in.
+            let (decision, pin) = person.join().expect("approval thread");
+            let t = Instant::now();
+            let approved = decision == ui::Decision::Approve && pin == Some(flows::PinOk::Right);
             // the key is built on the CPU, before switching to a hash engine: the public key
             // the signature is checked against never comes from the engine
-            let t = Instant::now();
-            let r = signer.prepare(path).and_then(|()| {
-                signer.perm_mut().select(engine);
-                let r = match what {
-                    SignWhat::Tx(h) => signer.sign_frame_tx(path, h, sig),
-                    SignWhat::Personal { chain_id, account, message } => {
-                        signer.sign_personal_message(path, chain_id, account, &message, sig)
-                    }
-                    SignWhat::Typed { chain_id, account, domain, structh } => {
-                        signer.sign_typed_data(path, chain_id, account, &domain, &structh, sig)
-                    }
-                };
-                signer.perm_mut().release();
-                r
-            });
+            let r = if !approved {
+                Err(Error::Cancelled)
+            } else {
+                signer.prepare(path).and_then(|()| {
+                    signer.perm_mut().select(engine);
+                    let r = match what {
+                        SignWhat::Tx(h) => signer.sign_frame_tx(path, h, sig),
+                        SignWhat::Personal { chain_id, account, message } => {
+                            signer.sign_personal_message(path, chain_id, account, &message, sig)
+                        }
+                        SignWhat::Typed { chain_id, account, domain, structh } => {
+                            signer.sign_typed_data(path, chain_id, account, &domain, &structh, sig)
+                        }
+                    };
+                    signer.perm_mut().release();
+                    r
+                })
+            };
             let ms = t.elapsed().as_millis() as u32;
-            let (decision, pin) = person.join().expect("approval thread");
             (decision, pin, r, ms)
         });
         CANCEL.store(false, Ordering::Relaxed);
@@ -1090,6 +1105,10 @@ impl App {
         self.security.passphrase = false;
         self.home = None;
         self.asset = None;
+        // nothing left to protect: a tripped lock goes with the wallet
+        self.tw = tripwire::State::default();
+        self.tw.save(&mut self.store);
+        self.wire_missing = false;
     }
 
     /// SET_PIN: choose the signing PIN, or change it (the current one first).
@@ -1438,6 +1457,14 @@ impl App {
         if payload.len() != 5 {
             return protocol::error(Status::BadRequest, "expected engine u8, count u32");
         }
+        if payload[0] == 9 {
+            // diagnostics of the last signing: time inside batched calls, their number, single permutations
+            let mut out = Vec::new();
+            for c in [&BATCH_US, &BATCH_CALLS, &SINGLES, &pool::UNIT_FAULTS] {
+                out.extend_from_slice(&c.swap(0, Ordering::Relaxed).to_be_bytes());
+            }
+            return protocol::response(Status::Ok, &out);
+        }
         let engine = payload[0];
         let count = u32::from_be_bytes(payload[1..5].try_into().unwrap()).max(64);
         let k = self.signer.perm_mut();
@@ -1447,7 +1474,7 @@ impl App {
         if engine == 3 {
             return Self::keccak_bench_shaped(k, count);
         }
-        k.select(engine);
+        k.select(if engine == 2 { 5 } else { engine });
         // correctness: non-trivial states through the selected units vs software
         let mut batch: Vec<[u64; 25]> = (0..64u64).map(|j| core::array::from_fn(|i| (i as u64 + j).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x0123_4567_89AB_CDEF)).collect();
         let mut want = batch.clone();
@@ -1522,7 +1549,7 @@ impl App {
                 })
                 .collect()
         };
-        k.select(2);
+        k.select(5);
         // checks
         let mut b = blocks(0);
         let mut want_b = b.clone();
@@ -1571,7 +1598,14 @@ impl transport::Handler for App {
         // its wire before anything else
         let open = matches!(
             body[1],
-            protocol::CMD_GET_VERSION | protocol::CMD_GET_INFO | protocol::CMD_GET_SECURITY | protocol::CMD_TRIPWIRE | protocol::CMD_RESET_PIN
+            protocol::CMD_GET_VERSION
+                | protocol::CMD_GET_INFO
+                | protocol::CMD_GET_SECURITY
+                | protocol::CMD_TRIPWIRE
+                | protocol::CMD_RESET_PIN
+                // erasing the wallet (two confirmations on the device) is the way out when the 24 words are lost:
+                // it destroys the keys and reveals nothing, so a tripped device may do it
+                | protocol::CMD_WIPE
         );
         if !open && !self.tripwire_check() {
             return if self.tw.tripped {
@@ -1827,6 +1861,21 @@ fn main() -> ! {
             app.tripwire_check();
             app.refresh_idle(KeyPath::new(0, 0));
             worker_tx.send(protocol::response(Status::Ok, b"boot key ready")).ok();
+            // The top tree of the account the screen shows is built now, after the device has reported ready, so the
+            // first signature after a restart doesn't wait for it (requests that arrive meanwhile wait their turn).
+            // On this thread: an extra thread's stack is too much of the board's RAM.
+            if app.wallet_set && !app.tw.tripped {
+                // the panel says what the wait is, on every restart
+                ui::ui().set_idle(screen::Screen::Result {
+                    tone: Tone::Warn,
+                    word: "KEYS".into(),
+                    lines: vec!["Generating keys".into(), "about 30 seconds".into(), "after every restart".into(), "Please wait".into()],
+                });
+                let t = Instant::now();
+                let r = app.signer.prepare(KeyPath::new(0, 0));
+                log::info!("account 0 signing key ready in {} ms ({r:?})", t.elapsed().as_millis());
+                app.refresh_idle(KeyPath::new(0, 0));
+            }
             loop {
                 // while nothing is asked, the wire is tested every few seconds
                 match worker_rx.recv_timeout(TRIPWIRE_EVERY) {
