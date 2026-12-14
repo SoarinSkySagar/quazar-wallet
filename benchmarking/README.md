@@ -67,6 +67,36 @@ benchmarking/
 The generator and the kernel tests run without a board: `python3 gen/gen_bio.py --check`,
 `python3 keccak-fast/gen/gen_asm.py --check` and `cargo test` in `firmware/keccak-fast`.
 
+## How this compares with the other schemes we looked at
+
+Signing and verification of the schemes we used or compared, on the same board. "Hardened" means the device signed twice
+and compared (the first versions did; the current signer signs once, so those times cover two passes).
+
+| | SPHINCS- C12 (our first version) | leanSPHINCS, earlier parameters (n = 16) | leanSPHINCS, current (n = 18) | ML-DSA-87 (Qorebit's scheme) |
+|---|---|---|---|---|
+| Public key / signature | two 16-byte values / 6,512 B | 32 B / 7,740 B | 36 B / 5,646 B | 2,592 B / 4,627 B (FIPS 204) |
+| Hashing for one signing pass | about 36,600 keccak256 calls | about 245,000 permutations (key build 271,000) | about 77,000 permutations (key build 565,000) | not hash-based (lattice arithmetic) |
+| **Signing on the Baochip** | **hardened, two passes: 6.07 s CPU, 6.84 s engine alone, 4.16 s engine + CPU pairs**, 38.2 s on one BIO core in C (2026-11-12) | **hardened, two passes (about 490,000 permutations): 25.5 s** with the engine + CPU pairs; the top tree took 22.5 s at boot (2026-11-15) | **about 6 s** one pass, pairs (this repository's wallet); **about 3 s** with the pool of this folder wired into the signer; **1.1 s of hashing** at 14.3 µs a permutation | **not measured**: we never ran it on the board, and Qorebit's page gives no timings |
+| **EVM verification** | about **200,000 gas** per signature (`C12Verifier`, `KECCAK256`) | about **137,000 gas** per VERIFY frame, a constant 515 permutations | about **91,000 gas** per VERIFY frame, a constant 829 permutations (the verifier alone about 82,000) | **millions of gas in plain Solidity** (below); Qorebit verifies it in a chain precompile and publishes no gas figure |
+
+Notes:
+
+* The C12 and earlier-leanSPHINCS times are from the earlier signers (`crates/c12`, and leanSPHINCS at EthLib commit b35d9e0,
+  which EthLib has since dropped); they are listed to show the progression: signatures got smaller (7,740 B to 5,646 B),
+  verification cheaper (137k to 91k gas), and signing faster because the work was cut (about 245,000 to 77,000 permutations a
+  pass) and then because the hashing was spread over all of the chip's units.
+* The verification costs of the hash-based schemes are for the `KECCAK256` opcode only: a signature is a fixed number of
+  Keccak-f[1600] permutations, so the cost is the same for every signature.
+* **ML-DSA-87.** The sizes are from [FIPS 204](https://csrc.nist.gov/pubs/fips/204/final). We have no signing time for it on the
+  Baochip and no verification gas of our own. For scale, the published figures for on-chain Solidity verification of the
+  smaller **ML-DSA-44** are about 8.09 million gas for ZKNox's ETHDILITHIUM and about 1.23 million gas for Fireblocks'
+  optimised verifier ([Fireblocks](https://www.fireblocks.com/blog/post-quantum-signatures-ethereum-cheaper-gas);
+  an [independent reproduction](https://arxiv.org/pdf/2611.08108) reports about 1.2 million gas for NIST-compliant
+  ML-DSA-44). ML-DSA-87 has larger matrices and so should cost more than those, which is why the table says "millions": that is our
+  inference, not a measurement. The reason for the gap with the hash-based schemes is that SHAKE-256, which ML-DSA needs, is
+  not an EVM opcode, so every call runs Keccak-f[1600] in ordinary opcodes; [EIP-8355](https://eips.ethereum.org/EIPS/eip-8355)
+  proposes precompiles to bring it down.
+
 ## What was and wasn't measured
 
 14.3 µs is what this configuration measured on a Dabao in the larger benchmark firmware this folder was cut down from
