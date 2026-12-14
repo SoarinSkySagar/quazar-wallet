@@ -23,7 +23,7 @@ first, then **Part 3 (emulator)** or **Part 4 (board)**, then **Part 5** to use 
 > fresh` starts a new chain. The rest of this guide explains each of those steps by hand.
 
 > Devnet only. Quazar is a research wallet: the leanSPHINCS signature scheme is unaudited, the
-> virtual display is a development stand-in, and the board runs developer-signed firmware
+> default virtual display is a development stand-in (the real panel build, `SCREEN=panel`, works), and the board runs developer-signed firmware
 > (see [Security model](#9-security-model-and-current-limits)). Don't use it with real
 > funds. How the wallet uses the Baochip's hardware for security, in one place:
 > [HARDWARE_SECURITY.md](HARDWARE_SECURITY.md).
@@ -142,7 +142,7 @@ flowchart LR
   its screen and signs only after you approve on the device.
 - The **bridge** carries requests between the browser and the device: browsers can't
   open USB devices, and the emulator speaks TCP. For now it also draws the device's screen
-  in a window and passes your Approve / Reject presses back (the *virtual display*).
+  in a window and passes your Approve / Reject presses back (the *virtual display*; with `SCREEN=panel` the screen and buttons are on the board instead and the bridge opens no window).
 - The **companion** (website or Chrome extension) reads the chain, builds transactions,
   sends them to the device to be signed and broadcasts them. It never has a key.
 - On chain, each wallet account is a **QuazarAccount** contract. Its VERIFY frame checks the
@@ -180,9 +180,11 @@ rotating to the next key starts a fresh allowance.
 - **combohash engine.** Its SHA3 mode is a bare Keccak-f[1600] permutation (absorbing and
   padding stay in software). On its own it is slightly slower than the CPU (81 µs against
   70 µs per permutation). The gain comes from running it *alongside* the CPU: the signer
-  hashes two independent inputs at a time, one on each, which makes it 1.46× faster: a hardened leanSPHINCS signature (two passes, ~490k
-  permutations) takes **25.5 s** on the board. Building a key's top tree at boot takes 22.5 s
-  on the CPU.
+  hashes two independent inputs at a time, one on each (about 42 µs effective per permutation): a leanSPHINCS
+  signature (~77,000 permutations) takes about **6 s** on the board. Building an account's top tree (565,000
+  permutations, on the CPU) takes about 40 s, once per account per restart: the device shows a KEY screen while it
+  builds, and the first signature after a restart waits for it. `benchmarking/` runs the CPU, the engine and four BIO cores
+  together at 14.3 µs per permutation.
 - **TRNG:** the seed's entropy.
 - **One-way counters:** hardware counters that can only go up. The PIN-attempt counter
   advances before each PIN check, so cutting the power can't hide a wrong guess.
@@ -282,7 +284,7 @@ of the Baochip's. The app code is the same as on the board. The differences:
 
 - **No Baochip hardware.** No combohash engine, BIO cores, TRNG or one-way counters. The
   signer falls back to software Keccak on your CPU (well under a second per signature on a laptop
-  instead of 25.5 s on the board).
+  instead of about 6 s on the board).
 - **Plain file state.** The seed and counters live in a plain file,
   `firmware/dabao-app-quazar/target/quazar-state.bin`. It is not secret and not one-way.
 - **TCP instead of USB.** The device listens on TCP 127.0.0.1:7610.
@@ -444,9 +446,10 @@ convenient, but **not a trust boundary**: software on the laptop could fake the 
 the button presses, and on a development board it sees the recovery words and PIN entry too
 (the device warns on those screens). With `panel`, the firmware drives the ST7789 and two
 buttons on the board itself (`src/panel.rs`: SPI2 on PC0/PC1/PC3, DC on PC2, reset PB4,
-backlight PB5, buttons on PB1 = left / 0 and PB2 = right / 1, to GND). That driver is
-written but **hasn't run on hardware yet**; once the panel is wired and checked, the default
-becomes `panel`.
+backlight PB5, buttons on PB1 = left / 0 and PB2 = right / 1, to GND). This runs on the real board:
+`make flash SCREEN=panel` builds the variant that draws through the chip's hardware SPI2 and polls the buttons
+from the CPU (`--panel-udma`); the BIO display engine variant leaves this panel blank. The default stays `vdisplay`
+(a window on the laptop) so the project runs without a panel.
 
 **PROG as Approve.** On the board, pressing **PROG** during an approval screen approves it,
 just like the on-screen Approve. It does nothing at other times.
@@ -456,7 +459,7 @@ just like the on-screen Approve. It does nothing at other times.
 ## 6. Using the wallet
 
 Everything here works the same on the emulator and the board. The only differences are
-speed (the board takes about 25 s per signature and 22 s to build a key at boot) and that the board's state is in real
+speed (the board takes about 6 s per signature and about 40 s to build an account's key after each restart) and that the board's state is in real
 hardware.
 
 ### 6.1 First start: "Connect your Quazar", the PIN, "Create wallet"
@@ -788,9 +791,9 @@ A security review (2026-11-13) found and fixed four holes in these rules:
 
 **Not done yet** (development build):
 
-- **Virtual display.** Until the panel is wired, the laptop draws the screen and sends the
-  button presses. Malware on the laptop could fake an approval, and on a development board
-  it sees the recovery words and the PIN as you enter them.
+- **Virtual display.** In the default build (`SCREEN=virtual`) the laptop draws the screen and sends the
+  button presses: malware on the laptop could fake an approval, and on a development board it sees the recovery
+  words and the PIN as you enter them. The real panel build (`SCREEN=panel`) keeps both on the device.
 - **8-bit PIN.** Two buttons make a binary PIN: 256 choices, 5 tries, then signing locks. It
   stops a casual thief, not someone who can reflash the board (developer mode, below).
 - **Any local program can reach the bridge.** It relays to the device for any program on
@@ -1017,7 +1020,7 @@ progress, and the client polls `RESULT` (0x20) until the job finishes.
 | 0x0E | SET_PIN | choose the signing PIN on the device, or change it (current PIN first) |
 | 0x0F | RESET_PIN | forgot it: this wallet's 24 words on the device, then a new PIN |
 | 0x13 | SET_HOME | balance and address for the home screen; the device checks the address against its key |
-| 0x18 | TRIPWIRE | action u8: 0 status, 1 arm, 2 disarm (PIN on the device) | armed, tripped, wire reads right (the tripwire: a wire from PC11 (pin 4) to PC10 (pin 5), tested with random patterns; a failed test locks the device like five wrong PINs, status 16) |
+| 0x18 | TRIPWIRE | action u8: 0 status, 1 arm, 2 disarm (PIN on the device) | armed, tripped, wire reads right (the tripwire: a wire from PC11 (pin 4) to PC10 (pin 5), tested with random patterns; a failed test locks the device like five wrong PINs, status 16; switched off in the current firmware and not offered in the companion) |
 | 0x17 | SET_CLEAR_ROOT | empty, or root (32) and the release key's signature (5,646 bytes): the root of the clear-signing descriptors (ERC-7730); taken only if the firmware's built-in release key signed it |
 | 0x16 | SHOW_KEY | account u32, generation u32: the PIN, then that key's 32 secret bytes as hex on the device's screen only |
 | 0x15 | NEW_WALLET | a device with no wallet makes one and shows its 24 words on its own screen; every command that needs the seed answers NO_WALLET (15) until then |

@@ -40,12 +40,12 @@ Ctrl+C stops everything a command started. The Chrome extension: `make extension
 `companion/apps/extension/dist` unpacked (it talks to the device through `make bridge` or
 `make emu`).
 
-**Device screen:** `SCREEN=virtual` (the default for now) shows the screen and its Approve /
-Reject buttons in a window on the laptop; `SCREEN=panel` builds the firmware for the display
-wired to the board and runs the bridge without a window, e.g. `make flash SCREEN=panel`.
-It applies to `firmware*`, `flash`, `boot`, `emu`, `web*` and `bridge`. The ST7789 driver
-(`src/panel.rs`) is written but hasn't run on hardware yet; once the panel is wired and
-checked, the default switches to `panel`.
+**Device screen:** `SCREEN=virtual` (the default) shows the screen and its Approve / Reject buttons in a
+window on the laptop; `SCREEN=panel` builds the firmware for the ST7789 and the two buttons wired to the board
+(drawn through the chip's hardware SPI2, buttons polled by the CPU: the variant that works on the real panel) and
+runs the bridge without a window, e.g. `make flash SCREEN=panel`. It applies to `firmware*`, `flash`, `boot`, `emu`,
+`web*` and `bridge`. A flash turns the bootloader's boot wait off, so a normal plug-in starts the wallet; to flash
+again, hold PROG while plugging the board in (or `make flash BOOTWAIT=on` once, then a plain replug is enough).
 
 Tests: `make test` (unit tests, no devnet), `make test-emu` (the whole wallet on a fresh
 emulator: send, reject, messages + ERC-1271, sponsorship, key switch, multisig; the script
@@ -106,7 +106,9 @@ assert!(verify(&mut ctx, &pk, &message_of(&sig_hash), &sig[..]));
   tests use the crate's vectors, including the known answer, and flip every value of a signature).
 - **Hardware hook:** all hashing goes through `Permutation::permute(&mut [u64; 25])`, the one
   operation the Baochip-1x combohash SHA3 mode provides; independent hashes go in pairs
-  through `permute2`, so the engine and the CPU work in parallel.
+  through `permute2`, so the engine and the CPU work in parallel (about 6 s per signature on the board; the
+  first signature after a restart also builds the account's top tree, about 40 s). `benchmarking/` holds the
+  firmware that reached 14.3 us per permutation with the CPU, the engine and four BIO cores hashing at once.
 - **Fault checks** (in `quazar-signer`): every signature is verified with the signing engine
   and again on the CPU. Signatures are made once, not twice: the "grafting trees" attack (a
   glitch off the signing path gives a valid signature that makes a one-time key sign two

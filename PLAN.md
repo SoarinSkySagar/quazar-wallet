@@ -2,8 +2,15 @@
 
 Post-quantum Ethereum hardware wallet on the Baochip-1x (Dabao board), for the
 OpenSilicon Dabao hackathon. Accounts are EIP-8141 smart accounts; the device signs
-frame-tx sig hashes with SPHINCS- C12, and the account's VERIFY frame checks the
-signature on chain and APPROVEs.
+frame-tx sig hashes with leanSPHINCS (n = 18, 5,646-byte signatures), and the account's VERIFY frame
+checks the signature on chain and APPROVEs.
+
+**Status (2026-12-15):** the wallet runs end to end on the Dabao with the real ST7789 and two buttons (`SCREEN=panel`):
+create or restore a wallet on the device, PIN, accounts, sends and batches, gas sponsorship, multisig, personal_sign /
+EIP-712 / Sign-In with Ethereum, and ERC-7730 clear signing, with the demo dApp and the Chrome extension. A signature
+takes about 6 s; `benchmarking/` shows the chip's hashing at 14.3 us per permutation. The unchecked boxes in M1 to M3
+below are historical: the work they describe was done differently (stateless signing, the device decoding frame
+transactions in `firmware/dabao-app-quazar/src/frametx.rs`).
 
 ## Hackathon judging
 
@@ -12,7 +19,7 @@ signature on chain and APPROVEs.
 | Works | Live demo on the board: seed → deploy account → clear-signed transfer → dApp tx → multisig |
 | New | Post-quantum signer on open silicon; first public use of the Baochip SHA3 (Keccak-f[1600]) engine |
 | Open | Everything in this repo, reproducible devnet, test vectors |
-| Uses the silicon | Keccak engine, TRNG, one-way counters (PIN tries, signature budget), key storage, glitch sensors, BIO cores, Xous/MMU |
+| Uses the silicon | Keccak engine, TRNG, one-way counters (PIN tries), key storage, glitch sensors, BIO cores, Xous/MMU |
 
 ## Architecture
 
@@ -123,14 +130,15 @@ Each milestone ends with something demoable. Board-only steps are marked (board)
 - [x] Xous app `firmware/dabao-app-quazar` (dev: test seed, RAM counter), USB HID + emulator,
       live job progress; C12 signs on the chip and verifies (6.1 s software Keccak)
 - [x] Combohash engine as Keccak-f[1600] (layout found on silicon) and **engine + CPU parallel
-      hashing**: 4.2 s per hardened signature (1.46× over CPU only)
+      hashing**: about 6 s per leanSPHINCS signature (n = 18, ~77,000 permutations); the first signature
+      after a restart builds the account's top tree (about 40 s, a KEY screen on the device)
 - [ ] Paced HID replies work around usb-bao1x dropping unread reports; fix upstream (retry)
 - [x] Keccak engine driver (combohash func 6), validated on the board, benchmarked (81 µs vs
       70 µs software per permutation; the win is overlap with the CPU)
 - [x] TRNG seed on first boot in keystore slots 300/301; per-key hardware one-way counters
       (200 + account*4 + generation; 8 accounts x 4 generations), incremented before each signature; budget 8,192/key
       (counter lines endure ~10k increments)
-- [ ] Seed backup/restore (needs a screen to show the 24 words) and PIN retry counter
+- [x] Seed backup/restore (the 24 words on the device screen) and PIN retry counter
 - [x] PROG button approves an approval screen (Dabao, `prog.rs`); signing time on hardware
 - [x] Gas sponsorship between Quazar accounts: sponsor approves on its device (SIGN_SPONSOR,
       `recordSponsor` at the sender), pay frame ~6k gas, fits the 300k verify budget; tested on
@@ -142,10 +150,10 @@ Each milestone ends with something demoable. Board-only steps are marked (board)
       each key reserved for rotation (`keypolicy.rs`); companion warns from 75% used
 - [x] Screen design for the target panel, rendered on the chip (240x240, 16-colour palette,
       seven-segment amounts, coloured results; vdisplay gets RLE row updates)
-- [ ] Real display: **1.54" 240x240 ST7789 IPS over SPI2** (PC0 clk, PC1 data, PC2 DC, PC3 CS,
+- [x] Real display: **1.54" 240x240 ST7789 IPS over SPI2** (PC0 clk, PC1 data, PC2 DC, PC3 CS,
       PB4 reset, PB5 backlight, 3V3); ST7789 driver on the bao1x SPIM (as `sh1107.rs`); replaces
       the `vdisplay` backend (which then stays dev-only)
-- [ ] Two physical buttons on free GPIO pins: **Approve** and **Reject** (the on-board RESET
+- [x] Two physical buttons on free GPIO pins (PB1 / PB2, polled by the CPU in the SPI2 panel build): **Approve** and **Reject** (the on-board RESET
       button reboots the chip, so it cannot be Reject; PROG stays as a fallback Approve)
 
 Approval rules (same for virtual and physical buttons):
@@ -154,7 +162,10 @@ Approval rules (same for virtual and physical buttons):
 - Timeout (e.g. 60 s with no press) = Reject.
 - Only one request is pending at a time; a new request while one is shown is refused.
 - [x] BIO core Keccak worker (`firmware/bio`, C via the Zig BIO toolchain): correct,
-      492 us/permutation, ~7x slower than the CPU, so not a hashing speed-up
+      492 us/permutation, ~7x slower than the CPU, so not a hashing speed-up on its own
+- [x] Everything at once (`benchmarking/`): the CPU assembly kernel, the engine and four hand-written assembly
+      BIO workers on whole hash chains: **14.3 us per permutation** on the board, results checked against the
+      reference (about 1.1 s of hashing per signature; ~3 s per signature wired into the signer, which is not in main)
 - [x] Independent verify-after-sign: every signature is verified again with the software
       Keccak on the CPU, against a key derived on the CPU (`Policy::cpu_check`)
 - [x] Chip security state (developer / paranoid / PQ boot / alarms) on the device and in the
@@ -164,7 +175,8 @@ Approval rules (same for virtual and physical buttons):
       restore by binary search over the word list; passphrase wallets; erase
 - [x] Token symbol / decimals hints; ERC-721 /
       ERC-1155 / setApprovalForAll / transferFrom / WETH decoders
-- [ ] ST7789 panel + buttons: driver written (`panel.rs`), not yet run on hardware
+- [x] ST7789 panel + buttons on the real board: the SPI2 driver (`SCREEN=panel`, `--panel-udma`) with CPU-polled
+      buttons works; the BIO display engine variant leaves this panel blank
 - [x] BIO custom I/O: display engine (palette/RLE -> SPI) and button engine (debounce, hold
       time), checked on the board by capture/drive test cores (`make bio-test`)
 - [ ] Better BIO uses: (b) buttons / OLED I/O,
@@ -225,12 +237,12 @@ Limit: none of these protect against someone who can reflash the board (develope
 
 ## Open questions / risks
 
-- Keccak engine untested on silicon; estimated ~12k HCLK cycles (~70 µs) per permutation from
-  reading the RTL (not simulated). Hardware may not beat software Keccak on the CPU.
+- Keccak engine on silicon: 81 µs per permutation (the RTL estimate was ~70 µs), slower than the CPU alone (70 µs);
+  the win is running it next to the CPU (~42 µs effective) and, with the BIO cores, `benchmarking/` (14.3 µs).
 - 300k cap is a proposal; mainnet defaults may differ per client. Alt mempool is the fallback.
 - C12 and its reference are unaudited research; C12 is not a NIST parameter set.
-- No screen on the Dabao yet: until the ST7789 is fitted, the `virtual-ui` dev backend draws the
-  device screen and buttons on the laptop, which is not a trust boundary (laptop malware could
-  fake it). Demo/development only; the security story needs the real display + physical button.
+- The default build (`SCREEN=virtual`) draws the device screen and buttons on the laptop, which is not a trust
+  boundary (laptop malware could fake it). The real ST7789 and two buttons work (`SCREEN=panel`); the security
+  story needs that build.
 - Device signature counting must survive power loss and never reuse a budget slot after restore
   (restoring a seed on a new device resets its counter).

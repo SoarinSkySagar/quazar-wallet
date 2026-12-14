@@ -82,7 +82,10 @@ Linux: `ss -ltn | grep -E ':(7610|7620|7630|5173) '`; macOS:
    When it finishes, check the board shows as `1d50:6197` (`lsusb`, or `ioreg` on macOS;
    `flash.sh` itself reports "Quazar is running" where `lsusb` exists). If the board stays in the bootloader
    (`1d50:6196`), run `make boot` once, or ask the user to press PROG.
-3. Start the stack in the background: `make web` (bridge + device window + website). It keeps
+3. Start the stack in the background: `make web` (bridge + device window + website). With the ST7789 and the two
+   buttons wired to the board (or if the user asks for "the board's own display"), pass `SCREEN=panel` to
+   `make flash-only` and `make web`: the firmware then draws through the chip's SPI2, the buttons are on the board and
+   no window opens. (`SCREEN=panel` is not "headless" in the sense of no display: it is the real screen.) It keeps
    running: never wait for it to exit. If a terminal-tab tool is available, prefer running it
    there so the user can see its output and stop it with Ctrl+C.
 

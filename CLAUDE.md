@@ -15,6 +15,8 @@ goals, architecture and milestones; tick milestone boxes there as work lands.
   drivers (`libs/bao1x-api/src/sce/combohash.rs`), Baochip PQ boot (`bao1x-boot/PQ.md`,
   `slh-dsa-bao1x`). The firmware's path dependencies point into it (`../../xous-core`).
 - `make help` lists the one-line commands (Makefile at the root); prefer them in docs.
+- `benchmarking/`: standalone benchmark firmware for the 14 us Keccak configuration and nothing else (its own
+  workspace, not built by `cargo test`); see its README.
 - Chip RTL: github.com/baochip/baochip-1x (`rtl/modules/crypto_hash/rtl/hashcore_sha3.sv`,
   `rtl/modules/crypto_top/rtl/combohasha.sv`).
 - leanSPHINCS specification: github.com/ethereum/lean-sphincs (`formal/Scheme/Spec.lean` is the
@@ -92,9 +94,11 @@ addresses to `companion/packages/core/src/devnet.json`). Chain ID 3151908, endpo
   (riscv binary + loader/xous/apps.uf2 in xous-core's target dir, replacing the burner images).
 - Flash: board in bootloader (`1d50:6196`, `BAOCHIP` mounted) -> copy the 3 uf2 + `sync`; start
   it with PROG or by writing `boot\r\n` to `/dev/ttyACM0` (1,000,000 baud). App = `1d50:6197`.
-- Approval: firmware feature `vdisplay` (default; the user has no panel yet). `panel` feature
-  (`./build.sh device --vdisplay=false --panel`, `SCREEN=panel`): ST7789 on SPI2 + buttons PB1/PB2
-  (`panel.rs`), compile-checked only, never run on hardware. Neither -> signing refused.
+- Approval: firmware feature `vdisplay` (default: a window on the laptop). `panel` feature: ST7789 on SPI2 +
+  buttons PB1/PB2 (`panel.rs`), **run on the real board**. `SCREEN=panel` (`make flash SCREEN=panel`) builds
+  `./build.sh device --vdisplay=false --panel-udma`: the screen is drawn through the chip's hardware SPI2 and the
+  buttons are polled by the CPU, no BIO core is used. That is the variant that works on the real ST7789; the
+  BIO display engine (`--panel` alone) leaves it blank on this board. Neither -> signing refused.
   Input screens (`Screen::Input`, ui kinds 3 PIN / 4 other) take the two buttons as bits
   (left 0, right 1); flows in `flows.rs` behind the `Io` trait (unit tests script the presses):
   8-bit signing PIN (SET_PIN 0x0E set/change, RESET_PIN 0x0F = 24 words then new PIN), asked after
@@ -168,22 +172,28 @@ addresses to `companion/packages/core/src/devnet.json`). Chain ID 3151908, endpo
 - Tripwire (`tripwire.rs`, TRIPWIRE 0x18): a wire between PC11 (sender, header pin 4) and PC10
   (receiver, pin 5). The device drives 64 random bits (TRNG, fresh every test) on the sender and the
   receiver must read the same pattern; a cut, held, shorted or floating wire fails (2^-64 to pass by
-  chance). Opt-in: the companion arms it (Settings, Tripwire; only with a PIN set and a wire that
-  reads right), disarm needs the PIN on the device. Armed, it is tested at boot, every 3 s while idle
+  chance). Opt-in in the code (TRIPWIRE 0x18 arms and disarms it), but **switched off in this commit**:
+  `tripwire.rs` `DEMO_OFF` makes `State::load` ignore whatever the chip stored, and the companion has no Tripwire
+  section in Settings. When armed, it is tested at boot, every 3 s while idle
   (the worker's `recv_timeout`), before every command that is not VERSION/INFO/SECURITY/TRIPWIRE/
   RESET_PIN, and again right after the PIN before a signature leaves. A failed test **trips**: state
   saved in slot 314 (`tripwire::SLOT`), the PIN tries burned on the one-way counter
   (`storage::burn_pin_tries`, same lock as five wrong PINs), locked screen, every other command
   answers status 16. Unlock = PIN reset with the 24 words, and only while the wire reads right
-  (`tripwire::reset`); with it still broken the owner may disarm at that screen. Hardware pins are
-  compile-checked only (no wire fitted yet); the emulator's `SimWire` reads noise while
+  (`tripwire::reset`); with it still broken the owner may disarm at that screen. On the board (a jumper
+  PC11 to PC10): the wire read right, a cut wire tripped the device and the lock stayed when the wire was put back;
+  the PIN reset with the words wasn't run on hardware. The emulator's `SimWire` reads noise while
   `<QUAZAR_STATE>.tripwire-cut` exists (emu-test cuts it). Not covered: an attacker who relays the
   sender's pattern in real time, or who edits the keystore slots (the lock rests on the one-way counter).
 - usb-bao1x drops HID reports written before the host read the previous one (5 ms poll):
   replies are paced at 8 ms/report.
-- Keccak backends measured: CPU 70 us, combohash engine 81 us, BIO core 492 us per permutation;
-  signing times of the earlier (7,740 B) scheme: 6.1 s (CPU), 4.16 s (engine + CPU pairs), 38 s (BIO) per hardened signature; the current scheme is re-measured in README.md. Engine layout: no
-  OPT3 swap, lane high half first.
+- Keccak backends measured: CPU (`keccak` crate) 70 us, combohash engine 81 us, BIO core with the compiled C worker
+  492 us per permutation. Engine layout: no OPT3 swap, lane high half first. The current signer (n = 18, ~77,000
+  permutations per signature, one at a time or in engine + CPU pairs) signs in about 6 s on the board; the first
+  signature after a restart takes about 40 s more, because it builds that account's top tree (565,000 permutations on
+  the CPU) once per restart. Faster: `benchmarking/` (below) reaches 14.3 us per permutation on hash chains with the CPU
+  assembly kernel, the engine and four BIO cores working at once (about 1.1 s of hashing per signature); wired into the
+  signer, that gave about 3 s per signature on the board, but that integration is not in this commit.
 - BIO custom I/O (`bioio.rs`, `bioproto.rs`): display engine (FIFO2 in, BIO pins 16-19 = PC0-3,
   opcodes cmd/data/run/pal/sync), button engine (FIFO3 out, BIO 14/13 = PB1/PB2, 1 kHz,
   10 ms debounce, event `0x8000_0000|btn<<24|held_ms`). Keccak keeps FIFO0/1. One FIFO

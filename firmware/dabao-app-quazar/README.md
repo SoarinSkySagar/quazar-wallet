@@ -49,11 +49,12 @@ emulator.
 
 **Approval (virtual display):** every signing request first shows an approval screen and waits
 for **Approve** or **Reject** (60 s timeout = reject); rejected or timed-out requests sign nothing
-and use no counter step. Until a real OLED + buttons exist, the screen is drawn on the laptop by
-`tools/quazar_display.py` (firmware built with `--vdisplay`, the default). That window is also the
+and use no counter step. In the default build the screen is drawn on the laptop by
+`tools/quazar_display.py` (firmware built with `--vdisplay`). That window is also the
 bridge to the device: other tools connect through it on 127.0.0.1:7620. It is a development
-stand-in, not a trust boundary: the laptop draws it. Built with `--vdisplay=false` (and no real
-display), the firmware refuses to sign.
+stand-in, not a trust boundary: the laptop draws it. With the real ST7789 and two buttons (the **Panel** build below) the
+screen and the buttons are on the device and the bridge opens no window. Built with `--vdisplay=false` and no
+panel, the firmware refuses to sign.
 
 **The screen is rendered on the chip** (`src/screen.rs`, `embedded-graphics`) into a 240x240
 framebuffer with a 16-colour palette, laid out for the target panel: a **1.54" 240x240 ST7789
@@ -67,11 +68,11 @@ over the two physical buttons (left / right); they are not touch targets.
 The chip sends the window only the rows that changed, run-length encoded (`byte = colour << 4 |
 run-1`, long runs `colour << 4 | 15, run-16`) with the palette: a full frame is 3-4.5 KB, a
 countdown tick a few hundred bytes, an unchanged poll 14 bytes. A button press returns the
-chip's new screen in the same round trip. The real panel will get the same frame, each index
+chip's new screen in the same round trip. The panel gets the same frame, each index
 expanded to RGB565. Preview every screen without a device:
 `QUAZAR_SCREENS=/some/dir cargo test --release dump_screens` (writes PPMs).
 
-**Planned wiring** (Dabao header, `docs/pinout/pins.csv` in baochip/dabao; the same SPI2 pins
+**Wiring** (as run on the board; Dabao header, `docs/pinout/pins.csv` in baochip/dabao; the same SPI2 pins
 Baosec uses for its display, `bao1x-hal/src/board/baosec.rs`):
 
 | ST7789 module | Dabao pin | Pad |
@@ -96,8 +97,10 @@ one-way counter), Change PIN, Forgot PIN (this wallet's 24 words, then a new PIN
 recovery words after the PIN, restore word by word (binary search over the BIP-39 list), a
 passphrase wallet, and erase. See `src/flows.rs` and the walkthrough, section 6.8.
 
-**Panel:** `./build.sh device --vdisplay=false --panel` builds for the ST7789 + two buttons
-wired as below (`src/panel.rs`). Compile-checked only so far: try it once the panel is wired.
+**Panel:** `./build.sh device --vdisplay=false --panel-udma` (what `make flash SCREEN=panel` runs) builds for the
+ST7789 + two buttons wired as above (`src/panel.rs`): the screen is drawn through the chip's hardware SPI2 and the
+buttons are polled by the CPU, and no BIO core is claimed. This is the variant that works on the real panel.
+`--panel` alone uses the BIO display engine and button engine instead, which leave this panel blank on the board.
 
 **Still development:** devnet / test funds only.
 
@@ -116,13 +119,16 @@ wired as below (`src/panel.rs`). Compile-checked only so far: try it once the pa
 Long jobs answer `PENDING` with live progress (job, Keccak permutations, elapsed); the client
 polls and prints a progress line, and warns if the count stops moving.
 
-## Measured on a Dabao (2026-11-12, the earlier SPHINCS- C12 signer)
+## Measured on a Dabao
 
-The per-permutation costs carry over to leanSPHINCS, which needs ~6.6× the permutations of a
-hardened C12 signature (two passes of 225k–268k, against two of 37.5k) and builds each key's
-top tree (271k permutations, on the CPU) once per key and boot. Measured 2026-11-15 on the
-board: **25.5 s** per hardened leanSPHINCS signature (engine + CPU in parallel), **22.5 s** for
-the boot key (CPU), and the signature verifies in Rust and in the on-chain verifier.
+leanSPHINCS (n = 18, about 77,000 Keccak permutations per signature): **about 6 s per signature** with the engine and the
+CPU hashing in pairs, and about **40 s to build an account's top tree** (565,000 permutations on the CPU), once per
+account per restart (the device shows a KEY screen while it does; the first signature after a restart waits for
+it). Per permutation: CPU 70 µs, combohash engine 81 µs, engine + CPU in pairs about 42 µs effective. The
+fastest the chip has been made to go is in [`benchmarking/`](../../benchmarking): the CPU assembly kernel, the
+engine and four BIO cores on whole hash chains reach 14.3 µs per permutation.
+
+The earlier scheme (SPHINCS- C12, 2026-11-12), for comparison of the units:
 
 | | Keccak-f[1600] | Hardened C12 signature |
 |---|---|---|
@@ -166,7 +172,7 @@ checked in):
   showed its power-on level for a moment: a stray SCK edge the test caught).
 * **Signing screen:** after Approve and the PIN, a SIGNING screen shows a progress bar driven
   by the Keccak permutation count (~76k per hardened signature). Measured on the board,
-  signing still takes 4.3 s with the bar updating.
+  signing takes about 6 s with the bar updating.
 * **Self-test** (`make bio-test`, CMD 0x12, not in a panel build): a capture core samples
   SCK/MOSI/DC at full speed and returns the bytes, compared with the model in
   `bioproto.rs` (itself checked against the uDMA driver's byte stream) at several SPI

@@ -27,10 +27,10 @@ what is not protected yet. The setup steps are in [walkthrough.md](walkthrough.m
 | Seed made on the chip | **TRNG** (true random number generator) | weak or host-chosen keys |
 | Seed sealed to the chip | **key store**: AES key wrap under a master key derived inside the chip | reading the seed out of storage; copying it to another chip |
 | Signing PIN attempts | **one-way counter** advanced before each check | guessing the PIN by cutting the power between tries |
-| Signing | **combohash engine** (Keccak) + CPU in parallel; **BIO core** | slow signing on a microcontroller (4.2 s instead of 6.1 s) |
+| Signing | **combohash engine** (Keccak) + CPU in parallel; **BIO core** | signing on a microcontroller taking tens of seconds (about 6 s on the board) |
 | Fault-attack defence | engine and CPU cross-check each signature | glitched or faulty hashing leaking key material |
 | What you approve | screen **rendered on the chip**, decisions from its buttons (and **PROG**) | the laptop changing what the transaction says |
-| Screen and buttons as custom I/O | **BIO cores**: a display engine (palette/run decoding + SPI) and a button engine (1 ms sampling, debounce, hold time) | the trusted path stalling or missing presses while the CPU signs; glitches registering as presses |
+| Screen and buttons as custom I/O | **BIO cores**: a display engine (palette/run decoding + SPI) and a button engine (1 ms sampling, debounce, hold time); they pass the board's self-test, but the panel build in use drives the screen through the chip's SPI2 and polls the buttons from the CPU | the trusted path stalling or missing presses while the CPU signs; glitches registering as presses |
 | Tamper and glitch alarms | **glitch sensors**, `POSSIBLE_ATTACKS` counter, paranoid mode | voltage and clock attacks going unnoticed |
 | Boot integrity | **immutable boot0**, signed boot1 and loader, ed25519 **plus SLH-DSA** | running firmware nobody signed |
 | A chip you can inspect | open RTL, **IRIS** infrared inspection, published boot hashes | hidden hardware trojans, swapped dies, altered boot code |
@@ -140,19 +140,25 @@ and kept in memory. The work runs on several parts of the chip:
 
 | Engine | Role | Per Keccak-f[1600] |
 |---|---|---|
-| CPU (RISC-V) | software Keccak | 70 µs |
+| CPU (RISC-V) | software Keccak (`keccak` crate) | 70 µs |
 | **combohash engine** | the chip's SHA-3 hardware, used as a bare Keccak-f permutation | 81 µs |
-| **engine + CPU in parallel** | the signer hashes two independent inputs at once, one on each | ~57 µs effective (1.46× faster) |
+| **engine + CPU in parallel** | the signer hashes two independent inputs at once, one on each | ~42 µs effective |
 | **BIO core** (PicoRV32) | Keccak in C on a separate small core, a second, independent piece of silicon | 492 µs |
 
-Measured on the board (2026-11-15): a hardened signature (two passes, compared, verified on the
-engine and on the CPU; the second pass has since been removed) took **25.5 s** with the engine and the CPU in parallel; building a key's
-top tree at boot takes **22.5 s** on the CPU (~12,000 permutations/s). The per-permutation
-figures above were measured with the earlier SPHINCS- C12 signer and carry over. The device starts signing as soon as a request arrives, behind the approval and PIN
-screens, and releases the signature only after Approve and the right PIN (a reject, a timeout
-or a wrong PIN cancels the work), so the reading and pressing time counts toward the 25.5 s. Measured
-on the board: reading the approval for 8 s and entering the PIN took 22 s, and the signature
-came 4.5 s after the last press (25.7 s of signing in all).
+What the signer in this repository does, measured on the board: a signature takes about **6 s** with the engine and
+the CPU working in pairs, and building an account's top tree takes about **40 s** on the CPU (565,000 permutations).
+The tree is kept in memory, so the first signature after a restart pays for it once per account (the device shows a
+KEY screen while it builds). The device starts signing as soon as a request arrives, behind the approval and PIN
+screens, and releases the signature only after Approve and the right PIN (a reject, a timeout or a wrong PIN cancels
+the work), so the time you spend reading and pressing counts toward those 6 s.
+
+The firmware in `benchmarking/` shows how far the same chip goes with everything working at once: the CPU running
+a hand-scheduled assembly kernel (58 µs a permutation, 46 µs for the rounds alone), the combohash engine, and **all
+four BIO cores** running hand-written assembly (about 107 µs a permutation per core), each taking whole hash chains
+so that only the first block and the end of a chain move. Together they manage **14.3 µs per permutation** on hash
+chains of the shape of a leanSPHINCS WOTS chain, results checked against the reference: about 1.1 s of hashing for
+the ~77,000 permutations of a signature. Wired into the signer that signed in about 3 s on the board (the rest is
+code around the hashing); that integration is not part of this commit.
 
 **Fault-attack defences.** A glitch during hash-based signing can produce a faulty signature,
 and faulty signatures can leak key material. Every signature therefore:
@@ -257,9 +263,9 @@ them.
   that asks the key store to unwrap the seed. Leaving developer mode needs a Quazar release
   signed by Baochip, or chips with Quazar's own key in boot0 (offered for orders of 10,000+
   chips). Keeping developer mode is a choice, to keep building on the board.
-- **Virtual display.** Until the ST7789 panel and its buttons are wired (the driver,
-  `src/panel.rs`, is written but untested), the laptop draws the screen and sends the button
-  presses. Malware on the laptop could:
+- **Virtual display.** In the default build (`SCREEN=virtual`) the laptop draws the screen and sends the button
+  presses. The real panel build (`SCREEN=panel`: the ST7789 on SPI2 and two buttons, run on the board) keeps both
+  on the device; with the virtual display, malware on the laptop could:
   - fake an approval;
   - read the recovery words and see the PIN being entered.
 
