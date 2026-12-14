@@ -1,0 +1,44 @@
+[package]
+name = "quazar-bench"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Benchmark firmware for the Dabao: Keccak-f[1600] permutations per second with the CPU, the combohash engine and the four BIO cores hashing at once (no wallet, no approvals)"
+
+# Built on its own, then handed to xous-core's xtask as a binary (like the Quazar app).
+[workspace]
+
+[[bin]]
+name = "quazar-bench"
+path = "src/main.rs"
+
+[dependencies]
+log = "0.4.14"
+xous = "0.9.71"
+log-server = { package = "xous-api-log", version = "0.1.70" }
+xous-names = { package = "xous-api-names", version = "0.9.72" }
+getrandom = "0.2"
+
+quazar-keccak-fast = { path = "keccak-fast" }
+
+usb-bao1x = { path = "../../xous-core/services/usb-bao1x" }
+bao1x-api = { path = "../../xous-core/libs/bao1x-api", features = ["std"] }
+utralib = { version = "0.1.27", default-features = false, features = ["std", "bao1x"] }
+# BIO cores: client of the BIO service in bao1x-hal-service
+bao1x-hal = { path = "../../xous-core/libs/bao1x-hal", features = ["std", "board-dabao"] }
+# REBOOT command: back to the bootloader without a replug
+susres = { package = "xous-api-susres", path = "../../xous-core/api/xous-api-susres", features = ["bao1x"] }
+
+[patch.crates-io]
+getrandom = { path = "../../xous-core/imports/getrandom" }
+usb-device = { git = "https://github.com/betrusted-io/usb-device.git", branch = "main" }
+utralib = { path = "../../xous-core/utralib" }
+svd2utra = { path = "../../xous-core/svd2utra" }
+
+[profile.release]
+codegen-units = 1
+debug = false
+strip = false
+lto = "fat"
+incremental = true
+opt-level = 3

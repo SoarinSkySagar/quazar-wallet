@@ -1,0 +1,9 @@
+[package]
+name = "quazar-keccak-fast"
+version = "0.1.0"
+edition = "2021"
+description = "Keccak-f[1600] for the Baochip's VexRiscv: the assembly kernel and its helpers (benchmark)"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+keccak = "0.1"
