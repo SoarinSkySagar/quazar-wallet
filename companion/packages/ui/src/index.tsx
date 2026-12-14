@@ -571,52 +571,6 @@ function Menu({ items }: { items: { label: string; onClick: () => void; disabled
   );
 }
 
-function TripwireSection({ wallet }: { wallet: QuazarWallet }) {
-  const { status, busy, run } = useTask();
-  const [t, setT] = useState<{ armed: boolean; tripped: boolean; wireOk: boolean } | null>(null);
-  const [error, setError] = useState("");
-  const load = useCallback(() => {
-    wallet.deviceTripwire("status").then((x) => (setT(x), setError(""))).catch((e) => setError(e?.message ?? String(e)));
-  }, [wallet]);
-  useEffect(load, [load]);
-  const act = (a: "arm" | "disarm", done: string) =>
-    run(async (p) => {
-      p(a === "disarm" ? "Disarm: enter your PIN on the device" : "Arming...");
-      setT(await wallet.deviceTripwire(a));
-      return done;
-    });
-  return (
-    <section className="qz-section">
-      <h1 className="qz-h1">Tripwire</h1>
-      <p className="qz-lede">
-        A wire from pin 4 (PC11) to pin 5 (PC10) of the board. The device sends a fresh random pattern on one pin and checks that the
-        other reads exactly the same. Run the wire so that opening the case cuts it: if the pattern doesn't come back, the device locks
-        like five wrong PINs and only the PIN reset (your 24 words, with the wire back in place) unlocks it.
-      </p>
-      {error ? (
-        <div className="qz-notice warn">{error}</div>
-      ) : !t ? (
-        <div className="qz-empty">Asking the device...</div>
-      ) : (
-        <div className="qz-kv">
-          <span>State</span>
-          <span>{t.tripped ? "Tripped: locked" : t.armed ? "Armed" : "Off"}</span>
-          <span>Wire</span>
-          <span>{t.wireOk ? "Reads right" : "Not connected or broken"}</span>
-        </div>
-      )}
-      <Menu
-        items={[
-          { label: "Arm the tripwire", disabled: busy || !t || t.armed || t.tripped || !t.wireOk, onClick: () => act("arm", "Armed: the device tests the wire now") },
-          { label: "Disarm (PIN on the device)", disabled: busy || !t || !t.armed || t.tripped, onClick: () => act("disarm", "Disarmed") },
-          { label: "Test the wire", disabled: busy, onClick: () => run(async () => (load(), "Tested")) },
-        ]}
-      />
-      <StatusLine s={status} />
-    </section>
-  );
-}
-
 function RecoverySection({
   wallet,
   generation,
@@ -1486,7 +1440,6 @@ function Activity({ store, cfg, tick, account }: { store: Store; cfg: QuazarConf
                 <div className="qz-li-title">{a.summary}</div>
                 <div className="qz-li-meta">
                   <span>Block {a.block}</span>
-                  <span>Signed in {(a.signMs / 1000).toFixed(1)} s</span>
                   {a.origin && <span>{a.origin}</span>}
                   <span>{new Date(a.time).toLocaleString()}</span>
                 </div>
@@ -1970,7 +1923,7 @@ function Settings({ cfg, onSave, extra }: { cfg: QuazarConfig; onSave: (c: Quaza
 
 // ------------------------------------------------------------ first launch: connect a Quazar
 
-type Gate = "checking" | "no-device" | "setup" | "pin" | "new" | "ready";
+type Gate = "checking" | "no-device" | "setup" | "locked" | "pin" | "new" | "ready";
 
 function Onboarding({
   gate,
@@ -2002,7 +1955,7 @@ function Onboarding({
       .then(([st]) => setPreview({ address: st.address, deployed: st.deployed, balance: st.balance }))
       .catch(() => setPreview(null));
   }, [gate, cfg]);
-  const found = gate === "new" || gate === "setup" || gate === "pin";
+  const found = gate === "new" || gate === "setup" || gate === "pin" || gate === "locked";
   return (
     <div className={`qz ${popup ? "qz-popup" : "qz-web"}`}>
       <style>{CSS}</style>
@@ -2075,6 +2028,46 @@ function Onboarding({
               </div>
               <StatusLine s={status} />
             </div>
+          </>
+        ) : gate === "locked" ? (
+          <>
+            <h1 className="qz-h1">Your Quazar is locked</h1>
+            <p className="qz-lede">
+              The tripwire wire between pin 4 and pin 5 was cut or taken out, so the device locked itself. Putting the wire back does not
+              unlock it. Make sure the wire is in place, then reset the PIN with your 24 recovery words on the device.
+            </p>
+            <div className="qz-row">
+              <button
+                className="qz-btn"
+                disabled={busy}
+                onClick={() =>
+                  run(async (p) => {
+                    p("Enter your 24 recovery words on the device, then a new PIN...");
+                    await new QuazarWallet(cfg, 0).deviceResetPin();
+                    onRetry();
+                    return "Unlocked";
+                  })
+                }
+              >
+                Reset PIN with my 24 words
+              </button>
+              <button
+                className="qz-btn"
+                disabled={busy}
+                onClick={() =>
+                  run(async (p) => {
+                    p("Confirm twice on the device to erase this wallet...");
+                    await new QuazarWallet(cfg, 0).deviceWipe();
+                    onRetry();
+                    return "Erased";
+                  })
+                }
+              >
+                I lost the words: erase the wallet
+              </button>
+            </div>
+            <p className="qz-lede">Erasing deletes the keys on this device. Without your 24 words the funds on it can't be recovered.</p>
+            <StatusLine s={status} />
           </>
         ) : gate === "pin" ? (
           <>
@@ -2207,7 +2200,7 @@ export function WalletApp({
   // the home screen (balance, Send / Receive / Sponsor, then these tabs) or one of the three flows
   const [flow, setFlow] = useState<View | null>(incoming ? "sponsor" : null);
   // which group of Settings is open (null: the list of groups)
-  const [group, setGroup] = useState<"key" | "recovery" | "device" | "tripwire" | "network" | "sites" | null>(null);
+  const [group, setGroup] = useState<"key" | "recovery" | "device" | "network" | "sites" | null>(null);
   const [tab, setTab] = useState<Tab>("tokens");
   // the asset Send opens with (set by the Send button on a token's row)
   const [sendAsset, setSendAsset] = useState<Address | "eth" | undefined>();
@@ -2248,6 +2241,15 @@ export function WalletApp({
       if (sec?.walletSet === false) {
         if (live) setGate("setup");
         return;
+      }
+      // the tripwire tripped: the device is locked (it refuses everything else, so it must be asked first)
+      try {
+        if ((await w.deviceTripwire()).tripped) {
+          if (live) setGate("locked");
+          return;
+        }
+      } catch {
+        // an older firmware without the command: carry on
       }
       try {
         await w.deviceKey();
@@ -2454,7 +2456,7 @@ export function WalletApp({
               {flow === "settings" ? (
                 <span className="qz-flowbar-title">
                   {group
-                    ? `Settings · ${{ key: "Signing key", recovery: "Recovery", tripwire: "Tripwire", device: "Device check", network: "Network and device", sites: "Connected sites" }[group]}`
+                    ? `Settings · ${{ key: "Signing key", recovery: "Recovery", device: "Device check", network: "Network and device", sites: "Connected sites" }[group]}`
                     : "Settings"}
                 </span>
               ) : (
@@ -2485,7 +2487,6 @@ export function WalletApp({
                     items={[
                       { label: "Signing key", onClick: () => setGroup("key") },
                       { label: "Recovery", disabled: !deviceUp, onClick: () => setGroup("recovery") },
-                      { label: "Tripwire", disabled: !deviceUp, onClick: () => setGroup("tripwire") },
                       { label: "Device check", onClick: () => setGroup("device") },
                       { label: "Network and device", onClick: () => setGroup("network") },
                       ...(settingsExtra ? [{ label: "Connected sites", onClick: () => setGroup("sites") }] : []),
@@ -2495,7 +2496,6 @@ export function WalletApp({
               )}
               {flow === "settings" && group === "key" && <KeySection wallet={wallet} store={store} acct={acct} refresh={refresh} />}
               {flow === "settings" && group === "device" && <DeviceCheck sec={security.sec} error={security.error} deviceUp={deviceUp} />}
-              {flow === "settings" && group === "tripwire" && deviceUp && <TripwireSection wallet={wallet} />}
               {flow === "settings" && group === "sites" && settingsExtra && <section className="qz-section">{settingsExtra}</section>}
               {flow === "settings" && group === "recovery" && deviceUp && (
                 <RecoverySection

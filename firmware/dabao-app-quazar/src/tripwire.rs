@@ -59,6 +59,8 @@ pub fn test(wire: &mut dyn Wire, random: &mut dyn FnMut(&mut [u8]) -> bool) -> R
 
 /// Keystore slot of the tripwire record: after the eight public-key records.
 pub const SLOT: usize = storage::PK_CACHE_SLOT + 8;
+/// The tripwire is inert in this build (it is opt-in and nothing arms it).
+const DEMO_OFF: bool = true;
 const MAGIC: &[u8; 8] = b"QZTRIP01";
 
 /// What the device remembers across restarts.
@@ -72,6 +74,11 @@ pub struct State {
 
 impl State {
     pub fn load(s: &mut impl Slots) -> State {
+        // Demo build: the tripwire is switched off whatever an earlier firmware stored (a record left armed or tripped).
+        if DEMO_OFF && !cfg!(test) {
+            let _ = s;
+            return State::default();
+        }
         match s.read(SLOT) {
             Some(r) if &r[..8] == MAGIC => State { armed: r[8] == 1, tripped: r[9] == 1 },
             _ => State::default(),
