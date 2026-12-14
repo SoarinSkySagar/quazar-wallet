@@ -10,6 +10,12 @@ use quazar_c12::Permutation;
 use quazar_c12::SoftKeccak;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+/// A unit that holds a job longer than this has stopped answering (a 16-step chain takes about 2 ms).
+const UNIT_DEADLINE: Duration = Duration::from_millis(300);
+/// The clock is a call to the timer service (about 20 us): read it this often (loop passes), not every pass.
+const CHECK_EVERY: u64 = 4096;
 
 #[cfg(target_os = "xous")]
 use crate::biopool::BioPool;
@@ -147,6 +153,14 @@ pub fn run(units: &mut Units, work: &mut Work, cancel: &AtomicBool, perms: &Atom
     let mut bio_busy: Vec<Option<usize>> = units.bio.as_ref().map(|b| vec![None; b.slots()]).unwrap_or_default();
     let mut iter: u64 = 0;
     let mut cpu_done: u64 = 0;
+    // a job is stamped with the time of the last check (a little early: never late)
+    let mut last_check = Instant::now();
+    #[cfg(target_os = "xous")]
+    let mut eng_since = last_check;
+    #[cfg(target_os = "xous")]
+    let mut bio_since = vec![last_check; bio_busy.len()];
+    #[cfg(target_os = "xous")]
+    let mut engine_dead = false;
 
     loop {
         iter += 1;
@@ -155,9 +169,34 @@ pub fn run(units: &mut Units, work: &mut Work, cancel: &AtomicBool, perms: &Atom
             queue.clear();
         }
 
+        // ---- units that stopped answering
+        if iter.is_multiple_of(CHECK_EVERY) {
+            let now = Instant::now();
+            last_check = now;
+            #[cfg(target_os = "xous")]
+            {
+                if let Some((i, _)) = eng {
+                    if now - eng_since > UNIT_DEADLINE {
+                        log::error!("combohash engine stopped answering: its work goes to the other units");
+                        queue.push_front(i);
+                        eng = None;
+                        engine_dead = true;
+                    }
+                }
+                if let Some(bio) = units.bio.as_mut() {
+                    for s in 0..bio_busy.len() {
+                        if bio_busy[s].is_some() && now - bio_since[s] > UNIT_DEADLINE {
+                            log::error!("BIO core {s} stopped answering: the BIO cores are left out");
+                            bio.failed = true;
+                        }
+                    }
+                }
+            }
+        }
+
         // ---- the engine
         #[cfg(target_os = "xous")]
-        if let Some(hw) = units.hw.as_mut() {
+        if let Some(hw) = units.hw.as_mut().filter(|_| !engine_dead) {
             match eng {
                 None => {
                     if let Some(i) = queue.pop_front() {
@@ -166,6 +205,7 @@ pub fn run(units: &mut Units, work: &mut Work, cancel: &AtomicBool, perms: &Atom
                             Work::Chains(c) => hw.start(&c[i].state(0)),
                         }
                         eng = Some((i, 0));
+                        eng_since = last_check;
                     }
                 }
                 Some((i, step)) => {
@@ -242,6 +282,7 @@ pub fn run(units: &mut Units, work: &mut Work, cancel: &AtomicBool, perms: &Atom
                                 }
                             }
                             bio_busy[s] = Some(i);
+                            bio_since[s] = last_check;
                         }
                     }
                 }

@@ -50,9 +50,9 @@ pub use digest::FrameTxSigHash;
 /// call overhead); the devnet run refines it.
 pub const VERIFY_FRAME_GAS: u64 = 100_000;
 
-/// Keys kept built (~37 KiB each): the account in use and one more (e.g. the next
+/// Keys kept built (~37 KiB each): the accounts in use and one more (e.g. the next
 /// generation during a rotation).
-pub const KEY_CACHE: usize = 2;
+pub const KEY_CACHE: usize = 3;
 
 /// Signing policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,7 +216,17 @@ impl<P: Permutation> Signer<P> {
                 self.cached.insert(0, k);
             }
             None => {
-                let sk = try_derive_signing_key(&mut self.ctx, &self.seed, path).ok_or(Error::Cancelled)?;
+                let mut sk = try_derive_signing_key(&mut self.ctx, &self.seed, path).ok_or(Error::Cancelled)?;
+                // A public key remembered from an earlier build (the chip keeps a record of each account's key) says
+                // what this build has to give. The backend may be the fast hardware pool: a glitched hash in it
+                // can't make a root that matches the record, so a mismatch means the build is wrong, and the key is
+                // built again on the CPU alone (which also tells a record of another seed apart: it is replaced).
+                if let Some(known) = self.known_public_key(path) {
+                    if sk.public_key() != known {
+                        sk = try_derive_signing_key(&mut Ctx::new(SoftKeccak), &self.seed, path).ok_or(Error::Cancelled)?;
+                        self.pks.retain(|(p, _)| *p != path);
+                    }
+                }
                 self.cached.truncate(KEY_CACHE - 1);
                 if !self.pks.iter().any(|(p, _)| *p == path) {
                     self.pks.push((path, sk.public_key()));

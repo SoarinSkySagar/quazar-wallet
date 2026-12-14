@@ -50,7 +50,9 @@ ifeq ($(SCREEN),virtual)
   VDISPLAY_FLAG := --vdisplay=true
   STACK_FLAGS   :=
 else ifeq ($(SCREEN),panel)
-  VDISPLAY_FLAG := --vdisplay=false --panel
+  # the panel is drawn through the chip's SPI2 and its buttons are polled by the CPU (`--panel-udma`): no BIO core is
+  # used for the screen, so the signer gets all four
+  VDISPLAY_FLAG := --vdisplay=false --panel-udma
   STACK_FLAGS   := --panel
 else
   $(error SCREEN must be `virtual` (laptop window) or `panel` (display on the board), not `$(SCREEN)`)

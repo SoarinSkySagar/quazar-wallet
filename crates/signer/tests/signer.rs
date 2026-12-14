@@ -115,12 +115,14 @@ fn signing_is_deterministic_and_keeps_the_key() {
     s.sign_frame_tx(path, h, &mut b).unwrap();
     assert_eq!(a, b, "leanSPHINCS signing is deterministic (opt_rand = PK.seed)");
     assert!(!s.is_ready(KeyPath::new(1, 0)));
-    // two keys stay built; a third evicts the least recently used
+    // KEY_CACHE (three) keys stay built; one more evicts the least recently used
     s.prepare(KeyPath::new(1, 0)).unwrap();
     assert!(s.is_ready(path) && s.is_ready(KeyPath::new(1, 0)));
     s.prepare(path).unwrap();
     s.prepare(KeyPath::new(2, 0)).unwrap();
-    assert!(s.is_ready(path) && s.is_ready(KeyPath::new(2, 0)) && !s.is_ready(KeyPath::new(1, 0)));
+    assert!(s.is_ready(path) && s.is_ready(KeyPath::new(1, 0)) && s.is_ready(KeyPath::new(2, 0)));
+    s.prepare(KeyPath::new(3, 0)).unwrap();
+    assert!(s.is_ready(path) && s.is_ready(KeyPath::new(2, 0)) && s.is_ready(KeyPath::new(3, 0)) && !s.is_ready(KeyPath::new(1, 0)));
 }
 
 
@@ -315,8 +317,8 @@ fn cancelling_stops_signing_and_key_builds_early() {
 #[test]
 fn public_keys_are_remembered_after_their_key_is_evicted() {
     let mut s = signer(Policy::default());
-    let pks: Vec<_> = (0..3).map(|a| s.public_key(KeyPath::new(a, 0))).collect();
-    assert!(!s.is_ready(KeyPath::new(0, 0)), "evicted (two keys stay built)");
+    let pks: Vec<_> = (0..=quazar_signer::KEY_CACHE as u32).map(|a| s.public_key(KeyPath::new(a, 0))).collect();
+    assert!(!s.is_ready(KeyPath::new(0, 0)), "evicted (KEY_CACHE keys stay built)");
     for (a, pk) in pks.iter().enumerate() {
         assert_eq!(s.known_public_key(KeyPath::new(a as u32, 0)), Some(*pk));
     }
@@ -368,4 +370,38 @@ fn a_public_key_record_of_another_seed_or_path_or_damage_is_refused() {
     }
     assert!(!b.remember_public_key_record(path, &[0u8; 32]));
     assert!(b.known_public_key(path).is_none());
+}
+
+
+/// A backend that corrupts its first n permutations: a glitched hash engine.
+struct Glitchy {
+    bad: u64,
+    n: u64,
+}
+impl Permutation for Glitchy {
+    fn permute(&mut self, s: &mut [u64; 25]) {
+        SoftKeccak.permute(s);
+        if self.n < self.bad {
+            s[0] ^= 1;
+        }
+        self.n += 1;
+    }
+}
+
+#[test]
+fn a_key_built_on_a_glitching_backend_is_checked_against_the_remembered_public_key() {
+    let path = KeyPath::new(0, 0);
+    // the true public key, from an honest build (what the chip's record holds)
+    let mut honest = Signer::new(SoftKeccak, Seed::from_bytes([5u8; 64]), Policy::default());
+    let pk = honest.public_key(path);
+    let record = honest.public_key_record(path).unwrap();
+    // another signer of the same seed whose backend glitches while the key is built
+    let mut s = Signer::new(Glitchy { bad: 200_000, n: 0 }, Seed::from_bytes([5u8; 64]), Policy::default());
+    assert!(s.remember_public_key_record(path, &record));
+    s.prepare(path).unwrap();
+    assert_eq!(s.known_public_key(path), Some(pk), "the wrong root was refused, the key built again on the CPU");
+    let mut out = sig_buf();
+    let raw = [1u8; 32];
+    s.sign_frame_tx(path, FrameTxSigHash::from_host_unverified(raw), &mut out).unwrap();
+    assert!(verify(&mut Ctx::new(SoftKeccak), &pk, &message_of(&raw), &out[..]), "and its signature is the true key's");
 }

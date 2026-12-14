@@ -6,15 +6,17 @@
 //! a different pattern: with 64 random bits the chance that a broken wire still reads right is
 //! 2^-64. Run the wire through the enclosure (or around the board) and opening it breaks it.
 //!
-//! Once armed, a failed test **trips** the device: it locks the same way five wrong PINs do (the
-//! PIN attempts are burned on their one-way counter), shows a locked screen, and refuses every
-//! command but the version, the security report, the tripwire status and the PIN reset. The reset
-//! (the 24 recovery words, then a new PIN) unlocks it, and only while the wire tests right; with
-//! the wire still broken the words can instead disarm the tripwire.
+//! The tripwire is **always on**: there is no setting for it. The wallet works only while the wire
+//! reads right. A failed test **trips** the device: it locks the same way five wrong PINs do (the PIN
+//! attempts are burned on their one-way counter), shows a locked screen, and refuses every command but
+//! the version, the security report, the tripwire status and the PIN reset. The lock is remembered
+//! across restarts and **stays when the wire is put back**: only the PIN reset lifts it (the 24
+//! recovery words, then a new PIN), and only while the wire reads right. A device with no wallet yet
+//! has nothing to lock: it just refuses everything until the wire reads right.
 //!
 //! The pins are PC11 (the sender, header pin 4) and PC10 (the receiver, header pin 5) of the
-//! Dabao: unused by the panel and the buttons. **Untested on hardware** until a wire is fitted;
-//! the logic and the lock are tested against a scripted wire and in the emulator.
+//! Dabao: unused by the panel and the buttons. If the wire is lost for good, the words restore the
+//! wallet on another device.
 
 use crate::storage::{self, Owc, Slots};
 
@@ -64,8 +66,6 @@ const MAGIC: &[u8; 8] = b"QZTRIP01";
 /// What the device remembers across restarts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct State {
-    /// The tripwire is armed: it is tested, and a failed test locks the device.
-    pub armed: bool,
     /// A test failed and the device has not been reset since.
     pub tripped: bool,
 }
@@ -73,7 +73,7 @@ pub struct State {
 impl State {
     pub fn load(s: &mut impl Slots) -> State {
         match s.read(SLOT) {
-            Some(r) if &r[..8] == MAGIC => State { armed: r[8] == 1, tripped: r[9] == 1 },
+            Some(r) if &r[..8] == MAGIC => State { tripped: r[9] == 1 },
             _ => State::default(),
         }
     }
@@ -81,17 +81,17 @@ impl State {
     pub fn save(&self, s: &mut impl Slots) -> bool {
         let mut r = [0u8; 32];
         r[..8].copy_from_slice(MAGIC);
-        r[8] = self.armed as u8;
+        r[8] = 1; // armed: always (the byte stays so records of the earlier, optional tripwire read the same)
         r[9] = self.tripped as u8;
         s.write(SLOT, &r) && s.read(SLOT) == Some(r)
     }
 
-    /// 0 off, 1 armed, 2 tripped (the security report's byte).
+    /// 1 armed (always), 2 tripped (the security report's byte).
     pub fn code(&self) -> u8 {
         if self.tripped {
             2
         } else {
-            self.armed as u8
+            1
         }
     }
 }
@@ -111,28 +111,22 @@ pub fn trip<S: Slots + Owc>(s: &mut S, state: &mut State) -> bool {
 /// What the PIN reset (the 24 recovery words, right) does about the tripwire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reset {
-    /// Not armed and not tripped: nothing to do.
+    /// Not tripped: nothing to do.
     Nothing,
     /// The wire tests right: the lock is lifted.
     Unlocked,
-    /// The wire is still broken, and the owner chose to disarm the tripwire: lifted, and off.
-    Disarmed,
-    /// The wire is still broken: the device stays locked.
+    /// The wire still tests wrong: the device stays locked.
     StillLocked,
 }
 
-/// The rule of the PIN reset: only a wire that tests right lifts the lock; with the wire still
-/// broken the owner (who just proved it with the words) can instead disarm the tripwire.
-pub fn reset(state: &mut State, wire_ok: impl FnOnce() -> bool, disarm: impl FnOnce() -> bool) -> Reset {
-    if !state.armed && !state.tripped {
+/// The rule of the PIN reset: only a wire that tests right lifts the lock.
+pub fn reset(state: &mut State, wire_ok: impl FnOnce() -> bool) -> Reset {
+    if !state.tripped {
         return Reset::Nothing;
     }
     if wire_ok() {
         state.tripped = false;
         Reset::Unlocked
-    } else if disarm() {
-        *state = State::default();
-        Reset::Disarmed
     } else {
         Reset::StillLocked
     }
@@ -353,14 +347,14 @@ mod tests {
         let mut m = Mem::default();
         assert!(storage::set_pin(&mut m, 0b1011_0010));
         assert_eq!(storage::pin_tries_left(&mut m), storage::PIN_TRIES);
-        let mut state = State { armed: true, tripped: false };
+        let mut state = State { tripped: false };
         assert!(trip(&mut m, &mut state));
         assert!(state.tripped);
         assert_eq!(storage::pin_tries_left(&mut m), 0, "the PIN is locked");
         assert_eq!(storage::check_pin(&mut m, 0b1011_0010), storage::PinCheck::Locked, "even the right PIN");
         // after a restart the state is read back
         let again = State::load(&mut m);
-        assert_eq!(again, State { armed: true, tripped: true });
+        assert_eq!(again, State { tripped: true });
         assert_eq!(again.code(), 2);
         // the PIN reset (new PIN, new snapshot) lifts the PIN lock
         assert!(storage::set_pin(&mut m, 0b0110_0110));
@@ -369,28 +363,30 @@ mod tests {
 
     #[test]
     fn the_reset_lifts_the_lock_only_for_a_wire_that_tests_right() {
-        let tripped = State { armed: true, tripped: true };
+        let tripped = State { tripped: true };
         let mut s = tripped;
-        assert_eq!(reset(&mut s, || true, || panic!("not asked")), Reset::Unlocked);
-        assert_eq!(s, State { armed: true, tripped: false });
+        assert_eq!(reset(&mut s, || true), Reset::Unlocked);
+        assert_eq!(s, State { tripped: false });
         let mut s = tripped;
-        assert_eq!(reset(&mut s, || false, || false), Reset::StillLocked);
+        assert_eq!(reset(&mut s, || false), Reset::StillLocked);
         assert_eq!(s, tripped, "still locked");
-        let mut s = tripped;
-        assert_eq!(reset(&mut s, || false, || true), Reset::Disarmed);
-        assert_eq!(s, State::default());
-        let mut off = State::default();
-        assert_eq!(reset(&mut off, || panic!("not tested"), || panic!("not asked")), Reset::Nothing);
+        let mut ok = State::default();
+        assert_eq!(reset(&mut ok, || panic!("not tested")), Reset::Nothing);
     }
 
     #[test]
-    fn the_saved_state_reads_back_and_a_blank_slot_is_off() {
+    fn the_saved_state_reads_back_and_a_blank_slot_is_not_tripped() {
         let mut m = Mem::default();
         assert_eq!(State::load(&mut m), State::default());
-        let s = State { armed: true, tripped: false };
+        assert_eq!(State::default().code(), 1, "armed even before anything is saved");
+        let s = State { tripped: true };
         assert!(s.save(&mut m));
         assert_eq!(State::load(&mut m), s);
-        assert_eq!(s.code(), 1);
-        assert_eq!(State::default().code(), 0);
+        assert_eq!(s.code(), 2);
+        // a record of the earlier, optional tripwire (armed = 0) still loads
+        let mut r = [0u8; 32];
+        r[..8].copy_from_slice(MAGIC);
+        m.write(SLOT, &r);
+        assert_eq!(State::load(&mut m), State { tripped: false });
     }
 }
