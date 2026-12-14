@@ -259,10 +259,10 @@ export class QuazarWallet {
     await this.bridge("device.setPin");
   }
 
-  /** The tripwire (a wire between two pins that the device tests with random patterns): status, arm, or
-   *  disarm (the PIN, on the device). `wireOk`: the wire reads right now. A tripped device is locked. */
-  async deviceTripwire(action: "status" | "arm" | "disarm" = "status"): Promise<{ armed: boolean; tripped: boolean; wireOk: boolean }> {
-    return this.bridge("device.tripwire", { action });
+  /** The tripwire (a wire from pin 4 to pin 5 that the device tests with random patterns; always on, no setting):
+   *  `wireOk`: the wire reads right now; `tripped`: the device is locked until the PIN is reset with the 24 words. */
+  async deviceTripwire(): Promise<{ armed: boolean; tripped: boolean; wireOk: boolean }> {
+    return this.bridge("device.tripwire", { action: "status" });
   }
 
   /** Forgot the PIN: this wallet's 24 words on the device, then a new PIN. */

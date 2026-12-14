@@ -571,52 +571,6 @@ function Menu({ items }: { items: { label: string; onClick: () => void; disabled
   );
 }
 
-function TripwireSection({ wallet }: { wallet: QuazarWallet }) {
-  const { status, busy, run } = useTask();
-  const [t, setT] = useState<{ armed: boolean; tripped: boolean; wireOk: boolean } | null>(null);
-  const [error, setError] = useState("");
-  const load = useCallback(() => {
-    wallet.deviceTripwire("status").then((x) => (setT(x), setError(""))).catch((e) => setError(e?.message ?? String(e)));
-  }, [wallet]);
-  useEffect(load, [load]);
-  const act = (a: "arm" | "disarm", done: string) =>
-    run(async (p) => {
-      p(a === "disarm" ? "Disarm: enter your PIN on the device" : "Arming...");
-      setT(await wallet.deviceTripwire(a));
-      return done;
-    });
-  return (
-    <section className="qz-section">
-      <h1 className="qz-h1">Tripwire</h1>
-      <p className="qz-lede">
-        A wire from pin 4 (PC11) to pin 5 (PC10) of the board. The device sends a fresh random pattern on one pin and checks that the
-        other reads exactly the same. Run the wire so that opening the case cuts it: if the pattern doesn't come back, the device locks
-        like five wrong PINs and only the PIN reset (your 24 words, with the wire back in place) unlocks it.
-      </p>
-      {error ? (
-        <div className="qz-notice warn">{error}</div>
-      ) : !t ? (
-        <div className="qz-empty">Asking the device...</div>
-      ) : (
-        <div className="qz-kv">
-          <span>State</span>
-          <span>{t.tripped ? "Tripped: locked" : t.armed ? "Armed" : "Off"}</span>
-          <span>Wire</span>
-          <span>{t.wireOk ? "Reads right" : "Not connected or broken"}</span>
-        </div>
-      )}
-      <Menu
-        items={[
-          { label: "Arm the tripwire", disabled: busy || !t || t.armed || t.tripped || !t.wireOk, onClick: () => act("arm", "Armed: the device tests the wire now") },
-          { label: "Disarm (PIN on the device)", disabled: busy || !t || !t.armed || t.tripped, onClick: () => act("disarm", "Disarmed") },
-          { label: "Test the wire", disabled: busy, onClick: () => run(async () => (load(), "Tested")) },
-        ]}
-      />
-      <StatusLine s={status} />
-    </section>
-  );
-}
-
 function RecoverySection({
   wallet,
   generation,
@@ -2207,7 +2161,7 @@ export function WalletApp({
   // the home screen (balance, Send / Receive / Sponsor, then these tabs) or one of the three flows
   const [flow, setFlow] = useState<View | null>(incoming ? "sponsor" : null);
   // which group of Settings is open (null: the list of groups)
-  const [group, setGroup] = useState<"key" | "recovery" | "device" | "tripwire" | "network" | "sites" | null>(null);
+  const [group, setGroup] = useState<"key" | "recovery" | "device" | "network" | "sites" | null>(null);
   const [tab, setTab] = useState<Tab>("tokens");
   // the asset Send opens with (set by the Send button on a token's row)
   const [sendAsset, setSendAsset] = useState<Address | "eth" | undefined>();
@@ -2454,7 +2408,7 @@ export function WalletApp({
               {flow === "settings" ? (
                 <span className="qz-flowbar-title">
                   {group
-                    ? `Settings · ${{ key: "Signing key", recovery: "Recovery", tripwire: "Tripwire", device: "Device check", network: "Network and device", sites: "Connected sites" }[group]}`
+                    ? `Settings · ${{ key: "Signing key", recovery: "Recovery", device: "Device check", network: "Network and device", sites: "Connected sites" }[group]}`
                     : "Settings"}
                 </span>
               ) : (
@@ -2485,7 +2439,6 @@ export function WalletApp({
                     items={[
                       { label: "Signing key", onClick: () => setGroup("key") },
                       { label: "Recovery", disabled: !deviceUp, onClick: () => setGroup("recovery") },
-                      { label: "Tripwire", disabled: !deviceUp, onClick: () => setGroup("tripwire") },
                       { label: "Device check", onClick: () => setGroup("device") },
                       { label: "Network and device", onClick: () => setGroup("network") },
                       ...(settingsExtra ? [{ label: "Connected sites", onClick: () => setGroup("sites") }] : []),
@@ -2495,7 +2448,6 @@ export function WalletApp({
               )}
               {flow === "settings" && group === "key" && <KeySection wallet={wallet} store={store} acct={acct} refresh={refresh} />}
               {flow === "settings" && group === "device" && <DeviceCheck sec={security.sec} error={security.error} deviceUp={deviceUp} />}
-              {flow === "settings" && group === "tripwire" && deviceUp && <TripwireSection wallet={wallet} />}
               {flow === "settings" && group === "sites" && settingsExtra && <section className="qz-section">{settingsExtra}</section>}
               {flow === "settings" && group === "recovery" && deviceUp && (
                 <RecoverySection
