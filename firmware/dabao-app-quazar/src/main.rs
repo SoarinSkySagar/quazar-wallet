@@ -1827,6 +1827,19 @@ fn main() -> ! {
             app.tripwire_check();
             app.refresh_idle(KeyPath::new(0, 0));
             worker_tx.send(protocol::response(Status::Ok, b"boot key ready")).ok();
+            // The top tree of account 0 is built now, after every restart, so the first signature doesn't wait for it. The
+            // panel says so; requests that arrive meanwhile wait their turn.
+            if app.wallet_set && !app.tw.tripped {
+                ui::ui().set_idle(screen::Screen::Result {
+                    tone: Tone::Warn,
+                    word: "KEYS".into(),
+                    lines: vec!["Generating keys".into(), "about 30 seconds".into(), "after every restart".into(), "Please wait".into()],
+                });
+                let t = Instant::now();
+                let r = app.signer.prepare(KeyPath::new(0, 0));
+                log::info!("account 0 signing key ready in {} ms ({r:?})", t.elapsed().as_millis());
+                app.refresh_idle(KeyPath::new(0, 0));
+            }
             loop {
                 // while nothing is asked, the wire is tested every few seconds
                 match worker_rx.recv_timeout(TRIPWIRE_EVERY) {
