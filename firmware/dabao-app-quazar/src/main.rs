@@ -85,7 +85,7 @@ pub struct Keccak {
 /// The FIFOs (one BIO core each) the pool may use: all four, or two when the panel's display and buttons hold
 /// FIFO2 and FIFO3.
 #[cfg(target_os = "xous")]
-const BIO_FIFOS: &[usize] = if cfg!(feature = "panel") { &[0, 1] } else { &[0, 1, 2, 3] };
+const BIO_FIFOS: &[usize] = if cfg!(all(feature = "panel", not(feature = "panel-udma"))) { &[0, 1] } else { &[0, 1, 2, 3] };
 
 impl Keccak {
     fn new() -> Self {
