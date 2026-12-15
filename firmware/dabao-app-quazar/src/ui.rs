@@ -104,7 +104,7 @@ impl State {
             let ph = (BOOT_CLOCK.get_or_init(Instant::now).elapsed().as_millis() / 200 % 240) as u8;
             let p = self.work.map(|(base, expect)| {
                 let done = crate::PERMS.load(std::sync::atomic::Ordering::Relaxed).wrapping_sub(base);
-                ((done as u64 * 1000 / expect.max(1) as u64).min(1000) / 10 * 10) as u16
+                ((done as u64 * 1000 / expect.max(1) as u64).min(1000) / PROGRESS_STEP * PROGRESS_STEP) as u16
             });
             if ph != *phase || p != *permille {
                 *phase = ph;
@@ -116,7 +116,7 @@ impl State {
         // until the result screen replaces it (a gas-guard retry can take longer than expected)
         if let (Some((base, expect)), Screen::Working { permille, .. }) = (self.work, &mut self.screen) {
             let done = crate::PERMS.load(std::sync::atomic::Ordering::Relaxed).wrapping_sub(base);
-            let p = ((done as u64 * 1000 / expect.max(1) as u64).min(990) / 10 * 10) as u16;
+            let p = ((done as u64 * 1000 / expect.max(1) as u64).min(990) / PROGRESS_STEP * PROGRESS_STEP) as u16;
             if p != *permille {
                 *permille = p;
                 self.seq = self.seq.wrapping_add(1);
@@ -155,6 +155,9 @@ pub struct Ui {
 }
 
 static UI: OnceLock<Ui> = OnceLock::new();
+/// Progress bars move in steps of this many permille (5%): each step is a new frame for the panel to render and send,
+/// on the CPU that is signing at the same time.
+const PROGRESS_STEP: u64 = 50;
 /// The boot animation's clock.
 static BOOT_CLOCK: OnceLock<Instant> = OnceLock::new();
 
@@ -233,12 +236,14 @@ impl Ui {
         self.input(id, right).is_some()
     }
 
-    /// The current frame and its sequence number (for the panel).
+    /// The current frame and its sequence number (for the panel), or `None` when frame `shown` is still current:
+    /// a frame is only rendered when the screen changed (rendering the 240x280 frame costs the CPU milliseconds,
+    /// and the panel asks every 15 ms, while a signature needs that CPU).
     #[cfg_attr(not(feature = "panel"), allow(dead_code))]
-    pub fn frame(&self) -> (u32, Frame) {
+    pub fn frame_if_changed(&self, shown: Option<u32>) -> Option<(u32, Frame)> {
         let mut s = self.state.lock().unwrap();
         s.tick();
-        (s.seq, s.render())
+        (shown != Some(s.seq)).then(|| (s.seq, s.render()))
     }
 
     /// Set the screen shown when nothing needs a decision.

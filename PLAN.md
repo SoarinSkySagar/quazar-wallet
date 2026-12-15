@@ -8,7 +8,7 @@ checks the signature on chain and APPROVEs.
 **Status (2026-12-15):** the wallet runs end to end on the Dabao with the real ST7789 and two buttons (`SCREEN=panel`):
 create or restore a wallet on the device, PIN, accounts, sends and batches, gas sponsorship, multisig, personal_sign /
 EIP-712 / Sign-In with Ethereum, and ERC-7730 clear signing, with the demo dApp and the Chrome extension. A signature
-takes about 3.5 s (CPU, engine and three BIO cores together; account keys are built ahead, on the boot screen or when
+takes about 2.8 s (CPU, engine and three BIO cores together; account keys are built ahead, on the boot screen or when
 the app switches account); `benchmarking/` shows the chip's hashing at 14.3 us per permutation. The fourth BIO core
 runs the **tripwire** (always on): a random signal through a wire from PC11 to PC10, checked bit by bit; one wrong
 bit locks the device. The unchecked boxes in M1 to M3
@@ -133,7 +133,7 @@ Each milestone ends with something demoable. Board-only steps are marked (board)
 - [x] Xous app `firmware/dabao-app-quazar` (dev: test seed, RAM counter), USB HID + emulator,
       live job progress; C12 signs on the chip and verifies (6.1 s software Keccak)
 - [x] Combohash engine as Keccak-f[1600] (layout found on silicon) and **engine + CPU parallel
-      hashing**, then the pool (CPU asm kernel + engine + three BIO cores): about 3.5 s per leanSPHINCS
+      hashing**, then the pool (CPU asm kernel + engine + three BIO cores): about 2.8 s per leanSPHINCS
       signature (n = 18, ~77,000 permutations); the account's top tree is built ahead (~15 s, on the boot
       screen or a KEY screen when the app switches account), checked against the stored public key
 - [ ] Paced HID replies work around usb-bao1x dropping unread reports; fix upstream (retry)
@@ -170,7 +170,7 @@ Approval rules (same for virtual and physical buttons):
 - [x] Everything at once (`benchmarking/`): the CPU assembly kernel, the engine and four hand-written assembly
       BIO workers on whole hash chains: **14.3 us per permutation** on the board, results checked against the
       reference (about 1.1 s of hashing per signature); wired into the signer (`pool.rs`, with three BIO cores, the
-      fourth running the tripwire): about 3.5 s per signature
+      fourth running the tripwire): about 2.8 s per signature
 - [x] Independent verify-after-sign: every signature is verified again with the software
       Keccak on the CPU (`Policy::cpu_check`); a key built on the hardware units is kept only if its public key
       equals the stored one (`Signer::prepare_checked`), else it is built again on the CPU
@@ -245,7 +245,7 @@ Limit: none of these protect against someone who can reflash the board (develope
 ## Open questions / risks
 
 - Keccak engine on silicon: 81 µs per permutation (the RTL estimate was ~70 µs), slower than the CPU alone (70 µs);
-  the win is running it next to the CPU and three BIO cores (the pool, about 3.5 s a signature); `benchmarking/`
+  the win is running it next to the CPU and three BIO cores (the pool, about 2.8 s a signature); `benchmarking/`
   reaches 14.3 µs a permutation on hash chains alone.
 - 300k cap is a proposal; mainnet defaults may differ per client. Alt mempool is the fallback.
 - leanSPHINCS and this signer are unaudited research; leanSPHINCS is a proposal, not a NIST parameter set.

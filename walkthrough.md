@@ -160,7 +160,7 @@ flowchart LR
 | Transaction signature | **leanSPHINCS** (hash-based, post-quantum), about 77,000 Keccak permutations per signature | **CPU, combohash engine and three BIO cores together** (the hashing pool) | quantum-safe, and cheap enough to verify on chain |
 | Fault checks | each signature verified by the signing units, then **verified again with the CPU's software Keccak** (signed once, not twice); a key built on the hardware units is kept only if it matches the stored public key | pool + CPU | a glitched or faulty unit can't release a signature the honest key doesn't accept |
 | Chip lifecycle | developer mode, paranoid mode, PQ-boot, glitch alarms | Baochip **one-way counters** (boot-owned) | shown on the device and in the companion ([10](#10-verify-your-device)) |
-| Keccak-f[1600] permutation | the core of every leanSPHINCS hash | the CPU (assembly kernel), the combohash engine (SHA3 mode) and three **BIO cores**, sharing batches of independent hashes | about 3.5 s per signature instead of about 6 s on the engine and CPU alone |
+| Keccak-f[1600] permutation | the core of every leanSPHINCS hash | the CPU (assembly kernel), the combohash engine (SHA3 mode) and three **BIO cores**, sharing batches of independent hashes | about 2.8 s per signature instead of about 6 s on the engine and CPU alone |
 | Tamper detection (tripwire) | a random signal sent on PC11 and checked bit by bit on PC10, through a wire | the fourth **BIO core** | opening the case (cutting the wire) locks the device, even while the CPU is busy |
 | Signing PIN attempts | counted before each check | Baochip **one-way counter** 232 | cutting the power can't hide a wrong guess |
 | Transaction hash the device signs | keccak256 of the EIP-8141 sig-hash preimage | main CPU | the device computes it from the tx it decoded, not from a hash the laptop sends |
@@ -183,7 +183,7 @@ rotating to the next key starts a fresh allowance.
   padding stay in software). On its own it is slightly slower than the CPU (81 µs against
   70 µs per permutation). The gain comes from running it *alongside* the CPU and the BIO cores: the signer hands
   out batches of independent hashes (whole WOTS chains, tree levels, search trials) to whichever unit is free
-  (`pool.rs`). A leanSPHINCS signature (~77,000 permutations) takes about **3.5 s** on the board. Building an
+  (`pool.rs`). A leanSPHINCS signature (~77,000 permutations) takes about **2.8 s** on the board. Building an
   account's top tree (565,000 permutations) takes about 15 s, once per account per restart, and happens ahead: on
   the boot screen for the current account, on a KEY screen when the app switches to another, so no first signature
   waits for it. `benchmarking/` runs the CPU, the engine and four BIO cores on hash chains alone at 14.3 µs per
@@ -283,7 +283,7 @@ of the Baochip's. The app code is the same as on the board. The differences:
 
 - **No Baochip hardware.** No combohash engine, BIO cores, TRNG or one-way counters. The
   signer falls back to software Keccak on your CPU (well under a second per signature on a laptop
-  instead of about 3.5 s on the board).
+  instead of about 2.8 s on the board).
 - **Plain file state.** The seed and counters live in a plain file,
   `firmware/dabao-app-quazar/target/quazar-state.bin`. It is not secret and not one-way.
 - **TCP instead of USB.** The device listens on TCP 127.0.0.1:7610.
@@ -462,7 +462,7 @@ just like the on-screen Approve. It does nothing at other times.
 ## 6. Using the wallet
 
 Everything here works the same on the emulator and the board. The only differences are
-speed (the board takes about 3.5 s per signature and about 15 s, while booting or switching account, to build an account's key after each restart) and that the board's state is in real
+speed (the board takes about 2.8 s per signature and about 15 s, while booting or switching account, to build an account's key after each restart) and that the board's state is in real
 hardware.
 
 ### 6.1 First start: "Connect your Quazar", the PIN, "Create wallet"
@@ -568,7 +568,7 @@ to the next), then one approval and the PIN. A batch can be sponsored like a sin
    work already done.
 6. **Signing:**
    - **leanSPHINCS signature.** It is made once over the sig hash. On
-     the board the Keccak work is shared by the CPU, the combohash engine and three BIO cores (about 3.5 s).
+     the board the Keccak work is shared by the CPU, the combohash engine and three BIO cores (about 2.8 s).
    - **Constant verify cost.** Every signature verifies in the same 829 permutations, so
      every one fits the 300k verify budget.
 7. **Back on the laptop.** The wallet puts the 5,646-byte signature into its slot and

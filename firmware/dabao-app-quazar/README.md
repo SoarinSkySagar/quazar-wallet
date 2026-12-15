@@ -123,7 +123,7 @@ polls and prints a progress line, and warns if the count stops moving.
 
 ## Measured on a Dabao
 
-leanSPHINCS (n = 18, about 77,000 Keccak permutations per signature): **about 3.5 s per signature** with the CPU, the
+leanSPHINCS (n = 18, about 77,000 Keccak permutations per signature): **about 2.8 s per signature** with the CPU, the
 engine and three BIO cores hashing together (`src/pool.rs`), and about **15 s to build an account's top tree** (565,000
 permutations) on the same units, kept only if its root matches the account's stored public key (otherwise, and for an
 account's very first key, about 40 s on the CPU). The tree is built ahead, once per account per restart: the current
@@ -193,7 +193,7 @@ display engine, so the panel build in use (`--panel-udma`) doesn't load them:
   showed its power-on level for a moment: a stray SCK edge the test caught).
 * **Signing screen:** after Approve and the PIN, a SIGNING screen shows a progress bar driven
   by the Keccak permutation count (~77k per signature). Measured on the board,
-  signing takes about 3.5 s with the bar updating.
+  signing takes about 2.8 s with the bar updating.
 * **Self-test** (`make bio-test`, CMD 0x12, firmware built with `--features bio-selftest`, not in a panel build): a capture core samples
   SCK/MOSI/DC at full speed and returns the bytes, compared with the model in
   `bioproto.rs` (itself checked against the uDMA driver's byte stream) at several SPI
@@ -283,7 +283,7 @@ Then, in another terminal (approve each signature in the window):
 ```bash
 cd ~/work/baochip/quazar
 tools/.venv/bin/python tools/quazar_client.py info
-tools/.venv/bin/python tools/quazar_client.py sign-test   # ~3.5 s on the chip (the pool), approved + PIN on the device
+tools/.venv/bin/python tools/quazar_client.py sign-test   # ~2.8 s on the chip (the pool), approved + PIN on the device
 ```
 
 A transaction on the devnet, approved on the device screen:

@@ -28,7 +28,7 @@ what is not protected yet. The setup steps are in [walkthrough.md](walkthrough.m
 | Seed made on the chip | **TRNG** (true random number generator) | weak or host-chosen keys |
 | Seed sealed to the chip | **key store**: AES key wrap under a master key derived inside the chip | reading the seed out of storage; copying it to another chip |
 | Signing PIN attempts | **one-way counter** advanced before each check | guessing the PIN by cutting the power between tries |
-| Signing | **combohash engine** (Keccak), CPU and three **BIO cores** hashing together | signing on a microcontroller taking tens of seconds (about 3.5 s on the board) |
+| Signing | **combohash engine** (Keccak), CPU and three **BIO cores** hashing together | signing on a microcontroller taking tens of seconds (about 2.8 s on the board) |
 | Fault-attack defence | each signature checked by the signing units, then again with the CPU's software Keccak; hardware-built keys checked against the stored public key | glitched or faulty hashing leaking key material |
 | What you approve | screen **rendered on the chip**, decisions from its buttons (and **PROG**) | the laptop changing what the transaction says |
 | Tripwire (tamper wire) | a **BIO core** (custom I/O): a random signal from the TRNG-seeded generator on PC11, checked bit by bit on PC10, ~1 Mbit/s, always on; a wrong bit latches and burns the PIN tries on the **one-way counter** | opening the case (cutting the wire) and then using the device |
@@ -145,16 +145,16 @@ and kept in memory. The work runs on several parts of the chip:
 | CPU (RISC-V) | hand-scheduled assembly Keccak (`crates/keccak-fast`, bit-interleaved), checked against the software one at start | 58 µs (70 µs with the `keccak` crate) |
 | **combohash engine** | the chip's SHA-3 hardware, used as a bare Keccak-f permutation | 81 µs |
 | **three BIO cores** (PicoRV32, 700 MHz) | hand-written assembly Keccak on separate small cores, each running whole hash chains | about 107 µs each |
-| **the pool** (`pool.rs`) | batches of independent hashes (WOTS chains, tree levels, search trials) handed to whichever of the above is free | about 3.5 s per signature |
+| **the pool** (`pool.rs`) | batches of independent hashes (WOTS chains, tree levels, search trials) handed to whichever of the above is free | about 2.8 s per signature |
 
-What the signer in this repository does, measured on the board: a signature takes about **3.5 s** with the CPU, the
+What the signer in this repository does, measured on the board: a signature takes about **2.8 s** with the CPU, the
 engine and three BIO cores hashing together, and building an account's top tree (565,000 permutations) takes about
 **15 s** on the same units. The tree is kept in memory and built ahead: the current account's while the device boots,
 another account's on a KEY screen when the app switches to it, so a first signature waits for none. A tree built on
 the hardware units is kept only if its root matches the account's stored public key; otherwise (and for an account's
 very first key, about **40 s**) it is built on the CPU alone. The device starts signing as soon as a request arrives,
 behind the approval and PIN screens, and releases the signature only after Approve and the right PIN (a reject, a
-timeout or a wrong PIN cancels the work), so the time you spend reading and pressing counts toward those 3.5 s.
+timeout or a wrong PIN cancels the work), so the time you spend reading and pressing counts toward those 2.8 s.
 
 The firmware in `benchmarking/` shows how far the same chip goes with everything working at once: the CPU running
 a hand-scheduled assembly kernel (58 µs a permutation, 46 µs for the rounds alone), the combohash engine, and **all
@@ -162,7 +162,7 @@ four BIO cores** running hand-written assembly (about 107 µs a permutation per 
 so that only the first block and the end of a chain move. Together they manage **14.3 µs per permutation** on hash
 chains of the shape of a leanSPHINCS WOTS chain, results checked against the reference: about 1.1 s of hashing for
 the ~77,000 permutations of a signature. The wallet's signer uses the same method with three BIO cores (the fourth
-watches the tripwire): about 3.5 s per signature, the rest being the code around the hashing and the signature's
+watches the tripwire): about 2.8 s per signature, the rest being the code around the hashing and the signature's
 small batches and serial steps.
 
 **Fault-attack defences.** A glitch during hash-based signing can produce a faulty signature,

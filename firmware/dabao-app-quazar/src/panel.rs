@@ -323,8 +323,7 @@ fn run_bio(mut panel: BioPanel) -> ! {
     log::info!("panel: ST7789 on a BIO display engine (SPI {} MHz), buttons on a BIO button engine", BIO_SCK_HZ / 1_000_000);
     let mut shown: Option<(u32, Frame)> = None;
     loop {
-        let (seq, frame) = ui::ui().frame();
-        if shown.as_ref().map(|(s, _)| *s) != Some(seq) {
+        if let Some((seq, frame)) = ui::ui().frame_if_changed(shown.as_ref().map(|(s, _)| *s)) {
             let rows = match &shown {
                 Some((_, old)) => frame.changed_rows(old),
                 None => Some((0, HEIGHT as usize)),
@@ -374,8 +373,7 @@ pub fn spawn() {
             let mut presses = [0u32; 2];
             let mut shown_status = ([false; 2], [0u32; 2]);
             loop {
-                let (seq, frame) = ui::ui().frame();
-                if shown.as_ref().map(|(s, _)| *s) != Some(seq) {
+                if let Some((seq, frame)) = ui::ui().frame_if_changed(shown.as_ref().map(|(s, _)| *s)) {
                     let rows = match &shown {
                         Some((_, old)) => frame.changed_rows(old),
                         None => Some((0, HEIGHT as usize)),

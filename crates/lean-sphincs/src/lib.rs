@@ -73,6 +73,9 @@ const KEY_BATCH: usize = 8;
 const SEARCH_BATCH: u32 = 24;
 /// FORS leaves hashed per batch.
 const LEAF_BATCH: usize = 128;
+/// FORS trees built together: their secrets squeezed side by side and their leaves and levels hashed in shared
+/// batches (the top levels of one tree alone are batches of 4, 2, 1). Each tree in hand costs ~37 KiB of heap.
+const FORS_GROUP: usize = 4;
 
 const TAG: &[u8; 11] = b"leanSPHINCS";
 const CONTEXT: &[u8; 40] = b"leanSPHINCS:n18:h5.5.18:k16a10w16v36T340";
@@ -535,36 +538,59 @@ impl<P: Permutation> Ctx<P> {
 
     // ------------------------------------------------------------ FORS
 
-    /// Tree `c` of the FORS instance at `(tree, leaf)`: (root, secret `s`, path to leaf `s`).
-    fn fors_tree(&mut self, p: &Node, sk: &[u8; SEED_LEN], tree: u64, leaf: u32, c: u32, s: u32) -> Option<(Node, Node, [Node; FORS_HEIGHT])> {
-        let base = c << FORS_HEIGHT;
-        let mut raw = vec![0u8; (1 << FORS_HEIGHT) * N];
-        self.secrets(p, sk, &adrs(0, tree, FORS_PRF, leaf, 0, base), &mut raw);
-        let leaf_adrs = |j: u32| adrs(0, tree, FORS_TREE, leaf, 0, base + j);
-        let mut leaves = Vec::with_capacity(1 << FORS_HEIGHT);
+    /// Several trees `(c, s)` of the FORS instance at `(tree, leaf)` built together (see [`FORS_GROUP`]): for each,
+    /// (root, secret `s`, path to leaf `s`), the root of its 2^10 leaves `TH(P, ADRS, secret_j)`.
+    fn fors_group(&mut self, p: &Node, sk: &[u8; SEED_LEN], tree: u64, leaf: u32, cs: &[(u32, u32)]) -> Option<Vec<(Node, Node, [Node; FORS_HEIGHT])>> {
+        let count = 1usize << FORS_HEIGHT;
+        // the secrets of every tree: one SHAKE256 call each, squeezed together
+        let prf: Vec<[u8; ADRS_LEN]> = cs.iter().map(|&(c, _)| adrs(0, tree, FORS_PRF, leaf, 0, c << FORS_HEIGHT)).collect();
+        let mut raw = self.secrets_many(p, sk, &prf, count * N);
+        let leaf_adrs = |c: u32, j: u32| adrs(0, tree, FORS_TREE, leaf, 0, (c << FORS_HEIGHT) + j);
+        // the leaves of every tree, in batches that run across the trees
+        let total = cs.len() * count;
+        let mut cur: Vec<Vec<Node>> = cs.iter().map(|_| Vec::with_capacity(count)).collect();
         let mut st = vec![[0u64; 25]; LEAF_BATCH];
-        for l0 in (0..1usize << FORS_HEIGHT).step_by(LEAF_BATCH) {
+        for b0 in (0..total).step_by(LEAF_BATCH) {
             if self.perm.cancelled() {
-                raw.zeroize();
+                raw.iter_mut().for_each(|r| r.zeroize());
                 st.zeroize();
                 return None;
             }
-            for (k, s) in st.iter_mut().enumerate() {
-                let j = l0 + k;
-                *s = th_state(p, &leaf_adrs(j as u32), &[&raw[j * N..(j + 1) * N]]);
+            let n = LEAF_BATCH.min(total - b0);
+            for (k, s) in st[..n].iter_mut().enumerate() {
+                let (g, j) = ((b0 + k) / count, (b0 + k) % count);
+                *s = th_state(p, &leaf_adrs(cs[g].0, j as u32), &[&raw[g][j * N..(j + 1) * N]]);
             }
-            self.perm.permute_many_lanes(&mut st, 3);
-            leaves.extend(st.iter().map(first_n));
+            self.perm.permute_many_lanes(&mut st[..n], 3);
+            for k in 0..n {
+                cur[(b0 + k) / count].push(first_n(&st[k]));
+            }
         }
         st.zeroize();
-        let secret: Node = raw[s as usize * N..(s as usize + 1) * N].try_into().unwrap();
-        raw.zeroize();
-        let lv = self.levels(leaves, |z, j| adrs(0, tree, FORS_TREE, leaf, z, (c << (FORS_HEIGHT as u32 - z)) + j), p);
-        let mut path = [[0u8; N]; FORS_HEIGHT];
-        for (z, x) in path.iter_mut().enumerate() {
-            *x = lv[z][((s >> z) ^ 1) as usize];
+        let secrets: Vec<Node> = cs.iter().enumerate().map(|(g, &(_, s))| raw[g][s as usize * N..(s as usize + 1) * N].try_into().unwrap()).collect();
+        raw.iter_mut().for_each(|r| r.zeroize());
+        drop(raw);
+        // level by level, every tree in one batch; a level is dropped once its path node is taken
+        let mut paths = vec![[[0u8; N]; FORS_HEIGHT]; cs.len()];
+        for z in 0..FORS_HEIGHT {
+            for (g, &(_, s)) in cs.iter().enumerate() {
+                paths[g][z] = cur[g][((s >> z) ^ 1) as usize];
+            }
+            let h = z as u32 + 1; // height of the nodes being made
+            let half = cur[0].len() / 2;
+            let mut st: Vec<[u64; 25]> = Vec::with_capacity(cs.len() * half);
+            for (g, &(c, _)) in cs.iter().enumerate() {
+                for j in 0..half {
+                    let a = adrs(0, tree, FORS_TREE, leaf, h, (c << (FORS_HEIGHT as u32 - h)) + j as u32);
+                    st.push(th_state(p, &a, &[&cur[g][2 * j], &cur[g][2 * j + 1]]));
+                }
+            }
+            self.perm.permute_many_lanes(&mut st, 3);
+            for (g, next) in cur.iter_mut().enumerate() {
+                *next = st[g * half..(g + 1) * half].iter().map(first_n).collect();
+            }
         }
-        Some((lv[FORS_HEIGHT][0], secret, path))
+        Some(cs.iter().enumerate().map(|(g, _)| (cur[g][0], secrets[g], paths[g])).collect())
     }
 
     // ------------------------------------------------------------ the message digest
@@ -770,14 +796,16 @@ impl SigningKey {
         let (tree, leaf) = position(index, 0);
         let mut roots = [[0u8; N]; FORS_TREES];
         let mut off = N;
-        for (c, root) in roots.iter_mut().enumerate() {
-            let (rt, secret, path) = ctx.fors_tree(&p, sk, tree, leaf, c as u32, indices[c])?;
-            *root = rt;
-            sig[off..off + N].copy_from_slice(&secret);
-            for (z, x) in path.iter().enumerate() {
-                sig[off + N + z * N..off + 2 * N + z * N].copy_from_slice(x);
+        for c0 in (0..FORS_TREES).step_by(FORS_GROUP) {
+            let cs: Vec<(u32, u32)> = (c0..(c0 + FORS_GROUP).min(FORS_TREES)).map(|c| (c as u32, indices[c])).collect();
+            for (k, (rt, secret, path)) in ctx.fors_group(&p, sk, tree, leaf, &cs)?.into_iter().enumerate() {
+                roots[c0 + k] = rt;
+                sig[off..off + N].copy_from_slice(&secret);
+                for (z, x) in path.iter().enumerate() {
+                    sig[off + N + z * N..off + 2 * N + z * N].copy_from_slice(x);
+                }
+                off += (FORS_HEIGHT + 1) * N;
             }
-            off += (FORS_HEIGHT + 1) * N;
         }
         let mut msg_l = ctx.th_long(&p, &adrs(0, tree, FORS_ROOTS, leaf, 0, 0), &roots);
         // the layers, bottom up: each key signs what the layer below gives

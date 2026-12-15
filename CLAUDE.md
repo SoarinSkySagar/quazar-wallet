@@ -195,8 +195,9 @@ addresses to `companion/packages/core/src/devnet.json`). Chain ID 3151908, endpo
   492 us per permutation. Engine layout: no OPT3 swap, lane high half first. The signer batches its work
   (`Permutation::permute_many_lanes` / `chains`) through the pool (`pool.rs`): the CPU assembly kernel
   (`crates/keccak-fast`), the engine and **three** BIO cores (`biopool.rs`, FIFO0..2, claimed per signature), about
-  about 2.5 s per signature on the board in the vdisplay build and 3.2-3.7 s in the panel build (the panel thread
-  draws while it signs; ≈1.7-2.6 s of it in batches; 14.3 us/permutation is the pure-chain rate of
+  about 2.8 s per signature on the board in the panel build (2.6-3.4 s measured; ≈2.0-2.2 s of it in batches; the panel renders a frame
+  only when the screen changes and progress moves in 5% steps; the 16 FORS trees are built in groups of 4, their
+  secrets squeezed side by side, so only ~250 permutations per signature run one at a time; 14.3 us/permutation is the pure-chain rate of
   `benchmarking/`, the signature's small batches and serial parts can't reach it). Key builds (the top tree, 565,000
   permutations, once per account per restart): with a stored public-key record the pool builds it (~13-17 s) and
   `Signer::prepare_checked` keeps it only if its public key equals the record, else the CPU builds it (~40 s; also the

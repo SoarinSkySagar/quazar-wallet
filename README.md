@@ -3,7 +3,7 @@
 A post-quantum Ethereum hardware wallet on the Baochip-1x (Dabao board). The device
 signs EIP-8141 frame-transaction sig hashes with a hash-based signature (leanSPHINCS),
 and the account contract's VERIFY frame checks it on chain and APPROVEs. The chip's CPU, its hash engine and three
-of its BIO cores share the signing work (about 3.5 s a signature); the fourth BIO core watches a tamper wire (the
+of its BIO cores share the signing work (about 2.8 s a signature); the fourth BIO core watches a tamper wire (the
 tripwire) and locks the device if it is cut.
 
 See [PLAN.md](PLAN.md) for the architecture, decisions and milestones, and
@@ -120,7 +120,7 @@ assert!(verify(&mut ctx, &pk, &message_of(&sig_hash), &sig[..]));
   tests use the crate's vectors, including the known answer, and flip every value of a signature).
 - **Hardware hook:** all hashing goes through `Permutation::permute(&mut [u64; 25])`, the one
   operation the Baochip-1x combohash SHA3 mode provides; independent hashes go in pairs
-  through `permute_many_lanes` / `chains`, so the CPU, the engine and three BIO cores work together (about 3.5 s
+  through `permute_many_lanes` / `chains`, so the CPU, the engine and three BIO cores work together (about 2.8 s
   per signature on the board; the account's top tree, about 15 s, is built while the device boots or when the app
   switches account; the fourth BIO core watches the tripwire). `benchmarking/` holds the firmware that reached
   14.3 us per permutation with the CPU, the engine and four BIO cores hashing at once.
