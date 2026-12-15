@@ -9,17 +9,18 @@ There are two ways to run Quazar:
 - **Emulator.** No hardware. The firmware runs on your laptop in the Xous emulator. Good for
   development and for trying the wallet.
 - **Board.** The firmware runs on a Baochip-1x on the Dabao board. Signing uses the chip's
-  hashing engine, its true random number generator and its one-way counters.
+  hashing engine, its BIO cores, its true random number generator and its one-way counters, and a BIO core watches
+  a tamper wire (the tripwire).
 
-Both paths share the same chain, contracts and companion app. Do **Part 1** and **Part 2**
-first, then **Part 3 (emulator)** or **Part 4 (board)**, then **Part 5** to use the wallet.
+Both paths share the same chain, contracts and companion app. Read sections 1 and 2, do section 3, then section 4
+(emulator) or section 5 (board), then section 6 to use the wallet.
 
 > **The fastest way: ask Claude to run `/setup`.** In Claude Code, in this repository, `/setup`
 > sets the wallet up for you: it checks the tools, starts the devnet (or reuses a running
 > one) and deploys the contracts, builds and flashes the firmware to the Dabao (it tells you
-> when to hold PROG and plug the board in), and starts the bridge, the device window and the
-> wallet website. It stops when everything runs and the website waits for you to set the
-> signing PIN on the device. `/setup emu` uses the emulator instead of a board; `/setup
+> when to hold PROG and plug the board in, and checks the tripwire wire first), and starts the bridge, the device
+> window and the wallet website. It stops when everything runs and the website waits for you to set the wallet up
+> on the device (a new wallet or a restore, then the signing PIN). `/setup emu` uses the emulator instead of a board; `/setup
 > fresh` starts a new chain. The rest of this guide explains each of those steps by hand.
 
 > Devnet only. Quazar is a research wallet: the leanSPHINCS signature scheme is unaudited, the
@@ -156,10 +157,11 @@ flowchart LR
 | Seed storage | AES-KWP wrapped under the chip's master key, keystore slots 302/303 | Baochip **keystore** | the stored blob is useless off this chip, and stops unwrapping if the chip's lifecycle changes |
 | Seed to mnemonic to seed bytes | BIP-39 (24 words), PBKDF2-HMAC-SHA512 | main CPU | standard derivation, so a backup format exists later |
 | Per-key secrets | HMAC-SHA512, label `quazar/leansphincs/v1`, per (account, key generation) | main CPU | 8 accounts × 4 keys from one seed |
-| Transaction signature | **leanSPHINCS** (hash-based, post-quantum), 225k–268k Keccak permutations per pass | **combohash engine + CPU in parallel** | quantum-safe, and cheap enough to verify on chain |
-| Fault checks | each signature verified by the signing engine, then **verified again with the CPU's software Keccak** (signed once, not twice) | engine + CPU | a glitched or faulty engine can't release a signature the honest key doesn't accept |
+| Transaction signature | **leanSPHINCS** (hash-based, post-quantum), about 77,000 Keccak permutations per signature | **CPU, combohash engine and three BIO cores together** (the hashing pool) | quantum-safe, and cheap enough to verify on chain |
+| Fault checks | each signature verified by the signing units, then **verified again with the CPU's software Keccak** (signed once, not twice); a key built on the hardware units is kept only if it matches the stored public key | pool + CPU | a glitched or faulty unit can't release a signature the honest key doesn't accept |
 | Chip lifecycle | developer mode, paranoid mode, PQ-boot, glitch alarms | Baochip **one-way counters** (boot-owned) | shown on the device and in the companion ([10](#10-verify-your-device)) |
-| Keccak-f[1600] permutation | the core of every leanSPHINCS hash | combohash engine (SHA3 mode) and CPU together; optionally a **BIO core** | the engine and CPU each permute half of the hashes, 1.46× faster |
+| Keccak-f[1600] permutation | the core of every leanSPHINCS hash | the CPU (assembly kernel), the combohash engine (SHA3 mode) and three **BIO cores**, sharing batches of independent hashes | about 3.5 s per signature instead of about 6 s on the engine and CPU alone |
+| Tamper detection (tripwire) | a random signal sent on PC11 and checked bit by bit on PC10, through a wire | the fourth **BIO core** | opening the case (cutting the wire) locks the device, even while the CPU is busy |
 | Signing PIN attempts | counted before each check | Baochip **one-way counter** 232 | cutting the power can't hide a wrong guess |
 | Transaction hash the device signs | keccak256 of the EIP-8141 sig-hash preimage | main CPU | the device computes it from the tx it decoded, not from a hash the laptop sends |
 | Message signatures | `keccak256(0x19 0x51 ‖ chainId ‖ account ‖ hash)` over EIP-191 / EIP-712 | main CPU + engine | ERC-1271 checks; can never be confused with a transaction |
@@ -179,35 +181,31 @@ rotating to the next key starts a fresh allowance.
 
 - **combohash engine.** Its SHA3 mode is a bare Keccak-f[1600] permutation (absorbing and
   padding stay in software). On its own it is slightly slower than the CPU (81 µs against
-  70 µs per permutation). The gain comes from running it *alongside* the CPU: the signer
-  hashes two independent inputs at a time, one on each (about 42 µs effective per permutation): a leanSPHINCS
-  signature (~77,000 permutations) takes about **3.5 s** on the board with the CPU, the engine and three BIO cores
-  together. Building an account's top tree (565,000 permutations) takes about 15 s, once per account per restart, and
-  happens ahead: on the boot screen for the current account, on a KEY screen when the app switches to another, so no
-  first signature waits for it. `benchmarking/` runs the CPU, the engine and four BIO cores together at 14.3 µs per
+  70 µs per permutation). The gain comes from running it *alongside* the CPU and the BIO cores: the signer hands
+  out batches of independent hashes (whole WOTS chains, tree levels, search trials) to whichever unit is free
+  (`pool.rs`). A leanSPHINCS signature (~77,000 permutations) takes about **3.5 s** on the board. Building an
+  account's top tree (565,000 permutations) takes about 15 s, once per account per restart, and happens ahead: on
+  the boot screen for the current account, on a KEY screen when the app switches to another, so no first signature
+  waits for it. `benchmarking/` runs the CPU, the engine and four BIO cores on hash chains alone at 14.3 µs per
   permutation.
 - **TRNG:** the seed's entropy.
 - **One-way counters:** hardware counters that can only go up. The PIN-attempt counter
   advances before each PIN check, so cutting the power can't hide a wrong guess.
-- **BIO cores: custom I/O.** The Baochip has four small PicoRV32 cores next to the CPU that
+- **BIO cores.** The Baochip has four small PicoRV32 cores (700 MHz) next to the CPU that
   drive pins directly, with cycle-exact timing, 8-deep FIFOs to the CPU and their own clock
-  dividers. Quazar puts three of them to work (`firmware/bio`, C compiled for the BIO):
-  - **Display engine:** the CPU sends compact drawing commands (the 16-colour palette once,
-    then each changed row as 4-bit colour runs); the BIO core expands them to the panel's
-    16-bit colours and clocks the SPI itself, DC and chip select included, on PC0–PC3. A
-    full frame is a few hundred words instead of 115 KB, and the screen keeps updating while
-    the CPU is busy signing.
-  - **Button engine:** samples both buttons every millisecond, debounces them (10 ms), and
-    reports each press with how long it was held, so no press is lost or invented however
-    busy the CPU is.
-  - **Keccak worker:** C Keccak, correct but about 7× slower than the CPU, so not used for
-    speed; a second, independent piece of silicon.
-
-  `make bio-test` checks the display and button engines on the board without a panel or
-  buttons attached: a fourth BIO core acts as a logic analyser on the SPI pins, another
-  presses the buttons electrically (taps, holds, contact bounce, glitches). On a Dabao
-  (BIO clock 700 MHz) the SPI output is bit-exact, the engine reaches ~12.8 Mbit/s, and 40
-  rows of pixels (19 KB on the wire) take just 28 words from the CPU.
+  dividers. Quazar uses all four:
+  - **Tripwire (custom I/O, `biowire.rs`):** one core sends a random, never-repeating signal (seeded from the TRNG
+    at every start) on PC11, about a million bits a second, and reads each bit back on PC10 through the wire that
+    joins them. One wrong bit (a cut, a held or shorted pin, a different signal) latches in the core and the device
+    locks ([6.9](#69-the-tripwire)). It runs on its own, whatever the CPU is doing. Hand-written assembly, checked
+    against the BIO decoder's errata.
+  - **Keccak workers (`biopool.rs`, three cores):** hand-written assembly Keccak-f[1600] (bit-interleaved, about
+    107 µs a permutation, `firmware/bio/keccak-asm/gen_bio.py`) that runs whole hash chains on the core; the signer's
+    pool feeds them with the CPU and the engine.
+  - **Display and button engines** (`firmware/bio`, C): the screen's SPI and the two buttons driven by BIO cores. The
+    real ST7789 stays blank with them, so the panel build draws through the chip's SPI2 instead; with
+    `--features bio-selftest`, `make bio-test` still checks both engines on the board against two BIO test cores (a
+    logic analyser on the SPI pins and a button presser).
 - **Keystore key wrap:** the seed is stored wrapped (AES-KWP) under a master key that the
   keystore derives inside the chip and never hands out ([10.4](#104-the-seed-is-bound-to-the-chip)).
 
@@ -289,6 +287,8 @@ of the Baochip's. The app code is the same as on the board. The differences:
 - **Plain file state.** The seed and counters live in a plain file,
   `firmware/dabao-app-quazar/target/quazar-state.bin`. It is not secret and not one-way.
 - **TCP instead of USB.** The device listens on TCP 127.0.0.1:7610.
+- **A stand-in tripwire.** The emulator's wire always reads right, unless a file
+  `<state>.tripwire-cut` exists (the end-to-end test cuts it that way).
 
 ### 4.1 Run it
 
@@ -317,9 +317,8 @@ Then go to [Using the wallet](#6-using-the-wallet).
 
 ### 4.2 The device screen (virtual display)
 
-The window shows exactly what the firmware draws. The Quazar app renders a **240×240
-colour frame** with `embedded-graphics`, laid out for the 1.54″ ST7789 panel the board will
-get. Amounts and counters use seven-segment digits. When the frame changes, the chip sends
+The window shows exactly what the firmware draws. The Quazar app renders a **240×280
+colour frame** with `embedded-graphics`, the whole glass of the 1.69″ ST7789 panel. Amounts and counters use seven-segment digits. When the frame changes, the chip sends
 only the changed rows, run-length encoded with a 16-colour palette (a full frame is about
 3–4.5 KB). The window only turns palette indices into pixels.
 
@@ -341,7 +340,9 @@ approval waits 60 seconds, then counts as a reject.
   echo 'SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1d50", ATTRS{idProduct}=="6197", MODE="0660", TAG+="uaccess"' | sudo tee /etc/udev/rules.d/70-dabao.rules
   sudo udevadm control --reload
   ```
-- Optional, later: a 1.54″ 240×240 ST7789 SPI display and two push buttons (see 5.5).
+- **A jumper wire from header pin 4 (PC11) to pin 5 (PC10): the tripwire.** It's always on. Without the wire a
+  device with a wallet locks itself at the first check ([6.9](#69-the-tripwire)), so fit it before flashing.
+- Optional: a 1.69″ 240×280 ST7789 SPI display and two push buttons (see 5.5).
 
 ### 5.2 Flash the firmware
 
@@ -383,15 +384,15 @@ sitting in the bootloader (the same as pressing PROG) and opens the screen.
    sure. A plain seed left by older firmware (slots 300/301) is wrapped on the first boot
    with this firmware and its plain slots are wiped, so the wallet stays the same. The seed
    never leaves the chip; no command exports it.
-3. **Account 1's key.** The very first time (or after a restore or a new seed), the worker
-   thread builds Account 1's leanSPHINCS key straight away: its top tree, about 565,000 Keccak
-   permutations on the CPU, with a **KEY** progress screen. The device then **keeps each
-   account's public key** in its keystore (slots 306 to 313, a 32-byte record: `PK.root` and a
-   tag only this seed can make), so a restart takes the public key back with two hashes, shows
-   the account and checks addresses at once, and doesn't answer "busy" for 20 seconds. The
-   secret signing key is not stored: signing rebuilds it behind the approval and PIN screens, as
-   it always did, and it then stays in memory. A record of another seed (a restored wallet, a
-   passphrase wallet) fails its tag and is ignored.
+3. **The boot screen and Account 1's key.** The screen shows **QUAZAR** with *Booting…* and a bar. The device
+   **keeps each account's public key** in its keystore (slots 306 to 313, a 32-byte record: `PK.root` and a tag only
+   this seed can make), so a restart takes the public key back with two hashes and shows the account and checks
+   addresses at once. The secret signing key (its top tree, about 565,000 Keccak permutations) is not stored: the
+   device builds it while booting, on the hashing pool (about 15 s, the bar showing the progress), and keeps it only
+   if its public key matches the stored record; otherwise it builds it again on the CPU alone. So the first
+   signature after a start doesn't wait for it. The very first key of a new wallet (nothing stored to check against)
+   is built on the CPU, about 40 s, with a **KEY** screen. A record of another seed (a restored wallet, a passphrase
+   wallet) fails its tag and is ignored.
 4. **Home screen.** It shows the account, its **ETH balance** in large digits and its
    **address**. When you pick a token in the wallet's Tokens tab, the wallet sends its balance and
    symbol (`SET_ASSET`) and the home screen shows that instead of ETH. The wallet sends the balance and address (`SET_HOME`) whenever it refreshes;
@@ -399,8 +400,9 @@ sitting in the bootloader (the same as pressing PROG) and opens the screen.
    red warning instead of an address that isn't its own. A status line appears only when there
    is something to say: *Waiting for the Quazar app* until the wallet first connects, a red
    alarm count if the chip recorded glitch or tamper alarms, or *Passphrase wallet*.
-5. **Hardware jobs.** The combohash engine is set up for Keccak, and a BIO core loads its
-   Keccak program.
+5. **Hardware jobs.** A BIO core starts watching the tripwire wire with a fresh TRNG seed; the
+   combohash engine is set up for Keccak; the CPU's assembly Keccak is checked against the software one. The three
+   other BIO cores are loaded with the Keccak worker for each signature (and handed back after it).
 
 Check it any time (with a bridge running):
 
@@ -409,7 +411,7 @@ make info
 ```
 
 This prints the seed source (`loaded from the keystore`), where the device keeps its state,
-the scheme, the combohash engine, the BIO worker, the fault checks and
+the scheme, the combohash engine, the BIO cores, the fault checks and
 the chip's security state. `make security` prints just the security state.
 
 ### 5.4 Run the wallet with the board
@@ -430,11 +432,11 @@ Why the bridge sits in between:
   `chrome-extension://` origins.
 - **USB pacing.** The Dabao's USB stack drops HID reports that arrive too fast, so the
   bridge spaces them 8 ms apart. It also reconnects by itself if the board is replugged.
-- **Long jobs.** A request that takes a while (signing takes about 25 s on the board) answers `PENDING`
+- **Long jobs.** A request that takes a while (a signature, or a key build of about 15 s) answers `PENDING`
   with live progress. The bridge keeps polling for the result, even across the short USB
   reset that pressing PROG causes.
 
-### 5.5 Screen and buttons: virtual now, panel later
+### 5.5 Screen and buttons: virtual or panel
 
 ```bash
 make web                  # SCREEN=virtual (the default for now)
@@ -548,8 +550,8 @@ to the next), then one approval and the PIN. A batch can be sponsored like a sin
    a hash signed that doesn't match what the screen shows.
 4. **The screen** shows the amount large, the full recipient address in four-character
    groups, which account is signing, the most it can cost in fees, the chain and nonce, and
-   a 60-second bar that turns amber, then red. The device allows **one call per
-   transaction**, so nothing can hide behind the first one. Contract calls it knows are
+   a 60-second bar that turns amber, then red. A transaction may carry **up to 8 calls**, and each one gets its
+   own review page before the approval, so nothing can hide behind the first one. Contract calls it knows are
    shown in full: ERC-20 `transfer` / `approve` / `transferFrom`, ERC-721 and ERC-1155
    transfers, `setApprovalForAll` (with an *EVERY NFT* warning), WETH wrap / unwrap,
    multisig actions, key switches. Calls with an ERC-7730 descriptor in the signed release (tuples, arrays, enums, dates, amounts and inner calls are read on the device; typed data is not yet) are read in the descriptor's words (every descriptor is proven by a Merkle proof to a root the firmware's release key signed; the contract address is always shown). Anything else it can't decode gets an amber **BLIND** heading.
@@ -566,16 +568,18 @@ to the next), then one approval and the PIN. A batch can be sponsored like a sin
    work already done.
 6. **Signing:**
    - **leanSPHINCS signature.** It is made once over the sig hash. On
-     the board the Keccak work is split between the combohash engine and the CPU.
+     the board the Keccak work is shared by the CPU, the combohash engine and three BIO cores (about 3.5 s).
    - **Constant verify cost.** Every signature verifies in the same 829 permutations, so
      every one fits the 300k verify budget.
 7. **Back on the laptop.** The wallet puts the 5,646-byte signature into its slot and
    broadcasts the transaction.
 8. **On chain**, the account's VERIFY frame reads its stored public key and copies the
    signature (`SIGDATACOPY`). It asks the LeanSphincsVerifier to check it against the transaction's
-   sig hash (`TXPARAM`), then calls `APPROVE`. About 137k gas. The SENDER frame then moves
+   sig hash (`TXPARAM`), then calls `APPROVE`. About 91k gas. The SENDER frame then moves
    the ETH.
-9. **Activity** lists the transaction, how long the device took to sign, and the block.
+9. **Back home.** The wallet returns to the home panel with the result and the **Activity** tab open; Activity
+   lists the transaction and its block (it also reads the chain, so transactions sent elsewhere, and sponsored
+   ones, show up too).
 
 A **Reject** (or the 60 s timeout) signs nothing and moves no counter. The wallet shows
 *You rejected this on the device*.
@@ -586,6 +590,12 @@ Click the account name at the top of the panel, then **Add account**. Each accou
 (0–7) gets its own keys from the same seed (HMAC-SHA512 with the account index and key
 generation) and its own address. The device always shows
 **From: Account N**, so you can check which one signs.
+
+**Keys follow the account you pick.** Each account has its own signing key, built once per start of the device. When
+the wallet switches to an account whose key isn't built yet, the device shows a **KEY** screen (*Preparing Account N*,
+about 15 s) and then that account's home screen, so its signatures are as quick as any other. A brand-new account's
+very first key is built on the CPU (about 40 s), because there is no stored public key yet to check a faster build
+against. The device keeps two built keys in memory; a third account evicts the least recently used one.
 
 ### 6.5 Signing keys and key switching
 
@@ -609,8 +619,9 @@ or paste any Quazar account address. The sponsor opens the request from **Sponso
 
 EIP-8141 sponsorship uses the "canonical paymaster" shape: a VERIFY frame where the sender
 approves **execution**, followed by a VERIFY frame where the sponsor approves **payment** and
-becomes the payer. Two Quazar signature checks would cost about 430k gas, over the 300k
-verify budget, so the sponsor approves in advance instead:
+becomes the payer. The sponsor approves in advance, so the pay frame needs no second signature check
+(when this was designed, two checks didn't fit the 300k verify budget; now the sender's check is about 91k and the
+pay frame about 6k):
 
 1. **The sender signs** the sponsored transaction on their device. The screen adds **Gas paid
    by** and the fee the sponsor pays. The wallet produces a **request**: a
@@ -625,6 +636,9 @@ verify budget, so the sponsor approves in advance instead:
    **sender's** account storage, keyed by the sponsor.
 4. **The sponsored transaction goes out.** The sponsor's pay frame asks the sender's account
    `sponsoredBy(sigHash, sponsor)` (about 6k gas) and approves payment.
+
+Activity shows a sponsored transaction for both accounts: the sender's with *gas paid by …*, the sponsor's as *you
+sponsored …*.
 
 The approval lives in the sender's account because EIP-8141's validation rules let VERIFY
 frames read only the transaction **sender's** storage. A sponsor reading its own storage is
@@ -662,8 +676,8 @@ the screen, so the laptop sees it too, and the device says so on those screens.
 - **Change PIN.** Settings → Recovery (Settings opens as a list of groups: Signing key, Recovery, Device check, Network and device; Recovery is a list of actions): the current PIN, then the new one twice.
 - **Forgot PIN.** Settings → Recovery: enter this wallet's **24 recovery words** on the
   device (the same word-by-word search as a restore, about 12 presses a word). If they are
-  this wallet's, you choose a new PIN, which also unlocks signing. Another wallet's words
-  change nothing.
+  this wallet's, you choose a new PIN, which also unlocks signing, and lifts a tripwire lock if the wire reads
+  right again. Another wallet's words change nothing.
 - **View recovery words.** The PIN again (it counts as a try), a warning, then the **24
   BIP-39 words**, 6 per page (right = next, left = back). Write them on paper. They never
   go to the laptop as data; on the virtual display the laptop sees the pixels.
@@ -677,10 +691,35 @@ the screen, so the laptop sees it too, and the device says so on those screens.
   safer backup; this key is for one account and one key generation.
 - **Erase device.** Two confirmations (*KEEP* is the safe side), then the seed and PIN are
   deleted and the device goes back to having no wallet; the app then shows the setup screen
-  (create a new wallet or restore).
+  (create a new wallet or restore). A device the tripwire locked can be erased too (it destroys the seed, so a thief
+  gains nothing); restart it with the wire in place before setting up the new wallet.
 - **Erase everything.** The same device erase, and the app forgets everything it saved (accounts,
   tokens, activity, multisigs, settings), keeping only the network settings. Back up the 24
   words first.
+
+### 6.9 The tripwire
+
+A wire from header pin 4 (PC11) to pin 5 (PC10) of the Dabao, routed so that opening the case cuts it. It is **always
+on**: there is no setting, nothing to arm or disarm, and the companion only shows its state.
+
+- **How it watches.** One of the chip's BIO cores sends a random, never-repeating signal on PC11 (a xorshift
+  stream seeded from the TRNG at every start), about a million bits a second, and checks each bit as it arrives on
+  PC10. PC10 has its pull-up on, so a cut wire reads a steady level. The CPU only reads the core's reports (about two
+  a second); it also checks them at start, every 3 seconds while idle, before every command and right before a
+  signature leaves.
+- **What trips it.** A cut wire, a pin held high or low, a short, a loose contact or a signal that comes back
+  different: **one wrong bit** is enough, and the core never forgets it. A core that stops reporting counts too.
+- **What happens.** With a wallet on it, the device **locks**: a signature in progress stops, the PIN tries are
+  burned on the one-way counter (the same lock as five wrong PINs, so it survives a restart), the screen says
+  **LOCKED**, and every command but the version, the security report, the tripwire status, Forgot PIN and erase
+  answers status 16. **Putting the wire back changes nothing.**
+- **Unlocking.** Put the wire back, restart the device (the core starts again with a clear latch), then **Forgot
+  PIN** with this wallet's 24 recovery words: the device unlocks only while the wire reads right. Without the
+  words, **Erase device** (two confirmations; the seed is destroyed) and set up a new wallet after a restart.
+- **No wallet yet.** There is nothing to lock: the device refuses everything until the wire reads right.
+- **Limits.** It detects a cut or changed wire, not someone who bridges pin 4 to pin 5 before cutting the loop or
+  feeds PC10 the signal in real time; and a wire on the header is not an enclosure yet.
+- **Emulator / no free BIO core.** The CPU sends 64 random bits through the wire at each check instead.
 
 ---
 
@@ -744,7 +783,11 @@ What each one covers:
   - signing refused before a PIN exists, setting the PIN, a wrong PIN (nothing signed, one
     try used, the right PIN restores the count), changing the PIN; the security report; the
     recovery words (PIN again, 4 pages); a cancelled erase. Every signature in the run is
-    approved and then confirmed with the PIN.
+    approved and then confirmed with the PIN;
+  - batches (review pages, a rejected batch, more than 8 calls refused), clear signing (ERC-7730), Sign-In with
+    Ethereum read page by page, a sponsored batch, a multisig paying out a token;
+  - the tripwire: always on and can't be disarmed, a send with the wire intact, the wire cut (the idle device trips
+    by itself, PIN tries 0), everything refused (status 16), and the wire put back (still locked).
 
   Restore, passphrase, Forgot PIN and the PIN lock are covered by the firmware tests, which drive the
   same flows with scripted button presses.
@@ -764,11 +807,13 @@ What each one covers:
   attempt counter; 5 wrong in a row lock signing until a reset with the recovery words.
 - **A backup exists.** The 24 words are shown on the device after its PIN, and a wallet can
   be restored from them on the device.
+- **Opening the case locks it.** The tripwire ([6.9](#69-the-tripwire)), watched by a BIO core: one wrong bit on
+  the wire locks signing for good, until a reset with the recovery words.
 
 - **The seed stays on the chip.** It's made by the TRNG and kept in the keystore, and no
   command exports it.
-- **The device decides what it signs.** It decodes each transaction itself, allows one call
-  per transaction, shows the details, and signs only after you approve. Anything it can't
+- **The device decides what it signs.** It decodes each transaction itself, shows every call (up to 8, each on
+  its own page) and the details, and signs only after you approve. Anything it can't
   show in full is labelled BLIND.
 - **Signatures can't be repurposed.** Transaction, message and test signatures are
   domain-separated. A test signature is never valid on chain, and messages are bound to one
@@ -788,7 +833,8 @@ A security review (2026-11-13) found and fixed four holes in these rules:
    past the device's check. It is now refused, and the contract requires the exact length.
 3. **Blind test signing.** Test signatures were valid on chain. They're now domain-separated.
 4. **Hidden content.** Batches hid calls after the first, and undecoded content wasn't marked.
-   Batches are now refused, common calls are decoded, and the rest is labelled BLIND.
+   Batches were refused, common calls are decoded, and the rest is labelled BLIND. (Batches came back on
+   2026-12-11, with every call on its own review page.)
 
 **Not done yet** (development build):
 
@@ -802,6 +848,8 @@ A security review (2026-11-13) found and fixed four holes in these rules:
   addresses and put requests on the screen; signing still needs Approve and the PIN on the
   device.
 - **Emulator.** Its seed and counters are a plain file. It exists for development only.
+- **The tripwire is a wire, not an enclosure.** It catches the loop being cut, not two pins bridged before the cut
+  ([6.9](#69-the-tripwire)).
 - **Devnet faucet key.** The companion config contains a public, funded devnet key for
   "Get 100 devnet ETH" and deployments. It must go before any real network.
 - **Developer mode.** Quazar images are signed with xous-core's public developer key, so
@@ -928,19 +976,21 @@ wrapped seed:
   unwrapped**: it's gone instead of stolen.
 
 On today's developer-mode Dabao this protects less: any developer-signed app can ask the
-keystore to unwrap. And because there is no seed backup yet, a wallet whose seed stops
-unwrapping is lost (the device then starts a new wallet and says *NEW* in `make info`).
-That only happens if the chip's lifecycle changes, not on reflashing Quazar.
+keystore to unwrap. A wallet whose seed stops unwrapping is gone from the chip (the device then starts a new wallet
+and says *NEW* in `make info`); restore it from its 24 words. That only happens if the chip's lifecycle changes, not
+on reflashing Quazar.
 
 ### 10.5 Fault checks
 
 Hash-based signatures have a known weak spot: a glitch (a voltage or clock fault) during
 signing can produce a faulty signature, and faulty signatures can leak key material. The
-signer signs each message once and verifies the signature with the same engine. It does
+signer signs each message once and verifies the signature with the same hashing units. It does
 not sign twice and compare, so a glitch off the signing path that gives a signature that
 verifies yet makes a one-time key sign twice (the "grafting trees" attack) is not caught:
-that needs a physical fault injector, and the second pass was dropped to halve the signing time. The firmware adds an independent check: it derives keys on the CPU, and
-before releasing a signature verifies it again with the **CPU's software Keccak**. A
+that needs a physical fault injector, and the second pass was dropped to halve the signing time. The firmware adds
+independent checks: a signing key built on the hardware units is kept only if its public key equals the one stored
+for the account (else it is built again on the CPU), and before releasing a signature it verifies it again with the
+**CPU's software Keccak**. A
 hash engine that is faulty or tampered with in a consistent way would pass its own checks,
 but not this one. The cost is one verification on the CPU (829 Keccak permutations). On a
 failure the signature is wiped and the screen shows **FAULT: Signature withheld**.
@@ -984,6 +1034,9 @@ Neither leaves developer mode ([10.2](#102-developer-mode-and-why-every-quazar-b
 | A send fails with *prefix gas budget ... exceeds MAX_VERIFY_GAS* | the devnet was started without the 300k budget: `make devnet` |
 | Addresses look wrong after `make devnet` | a fresh chain has new contract addresses; restart `make web` so it reloads `devnet.json` (if you saved Settings in the app, they override it: re-save them) |
 | *No decision on the device within 60 s* | the approval timed out; nothing was signed |
+| Device shows **LOCKED**, everything answers status 16 (*tripwire tripped*) | the PC11–PC10 wire was cut or missing ([6.9](#69-the-tripwire)): put it back, restart the device, then Settings → Recovery → **Forgot PIN** with your 24 words; without them, **Erase device** and set up again |
+| After flashing, USB shows `1d50:6197` but nothing answers | the app image was larger than the app region (893,696 bytes): `build.sh` now refuses such a build; rebuild from a clean tree |
+| A **KEY** screen (*Preparing Account N*) after switching accounts | normal: the device builds that account's key once per start (about 15 s; a brand-new account about 40 s) |
 
 ---
 
@@ -995,7 +1048,7 @@ Neither leaves developer mode ([10.2](#102-developer-mode-and-why-every-quazar-b
 |---|---|
 | 7610 | emulator's device link (TCP) |
 | 7620 | bridge for command-line tools (raw device frames, relayed as they are) |
-| 7630 | bridge for browsers (HTTP JSON API: `device.info`, `device.security`, `device.status`, `device.pubkey`, `device.signTx`, `device.signMessage`, `device.signSponsor`, `device.setPin`, `device.resetPin`, `device.showPhrase`, `device.restore`, `device.wipe`, `device.passphrase`) |
+| 7630 | bridge for browsers (HTTP JSON API: `device.info`, `device.security`, `device.status`, `device.pubkey`, `device.signTx`, `device.signMessage`, `device.signSponsor`, `device.setPin`, `device.resetPin`, `device.showPhrase`, `device.restore`, `device.wipe`, `device.passphrase`, `device.tripwire`, ...) |
 | 5173 | wallet website |
 | 5175 | demo dApp (`make dapp`): Sign-In with Ethereum, contract calls and batches through the extension |
 
@@ -1008,27 +1061,32 @@ progress, and the client polls `RESULT` (0x20) until the job finishes.
 |---|---|---|
 | 0x01 | GET_VERSION | firmware version |
 | 0x02 | GET_PUBLIC_KEY | leanSPHINCS public key of (account, generation) |
-| 0x05 | GET_INFO | seed source, state storage, scheme, engines, approval UI |
 | 0x03 | SIGN_TEST | benchmarks: signs a test digest of a host value, never valid on chain |
-| 0x06 | SIGN_TX | decode + show + sign a frame transaction (one call per transaction; optional token symbol / decimals hints) |
+| 0x05 | GET_INFO | seed source, state storage, scheme, engines, approval UI |
+| 0x06 | SIGN_TX | decode + show + sign a frame transaction (up to 8 calls, each on its own review page; optional token symbol / decimals hints and clear-signing descriptors) |
 | 0x07 | SIGN_MESSAGE | personal_sign / EIP-712 for ERC-1271 |
 | 0x08 | SIGN_SPONSOR | show a sponsored tx + sign this account's approval |
 | 0x09 | GET_SECURITY | chip lifecycle (developer / paranoid / PQ boot / alarms), seed storage, PIN set and tries left, passphrase, firmware revision |
 | 0x0A | SHOW_PHRASE | the PIN again, then the 24 words on the device's screen |
 | 0x0B | RESTORE | 24 words entered on the device replace the seed |
-| 0x0C | WIPE | erase seed and PIN (two confirmations), new seed (then SET_PIN) |
+| 0x0C | WIPE | erase seed and PIN (two confirmations); the device then has no wallet (NEW_WALLET or RESTORE); allowed on a tripwire-locked device |
 | 0x0D | PASSPHRASE | passphrase entered on the device selects that wallet until restart |
 | 0x0E | SET_PIN | choose the signing PIN on the device, or change it (current PIN first) |
 | 0x0F | RESET_PIN | forgot it: this wallet's 24 words on the device, then a new PIN |
-| 0x13 | SET_HOME | balance and address for the home screen; the device checks the address against its key |
-| 0x18 | TRIPWIRE | action u8: 0 status, 1 arm, 2 disarm (PIN on the device) | armed, tripped, wire reads right (the tripwire: a wire from PC11 (pin 4) to PC10 (pin 5), tested with random patterns; a failed test locks the device like five wrong PINs, status 16; switched off in the current firmware and not offered in the companion) |
-| 0x17 | SET_CLEAR_ROOT | empty, or root (32) and the release key's signature (5,646 bytes): the root of the clear-signing descriptors (ERC-7730); taken only if the firmware's built-in release key signed it |
-| 0x16 | SHOW_KEY | account u32, generation u32: the PIN, then that key's 32 secret bytes as hex on the device's screen only |
-| 0x15 | NEW_WALLET | a device with no wallet makes one and shows its 24 words on its own screen; every command that needs the seed answers NO_WALLET (15) until then |
+| 0x10 / 0x11 / 0x12 | KECCAK_PROBE / KECCAK_BENCH / BIO_SELFTEST | development: engine layout, Keccak timings, the BIO display/button self-test (`bio-selftest` builds) |
+| 0x13 | SET_HOME | balance and address for the home screen; the device checks the address against its key; switching to an account whose key isn't built builds it first (KEY screen) |
 | 0x14 | SET_ASSET | a token's balance, decimals and symbol for the home screen, shown in place of the ETH balance (an empty symbol goes back to ETH) |
+| 0x15 | NEW_WALLET | a device with no wallet makes one and shows its 24 words on its own screen; every command that needs the seed answers NO_WALLET (15) until then |
+| 0x16 | SHOW_KEY | account u32, generation u32: the PIN, then that key's 32 secret bytes as hex on the device's screen only |
+| 0x17 | SET_CLEAR_ROOT | empty, or root (32) and the release key's signature (5,646 bytes): the root of the clear-signing descriptors (ERC-7730); taken only if the firmware's built-in release key signed it |
+| 0x18 | TRIPWIRE | status (action 0; the tripwire is always on, anything else is refused): armed (always 1), tripped, the wire reads right, a BIO core watches it; answers with or without a wallet ([6.9](#69-the-tripwire)) |
+| 0x20 | RESULT | the result of the running job (or PENDING with progress) |
+| 0x30 / 0x31 | DISPLAY_POLL / DISPLAY_INPUT | the screen (changed rows, RLE) / a button press, for the device window |
+| 0x44 / 0x45 | REBOOT / STATS | development: reset the chip (with boot wait on it comes back in the bootloader, so `tools/flash.sh` reflashes without a replug) / the signing pool's counters (`tools/sign_loop.py`) |
 
 Every SIGN_* asks for the PIN on the device after Approve: NO_PIN (13) before one is set,
-PIN_LOCKED (14) after 5 wrong in a row.
+PIN_LOCKED (14) after 5 wrong in a row. A tripwire-locked device answers TRIPPED (16); a device with no wallet answers
+NO_WALLET (15) to anything that needs the seed.
 
 ### Where things live
 
@@ -1037,11 +1095,13 @@ PIN_LOCKED (14) after 5 wrong in a row.
 | `crates/lean-sphincs` | leanSPHINCS signer + verifier (`no_std` + `alloc`, pluggable Keccak permutation) |
 | `crates/c12` | the Keccak sponge and `Permutation` trait (and the earlier SPHINCS- C12 scheme) |
 | `crates/signer` | seed → keys, digests, fault checks (stateless: no counters) |
-| `firmware/dabao-app-quazar` | the Xous app: protocol, transaction decoder, screens, hardware Keccak, key policy, PROG |
-| `firmware/bio` | C programs for the BIO cores: display engine, button engine, Keccak, and the self-test's capture and drive cores |
+| `firmware/dabao-app-quazar` | the Xous app: protocol, transaction decoder, screens, the hashing pool (`pool.rs`, `biopool.rs`, `hwkeccak.rs`), the tripwire (`tripwire.rs`, `biowire.rs`), key policy, PROG |
+| `firmware/bio` | BIO programs: the Keccak worker's generator (`keccak-asm/gen_bio.py`), and C for the display and button engines and the self-test's capture and drive cores |
+| `crates/keccak-fast` | the CPU's Keccak kernel (RISC-V assembly, bit-interleaved, lane complementing) |
 | `contracts/` | LeanSphincsVerifier, QuazarAccount (Yul), factories, multisig |
 | `companion/` | wallet core library, website, Chrome extension |
-| `tools/` | bridge + device window, device client, deploy, flash, boot1 audit and hardening, test scripts |
+| `tools/` | bridge + device window, device client, deploy, flash, boot1 audit and hardening, test scripts (`sign_loop.py`: sign or approve in a loop and print the pool's counters) |
+| `benchmarking/` | standalone Keccak benchmark firmware (14.3 µs per permutation) |
 | `devnet/`, `xous-core/` | submodules (sections 1 and 3.1) |
 
 See also: [HARDWARE_SECURITY.md](HARDWARE_SECURITY.md) (every hardware-based protection in one

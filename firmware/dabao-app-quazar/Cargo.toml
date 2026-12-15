@@ -71,6 +71,9 @@ strip = false
 lto = "fat"
 incremental = true
 opt-level = 3
+# No unwinding: a panic ends the app (it could not carry on after one anyway). Saves the unwind tables and landing
+# pads (~80 KB), which the app region (below) has no room for.
+panic = "abort"
 
 # The app has to fit its RRAM region (APP_RRAM_LEN, about 893 KB for apps.img: build.sh checks it). SHA-512 (key
 # derivation and BIP-39 only) is fully unrolled at opt-level 3 (~100 KB); optimised for size it is a fraction of that.

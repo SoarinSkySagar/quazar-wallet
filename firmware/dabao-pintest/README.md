@@ -9,6 +9,8 @@ header GPIO is an input with its pull-up on. Once a second it reports, on the US
 Pins checked, by silkscreen label: PB1 PB2 PB3 PB4 PB5 PB11 PB12 PC0 PC1 PC2 PC3 PC7 PC8 PC9 PC10
 PC11 PC12. PB13/PB14 (UART2) and PC13 (PROG) are left out.
 
+With Quazar's tripwire jumper fitted, PC10 and PC11 show up as connected together: that's expected.
+
 **Only wire GPIOs to each other or to GND.** A GPIO wired to 3V3 is shorted for a moment when
 the tester drives it low. Never connect 3V3, VSYS or VBUS to a pin under test.
 

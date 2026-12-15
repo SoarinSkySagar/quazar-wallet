@@ -97,8 +97,9 @@ addresses to `companion/packages/core/src/devnet.json`). Chain ID 3151908, endpo
 - Approval: firmware feature `vdisplay` (default: a window on the laptop). `panel` feature: ST7789 on SPI2 +
   buttons PB1/PB2 (`panel.rs`), **run on the real board**. `SCREEN=panel` (`make flash SCREEN=panel`) builds
   `./build.sh device --vdisplay=false --panel-udma`: the screen is drawn through the chip's hardware SPI2 and the
-  buttons are polled by the CPU, no BIO core is used. That is the variant that works on the real ST7789; the
-  BIO display engine (`--panel` alone) leaves it blank on this board. Neither -> signing refused.
+  buttons are polled by the CPU, so the BIO cores go to signing (three) and the tripwire (one). That is the variant
+  that works on the real ST7789; the BIO display engine (`--panel` alone) leaves it blank on this board. Neither ->
+  signing refused. Boot screen: QUAZAR + "Booting..." with a loading bar (the current account's key progress).
   Input screens (`Screen::Input`, ui kinds 3 PIN / 4 other) take the two buttons as bits
   (left 0, right 1); flows in `flows.rs` behind the `Io` trait (unit tests script the presses):
   8-bit signing PIN (SET_PIN 0x0E set/change, RESET_PIN 0x0F = 24 words then new PIN), asked after
@@ -106,7 +107,8 @@ addresses to `companion/packages/core/src/devnet.json`). Chain ID 3151908, endpo
   reset; attempts on one-way counter 232, record in slots 304/305. Public keys: slots 306..313 hold
   each account's generation-0 key record (`Signer::public_key_record`: PK.root + a seed-keyed tag),
   loaded at boot so a restart builds no key (SET_ASSET 0x14: the token shown on the home screen). NEW_WALLET 0x15 (a brand new or erased device has no seed: it makes none by itself, answers NO_WALLET 15 to everything needing it until NEW_WALLET shows the 24 words on its screen, or RESTORE; WIPE returns to that state; GET_SECURITY v3 has a `wallet` byte), SHOW_PHRASE 0x0A (PIN first), SHOW_KEY 0x16 (PIN first, an account key's SK.seed as hex on the device only; refused in passphrase mode),
-  RESTORE 0x0B (binary search over the BIP-39 list), WIPE 0x0C, PASSPHRASE 0x0D (RAM only).
+  RESTORE 0x0B (binary search over the BIP-39 list), WIPE 0x0C (also on a tripwire-locked device: it clears the trip,
+  the new wallet needs a restart with the wire right), PASSPHRASE 0x0D (RAM only).
   No pairing: the bridge relays for any local client (the user chose this). Emulator tests set
   PIN 0b1011_0010, then change it.
 - SIGN_TX engine bit 7 = token hints (symbol/decimals, shown "from the app").
@@ -118,8 +120,9 @@ addresses to `companion/packages/core/src/devnet.json`). Chain ID 3151908, endpo
   changed rows when the window has the last frame) + palette. Preview: `QUAZAR_SCREENS=dir
   cargo test --release dump_screens`. On-screen REJECT / APPROVE are labels for two physical
   buttons, not touch targets.
-- Client: `tools/.venv/bin/python tools/quazar_client.py [--hid|--port 7610] info|pubkey|status|
-  sign-test|compare|keccak-bench` (venv: `tools/requirements.txt`, pygame + hidapi).
+- Client: `tools/.venv/bin/python tools/quazar_client.py [--hid|--port 7610] info|pubkey|security|
+  sign-test|bench|compare|keccak-bench` (venv: `tools/requirements.txt`, pygame + hidapi); `sign-test` uses the pool
+  by default (engine byte 2).
 - On-chip state: seed (TRNG) AES-KWP wrapped by the keystore under the chip master key in app slots
   302/303 (older plain seeds in 300/301 are migrated and wiped, `storage.rs`); chip lifecycle
   (developer/paranoid/PQ-boot/alarms) read at boot by `security.rs`, CMD_GET_SECURITY 0x09, shown
@@ -132,7 +135,8 @@ addresses to `companion/packages/core/src/devnet.json`). Chain ID 3151908, endpo
   (`keypolicy.rs`), optional (to retire a key). Signing runs behind the approval and PIN screens
   (scoped thread; `CANCEL` flag via `Permutation::cancelled` stops it on reject/timeout/wrong
   PIN). SET_HOME 0x13: the companion sends balance + address (+ factory, verifier, account init
-  code); the device recomputes the CREATE2 address from its own key and flags a mismatch. The
+  code); the device recomputes the CREATE2 address from its own key and flags a mismatch; a SET_HOME / SET_ASSET that
+  switches to an account whose key isn't built builds it first on a KEY screen (`App::show_account`). The
   signer remembers every built key's public key, so GET_PUBLIC_KEY never rebuilds an evicted key.
   `make test-emu` runs its own bridge on 7621/7631, so a board bridge on 7620/7630 can stay up. The companion finds the current generation by matching the account's
   on-chain `publicKey()` to the device's keys. PROG approves an approval screen (`prog.rs`).
@@ -168,20 +172,21 @@ addresses to `companion/packages/core/src/devnet.json`). Chain ID 3151908, endpo
   registry (684 files, 15,987 functions) the tool compiles 96.7% (`node tools/clear-release.mjs --stats
   --registry <checkout>/registry`); the device reads real Aave and Uniswap descriptors in its tests
   (`clear/registry.rs`). A token with no signed entry shows raw units with a warning.
-- Tripwire (`tripwire.rs`, TRIPWIRE 0x18): a wire between PC11 (sender, header pin 4) and PC10
-  (receiver, pin 5). The device drives 64 random bits (TRNG, fresh every test) on the sender and the
-  receiver must read the same pattern; a cut, held, shorted or floating wire fails (2^-64 to pass by
-  chance). Opt-in in the code (TRIPWIRE 0x18 arms and disarms it), but **switched off in this commit**:
-  `tripwire.rs` `DEMO_OFF` makes `State::load` ignore whatever the chip stored, and the companion has no Tripwire
-  section in Settings. When armed, it is tested at boot, every 3 s while idle
-  (the worker's `recv_timeout`), before every command that is not VERSION/INFO/SECURITY/TRIPWIRE/
-  RESET_PIN, and again right after the PIN before a signature leaves. A failed test **trips**: state
-  saved in slot 314 (`tripwire::SLOT`), the PIN tries burned on the one-way counter
-  (`storage::burn_pin_tries`, same lock as five wrong PINs), locked screen, every other command
-  answers status 16. Unlock = PIN reset with the 24 words, and only while the wire reads right
-  (`tripwire::reset`); with it still broken the owner may disarm at that screen. On the board (a jumper
-  PC11 to PC10): the wire read right, a cut wire tripped the device and the lock stayed when the wire was put back;
-  the PIN reset with the words wasn't run on hardware. The emulator's `SimWire` reads noise while
+- Tripwire (`tripwire.rs`, `biowire.rs`, TRIPWIRE 0x18 = status only): a wire between PC11 (sender, header pin 4)
+  and PC10 (receiver, pin 5), **always on**, no setting, nothing to arm or disarm. A **BIO core** watches it (the
+  project's BIO I/O piece): it drives a xorshift32 stream seeded from the TRNG on PC11 (BIO 27), reads every bit back
+  on PC10 (BIO 26, pull-up on), about a million bits a second, latches any wrong bit (never cleared) and reports to
+  FIFO3 every 2^20 bits; a host thread reads the reports (a flagged one sets `biowire::TRIPPED` and CANCEL; no
+  report for 5 s counts as a trip too). It takes one BIO core + FIFO3, so the signing pool keeps three (FIFO0..2).
+  Without a free core (BIO-panel build, `bio-selftest`) or in the emulator, the CPU test (64 random bits) runs
+  instead. Checked at boot, every 3 s while idle (the worker's `recv_timeout`), before every command that is not
+  VERSION/INFO/SECURITY/TRIPWIRE/RESET_PIN, and right after the PIN before a signature leaves. A failed check
+  **trips** (with a wallet): state saved in slot 314 (`tripwire::SLOT`), the PIN tries burned on the one-way counter
+  (`storage::burn_pin_tries`, same lock as five wrong PINs), locked screen, every other command answers status 16;
+  putting the wire back changes nothing. Unlock = PIN reset with the 24 words, only while the wire reads right (after
+  a restart: the core's latch holds until then). No wallet yet: refused until the wire reads right, no lock. On the
+  board (jumper PC11 to PC10): BIO core watching, signing 3.6 s beside it, a pulled jumper tripped it (PIN tries 0,
+  status 16), the jumper put back and a restart left it locked; the PIN reset with the words wasn't run on hardware. The emulator's `SimWire` reads noise while
   `<QUAZAR_STATE>.tripwire-cut` exists (emu-test cuts it). Not covered: an attacker who relays the
   sender's pattern in real time, or who edits the keystore slots (the lock rests on the one-way counter).
 - usb-bao1x drops HID reports written before the host read the previous one (5 ms poll):
@@ -190,7 +195,8 @@ addresses to `companion/packages/core/src/devnet.json`). Chain ID 3151908, endpo
   492 us per permutation. Engine layout: no OPT3 swap, lane high half first. The signer batches its work
   (`Permutation::permute_many_lanes` / `chains`) through the pool (`pool.rs`): the CPU assembly kernel
   (`crates/keccak-fast`), the engine and **three** BIO cores (`biopool.rs`, FIFO0..2, claimed per signature), about
-  2.3-2.6 s per signature on the board (≈1.7 s of it in batches; 14.3 us/permutation is the pure-chain rate of
+  about 2.5 s per signature on the board in the vdisplay build and 3.2-3.7 s in the panel build (the panel thread
+  draws while it signs; ≈1.7-2.6 s of it in batches; 14.3 us/permutation is the pure-chain rate of
   `benchmarking/`, the signature's small batches and serial parts can't reach it). Key builds (the top tree, 565,000
   permutations, once per account per restart): with a stored public-key record the pool builds it (~13-17 s) and
   `Signer::prepare_checked` keeps it only if its public key equals the record, else the CPU builds it (~40 s; also the
@@ -205,12 +211,15 @@ addresses to `companion/packages/core/src/devnet.json`). Chain ID 3151908, endpo
   boot-wait board without a replug) are answered on the USB thread; `tools/sign_loop.py` signs or approves in a loop
   and prints them.
 - App size: `apps.img` must fit APP_RRAM_LEN (0xDA000 + 768 = 893,696 B); a bigger image flashes fine and then never
-  starts (USB up, no answer). `build.sh` checks it. SHA-512 crates are built for size and the BIO self-test is behind
-  the `bio-selftest` feature to keep the vdisplay build under it.
-- BIO custom I/O (`bioio.rs`, `bioproto.rs`): display engine (FIFO2 in, BIO pins 16-19 = PC0-3,
-  opcodes cmd/data/run/pal/sync), button engine (FIFO3 out, BIO 14/13 = PB1/PB2, 1 kHz,
-  10 ms debounce, event `0x8000_0000|btn<<24|held_ms`). Keccak keeps FIFO0/1. One FIFO
-  mapping per process (`Fifos`). Self-test CMD 0x12 / `make bio-test` (firmware built with `--features bio-selftest`) with capture + drive
+  starts (USB up, no answer). `build.sh` checks it. SHA-512 crates are built for size, the BIO self-test is behind
+  the `bio-selftest` feature and the release profile has `panic = "abort"` (no unwind tables: ~80 KB) to stay under it.
+- BIO cores in the shipped builds: the tripwire core (`biowire.rs`, FIFO3, pins BIO 27/26 = PC11/PC10) and three
+  Keccak workers claimed per signature (`biopool.rs`, FIFO0..2). BIO display/button engines (`bioio.rs`,
+  `bioproto.rs`, `--panel` builds only): display engine (FIFO2 in, BIO pins 16-19 = PC0-3, opcodes
+  cmd/data/run/pal/sync), button engine (FIFO3 out, BIO 1/2 = PB1/PB2, 1 kHz, 10 ms debounce, event
+  `0x8000_0000|btn<<24|held_ms`); with them the pool gets FIFO0/1 and the tripwire falls back to the CPU. One FIFO
+  mapping per process (`Fifos`). Hand-written BIO assembly: check it with
+  `xous-core/libs/bio-lib/erratum_check.py` (a shift or immediate whose low five bits are 20 hangs the core). Self-test CMD 0x12 / `make bio-test` (firmware built with `--features bio-selftest`) with capture + drive
   test cores. BIO translator: no const tables or folded addresses (see keccak/capture).
 - BIO C code: `firmware/bio` (Zig 0.15.2 + clang2rustasm.py, copied from xous-core).
   The translator drops byte tables and `symbol+offset` addresses: use u32 tables and opaque pointers.

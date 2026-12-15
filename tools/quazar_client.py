@@ -207,13 +207,13 @@ def rust_verify(seed, root, h, sig):
     return json.loads(out.stdout)
 
 
-ENGINE_NAMES = {0: "software (CPU)", 1: "combohash engine", 2: "combohash engine + CPU in parallel",
-                3: "BIO core", 4: "BIO core + CPU in parallel"}
+ENGINE_NAMES = {0: "the CPU", 1: "combohash engine", 2: "the pool: CPU + combohash engine + three BIO cores",
+                3: "BIO cores + CPU", 4: "BIO cores + CPU"}
 
 
 def engine_of(a):
-    # default: the combohash engine and the CPU together (what the wallet uses); --cpu, --hw
-    # (engine alone) or --bio pick another backend
+    # default: the pool, the CPU, the combohash engine and three BIO cores together (what the wallet uses); --cpu,
+    # --hw (engine alone) or --bio (BIO cores + CPU) pick another backend
     if getattr(a, "cpu", False):
         return 0
     if getattr(a, "bio", False):

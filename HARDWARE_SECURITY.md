@@ -8,8 +8,9 @@ stay on the **Baochip-1x** on the Dabao board:
 - it keeps the seed sealed;
 - it decodes what it is asked to sign;
 - it draws the screen you approve on;
-- it counts every signature and every PIN attempt in counters that can't go back;
-- it signs with its own hashing hardware.
+- it counts every PIN attempt in a counter that can't go back;
+- it signs with its own hashing hardware;
+- one of its BIO cores watches a tamper wire, and the device locks itself if the wire is cut.
 
 The Baochip is also a **verifiable** chip: you can check the silicon, the boot code and the
 firmware yourself instead of trusting the vendor.
@@ -28,8 +29,9 @@ what is not protected yet. The setup steps are in [walkthrough.md](walkthrough.m
 | Seed sealed to the chip | **key store**: AES key wrap under a master key derived inside the chip | reading the seed out of storage; copying it to another chip |
 | Signing PIN attempts | **one-way counter** advanced before each check | guessing the PIN by cutting the power between tries |
 | Signing | **combohash engine** (Keccak), CPU and three **BIO cores** hashing together | signing on a microcontroller taking tens of seconds (about 3.5 s on the board) |
-| Fault-attack defence | engine and CPU cross-check each signature | glitched or faulty hashing leaking key material |
+| Fault-attack defence | each signature checked by the signing units, then again with the CPU's software Keccak; hardware-built keys checked against the stored public key | glitched or faulty hashing leaking key material |
 | What you approve | screen **rendered on the chip**, decisions from its buttons (and **PROG**) | the laptop changing what the transaction says |
+| Tripwire (tamper wire) | a **BIO core** (custom I/O): a random signal from the TRNG-seeded generator on PC11, checked bit by bit on PC10, ~1 Mbit/s, always on; a wrong bit latches and burns the PIN tries on the **one-way counter** | opening the case (cutting the wire) and then using the device |
 | Screen and buttons as custom I/O | **BIO cores**: a display engine (palette/run decoding + SPI) and a button engine (1 ms sampling, debounce, hold time); they pass the board's self-test, but the panel build in use drives the screen through the chip's SPI2 and polls the buttons from the CPU | the trusted path stalling or missing presses while the CPU signs; glitches registering as presses |
 | Tamper and glitch alarms | **glitch sensors**, `POSSIBLE_ATTACKS` counter, paranoid mode | voltage and clock attacks going unnoticed |
 | Boot integrity | **immutable boot0**, signed boot1 and loader, ed25519 **plus SLH-DSA** | running firmware nobody signed |
@@ -140,10 +142,10 @@ and kept in memory. The work runs on several parts of the chip:
 
 | Engine | Role | Per Keccak-f[1600] |
 |---|---|---|
-| CPU (RISC-V) | software Keccak (`keccak` crate) | 70 µs |
+| CPU (RISC-V) | hand-scheduled assembly Keccak (`crates/keccak-fast`, bit-interleaved), checked against the software one at start | 58 µs (70 µs with the `keccak` crate) |
 | **combohash engine** | the chip's SHA-3 hardware, used as a bare Keccak-f permutation | 81 µs |
-| **engine + CPU in parallel** | the signer hashes two independent inputs at once, one on each | ~42 µs effective |
-| **BIO core** (PicoRV32) | Keccak in C on a separate small core, a second, independent piece of silicon | 492 µs |
+| **three BIO cores** (PicoRV32, 700 MHz) | hand-written assembly Keccak on separate small cores, each running whole hash chains | about 107 µs each |
+| **the pool** (`pool.rs`) | batches of independent hashes (WOTS chains, tree levels, search trials) handed to whichever of the above is free | about 3.5 s per signature |
 
 What the signer in this repository does, measured on the board: a signature takes about **3.5 s** with the CPU, the
 engine and three BIO cores hashing together, and building an account's top tree (565,000 permutations) takes about
@@ -159,15 +161,18 @@ a hand-scheduled assembly kernel (58 µs a permutation, 46 µs for the rounds al
 four BIO cores** running hand-written assembly (about 107 µs a permutation per core), each taking whole hash chains
 so that only the first block and the end of a chain move. Together they manage **14.3 µs per permutation** on hash
 chains of the shape of a leanSPHINCS WOTS chain, results checked against the reference: about 1.1 s of hashing for
-the ~77,000 permutations of a signature. Wired into the signer that signed in about 3 s on the board (the rest is
-code around the hashing); that integration is not part of this commit.
+the ~77,000 permutations of a signature. The wallet's signer uses the same method with three BIO cores (the fourth
+watches the tripwire): about 3.5 s per signature, the rest being the code around the hashing and the signature's
+small batches and serial steps.
 
 **Fault-attack defences.** A glitch during hash-based signing can produce a faulty signature,
 and faulty signatures can leak key material. Every signature therefore:
 
-1. is **verified** against the public key with the signing engine;
+1. is **verified** against the public key with the signing units;
 2. is **verified again on the CPU** with the software Keccak (`Policy::cpu_check`), against a
-   key that was itself **derived on the CPU**, never on the engine.
+   public key that **didn't come from the hashing hardware alone**: an account's key is built on the hardware units
+   only when its public key is already stored (from a first build on the CPU), and kept only if the rebuilt public
+   key equals the stored one (`Signer::prepare_checked`); otherwise it is built again on the CPU.
 
 Signatures are made once; they used to be computed twice and compared, which was dropped to
 halve the signing time. That leaves the "grafting trees" fault attack (a glitch that gives a
@@ -199,18 +204,18 @@ every released signature fits the chain's verify budget (a VERIFY frame uses ~91
     other than what it shows.
   - It decodes the calls it knows: ERC-20, ERC-721, ERC-1155, `setApprovalForAll`, WETH,
     multisig and key switches.
-  - It allows one call per transaction, so nothing hides behind the first one.
+  - It shows every call of a transaction (up to 8), each on its own review page before the approval, so nothing
+    hides behind the first one.
   - Anything it can't show in full gets an amber **BLIND** heading. Token names and decimals
     from the app are marked "from the app", next to the token's address.
-- **The screen is rendered on the chip.** The 240×240 frame is drawn by the firmware
-  (`embedded-graphics`). The laptop window only maps palette indices to pixels; the ST7789
-  panel on the board will get the same frame.
-- **The screen and buttons run on BIO cores.** On the panel build, a BIO display engine
-  turns 4-bit colour runs into the panel's pixels and clocks the SPI, and a BIO button engine
-  samples both buttons every millisecond and only reports a press that stayed stable for
-  10 ms. The trusted path keeps working with exact timing while the CPU is busy signing, and
-  a short glitch on a button line never counts as a press. `make bio-test` checks both
-  engines on the chip with two more BIO cores acting as test equipment.
+- **The screen is rendered on the chip.** The 240×280 frame (the panel's whole glass) is drawn by the firmware
+  (`embedded-graphics`). In the panel build the chip sends it to the ST7789 over its own SPI2 and reads the two
+  buttons itself; the laptop window of the virtual display only maps palette indices to pixels.
+- **BIO screen and button engines.** The firmware also has a BIO display engine (4-bit colour runs to the panel's
+  pixels, SPI clocked by the core) and a BIO button engine (1 ms sampling, 10 ms debounce, hold time). They pass the
+  board's self-test (`make bio-test`, with two more BIO cores as test equipment, in a `bio-selftest` build), but the
+  real ST7789 stays blank with the display engine, so the panel build uses the chip's SPI2 and CPU-polled buttons
+  instead.
 - **Physical decisions.**
   - Approve and Reject are two buttons, and an approval times out after 60 s.
   - The board's **PROG** button, read straight from its GPIO by the firmware, also approves.
@@ -235,6 +240,8 @@ every released signature fits the chain's verify budget (a VERIFY frame uses ~91
   (*N glitch/tamper alarms*) and the companion warns to move the funds.
 - **Paranoid mode** (`make harden WHAT=paranoid`, irreversible) puts the detectors on a hair
   trigger, for a device holding real funds.
+- **The tripwire** (below) locks the device when a wire through the case is cut, watched by a BIO core without
+  pause.
 - The firmware reports the lifecycle (developer mode, paranoid, PQ boot required, alarms)
   from boot-owned counters it can read but not change.
 
@@ -275,6 +282,8 @@ them.
   entered.
 - **8-bit PIN.** Two buttons make a binary PIN: 256 choices, 5 tries, then signing locks. That
   stops a casual thief, not someone who can reflash the board.
+- **The tripwire is a wire, not an enclosure.** It catches the loop being cut, not pins 4 and 5 bridged before the
+  cut or a signal fed to PC10 in real time; and it is only as good as the case the wire runs through.
 - **Open bridge.** Any program on the laptop can talk to the device through the bridge: read
   addresses, or put requests on the screen. Signing still needs Approve and the PIN on the
   device.
@@ -295,14 +304,15 @@ them.
 
 ## Tripwire (tamper detection)
 
-Fit a wire from pin 4 (PC11) to pin 5 (PC10) of the Dabao, routed so that opening the case cuts it,
-and arm it in the companion (Settings, Tripwire). The device then sends a fresh random 64-bit pattern
-on one pin and checks that the other reads exactly the same: at start, every few seconds while idle,
-before every command, and again right before a signature is released. A cut, a held or shorted pin or a
-floating line gives another pattern. The device then **locks**: it burns the PIN attempts on the chip's
-one-way counter (the same lock as five wrong PINs, so it survives a restart), shows a locked screen and
-refuses every command except the version, the security report, the tripwire status and the PIN reset.
-The PIN reset (your 24 recovery words, then a new PIN) unlocks it only while the wire reads right again;
-with the wire still broken you can disarm the tripwire at that screen instead. Limits: this detects a
-cut or changed wire, not an attacker who feeds the receiver the sender's pattern in real time, and the
-lock rests on the one-way counter, not on the stored state byte. Not yet tried on hardware.
+A wire from pin 4 (PC11) to pin 5 (PC10) of the Dabao, routed so that opening the case cuts it. The tripwire is
+**always on**: there is no setting, nothing to arm or disarm. One of the chip's **BIO cores** watches the wire on
+its own: it sends a never-repeating random signal (seeded from the TRNG at every start) on PC11, about a million
+bits a second, and checks every bit as it comes back on PC10. A cut, a held or shorted pin, a loose wire or a
+signal that comes back different, **even once**, latches in the core. The device then **locks**: it burns the PIN
+attempts on the chip's one-way counter (the same lock as five wrong PINs, so it survives a restart), stops any
+signature in progress, shows a locked screen and refuses every command except the version, the security report,
+the tripwire status and the PIN reset. **Putting the wire back changes nothing.** The PIN reset (your 24 recovery
+words, then a new PIN) unlocks it, and only while the wire reads right again. Tried on the board: pulling the
+jumper locked the device; putting it back and restarting left it locked. Limits: this detects a cut or changed
+wire, not an attacker who bridges the two pins before cutting the wire or feeds the receiver the sender's signal
+in real time, and the lock rests on the one-way counter, not on the stored state byte.

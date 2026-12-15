@@ -8,7 +8,7 @@ TCP in the emulator. Structure follows `ethereum-app/dabao-app-eth-burner`.
 the chip TRNG, has the keystore wrap it (AES-KWP under the chip's master key, which never leaves
 the keystore) and stores only the wrapped blob in keystore application slots 302/303; a plain seed
 from older firmware (slots 300/301) is wrapped on the next boot and its slots wiped. Signing is
-**stateless** (leanSPHINCS, 2^30 signatures per key): no signature counters and no budget. The
+**stateless** (leanSPHINCS, 340,000 signatures per key): no signature counters and no budget. The
 PIN-attempt count lives in a hardware one-way counter. The emulator keeps both in a host file.
 
 **Accounts and key rotation:** every account (up to 8) and every key (4 per account) is derived
@@ -31,7 +31,8 @@ refuses `recordSponsor` calls, so an approval can never be signed blind. The pay
 any other contract could answer "yes" and make the sponsor pay for its transactions.
 
 **What the screen shows, and what the device refuses** (`src/calls.rs`, `src/keypolicy.rs`):
-one call per transaction (batches are refused, so nothing hides behind the first call); plain
+up to 8 calls per transaction, each on its own review page before the one approval (so nothing hides behind the
+first call); plain
 sends show the recipient and amount; ERC-20 `transfer` / `approve` show the recipient or
 spender and the amount (UNLIMITED approvals called out); multisig propose / approve / execute /
 revoke show what they do. Anything the device can't decode (an unknown function's arguments,
@@ -99,7 +100,8 @@ passphrase wallet, and erase. See `src/flows.rs` and the walkthrough, section 6.
 
 **Panel:** `./build.sh device --vdisplay=false --panel-udma` (what `make flash SCREEN=panel` runs) builds for the
 ST7789 + two buttons wired as above (`src/panel.rs`): the screen is drawn through the chip's hardware SPI2 and the
-buttons are polled by the CPU, and no BIO core is claimed. This is the variant that works on the real panel.
+buttons are polled by the CPU, so the BIO cores stay free for signing (three) and the tripwire (one). This is the
+variant that works on the real panel.
 `--panel` alone uses the BIO display engine and button engine instead, which leave this panel blank on the board.
 
 **Still development:** devnet / test funds only.
@@ -125,7 +127,9 @@ leanSPHINCS (n = 18, about 77,000 Keccak permutations per signature): **about 3.
 engine and three BIO cores hashing together (`src/pool.rs`), and about **15 s to build an account's top tree** (565,000
 permutations) on the same units, kept only if its root matches the account's stored public key (otherwise, and for an
 account's very first key, about 40 s on the CPU). The tree is built ahead, once per account per restart: the current
-account's on the boot screen, another account's on a KEY screen when the app switches to it. Per permutation: CPU 70 µs, combohash engine 81 µs, engine + CPU in pairs about 42 µs effective. The
+account's on the boot screen, another account's on a KEY screen when the app switches to it. Per permutation: the CPU's
+assembly kernel 58 µs (the `keccak` crate 70 µs), combohash engine 81 µs, a BIO core with the hand-written assembly
+worker about 107 µs (three of them in the pool). The
 fastest the chip has been made to go is in [`benchmarking/`](../../benchmarking): the CPU assembly kernel, the
 engine and four BIO cores on whole hash chains reach 14.3 µs per permutation.
 
@@ -139,30 +143,46 @@ The earlier scheme (SPHINCS- C12, 2026-11-12), for comparison of the units:
 | BIO core (PicoRV32, C Keccak) | 492 µs | 38,242 ms |
 | BIO core + CPU in parallel | – | 21,405 ms |
 
-The BIO core computes Keccak-f[1600] correctly (`keccak-bench` checks it against software) but
-is ~7x slower than the CPU: no pipeline (~3 cycles/instruction), 15 registers, 64-bit lanes
-split into 32-bit halves. It is not a speed win for hashing.
+That BIO core ran Keccak-f[1600] in C (`firmware/bio/keccak`): correct, but ~7x slower than the CPU (no pipeline,
+~3 cycles/instruction, 15 registers, 64-bit lanes split into 32-bit halves). The hand-written assembly worker that
+replaced it (`firmware/bio/keccak-asm/gen_bio.py`: bit-interleaved, lane complementing, whole chains on the core)
+takes about 107 µs, which is what makes three BIO cores worth having in the pool.
 
-## Custom I/O on the BIO cores
+## The BIO cores
 
-The BIO's real job is I/O, and two engines use it (`firmware/bio`, built with `cd firmware/bio
-&& python -m ziglang build -Dmodule=<name>`, Zig 0.15.2; the generated `<name>/<name>.rs` is
-checked in):
+In the shipped builds all four BIO cores work: three hash for the signer, one runs the tripwire (custom I/O).
 
 | Core | Program | Pins (BIO = pad) | FIFO |
 |---|---|---|---|
-| display engine | `display/main.c` | SCK 16 = PC0, MOSI 17 = PC1, DC 18 = PC2, CS 19 = PC3 | commands in on FIFO2 |
-| button engine | `buttons/main.c` | left 14 = PB1, right 13 = PB2 (active low, pull-ups) | events out on FIFO3 |
-| Keccak worker | `keccak/main.c` | none | FIFO0 in, FIFO1 out |
+| **tripwire** (always) | `src/biowire.rs`, hand-written assembly | send 27 = PC11 (header pin 4), receive 26 = PC10 (pin 5, pull-up) | reports out on FIFO3 (the TRNG seed in) |
+| **Keccak workers** (three, per signature) | `src/biofast.rs`, generated by `firmware/bio/keccak-asm/gen_bio.py` | none | FIFO k in and out for the core on FIFO k (k = 0, 1, 2), turns by event bits |
+| display engine (`--panel` only) | `firmware/bio/display/main.c` | SCK 16 = PC0, MOSI 17 = PC1, DC 18 = PC2, CS 19 = PC3 | commands in on FIFO2 |
+| button engine (`--panel` only) | `firmware/bio/buttons/main.c` | left 1 = PB1, right 2 = PB2 (active low, pull-ups) | events out on FIFO3 |
+
+* **Tripwire:** the core takes a 32-bit seed from the TRNG, then forever steps a xorshift32 generator, drives its
+  low bit on PC11, waits about a microsecond and reads PC10: about a million bits a second. A bit that comes back
+  wrong latches a flag the core never clears; every 2^20 bits it pushes a report (the flag and a count) to FIFO3. A
+  host thread reads them: a flagged report, or none for 5 s, trips the device (`src/tripwire.rs`: the PIN tries
+  burned on the one-way counter, LOCKED, status 16; the wire going back changes nothing). Hand-written around the BIO
+  decoder's errata; `python3 xous-core/libs/bio-lib/erratum_check.py firmware/dabao-app-quazar/src/biowire.rs`
+  checks it. A build with no free core (`--panel`, `bio-selftest`) and the emulator test the wire from the CPU
+  instead (64 random bits per check). On the board: the jumper pulled tripped it (PIN tries 0, status 16), put back
+  and restarted it stayed locked.
+* **Keccak workers** (`src/biopool.rs`): claimed for one signature at a time and handed back (scrubbed) after it. A
+  job's last word is held back until the core has read the rest, so a result can't be mistaken for unread input.
+
+The display and button engines are C (`firmware/bio`, built with `cd firmware/bio && python -m ziglang build
+-Dmodule=<name>`, Zig 0.15.2; the generated `<name>/<name>.rs` is checked in). The real ST7789 stays blank with the
+display engine, so the panel build in use (`--panel-udma`) doesn't load them:
 
 * **Display engine** (`src/bioproto.rs` encodes, `src/bioio.rs` drives): command words, bits
   31:28 the opcode: `0x1` command byte (DC low), `0x2` data byte, `0x3` run (palette index,
   count), `0x4` palette entry (RGB565), `0x6` sync (echoed on FIFO3). The core expands each
   run to RGB565, high byte first, SPI mode 0; its clock divider sets SCK (quantum = 2 ×
-  SCK). The panel build (`src/panel.rs`) uses it at 10 MHz and falls back to the uDMA SPI
+  SCK). The `--panel` build (`src/panel.rs`) uses it at 10 MHz and falls back to the uDMA SPI
   master if the BIO can't be claimed.
 * **Button engine:** a 1 kHz quantum; a level counts after 10 stable samples; on each
-  release it pushes `0x8000_0000 | button << 24 | held_ms`. The panel build turns those into
+  release it pushes `0x8000_0000 | button << 24 | held_ms`. The `--panel` build turns those into
   the same inputs as the window's buttons (right = 1 / Approve).
 * **Measured on a Dabao** (BIO clock 700 MHz, `make bio-test`): the SPI output is bit-exact
   (every byte and DC level) at 250 kHz, 1 MHz and 4 MHz SCK; throughput 1.0 / 4.0 / 9.6
@@ -172,7 +192,7 @@ checked in):
   3 ms glitch never counts. Cores start before their pins are connected (a pin mapped first
   showed its power-on level for a moment: a stray SCK edge the test caught).
 * **Signing screen:** after Approve and the PIN, a SIGNING screen shows a progress bar driven
-  by the Keccak permutation count (~76k per hardened signature). Measured on the board,
+  by the Keccak permutation count (~77k per signature). Measured on the board,
   signing takes about 3.5 s with the bar updating.
 * **Self-test** (`make bio-test`, CMD 0x12, firmware built with `--features bio-selftest`, not in a panel build): a capture core samples
   SCK/MOSI/DC at full speed and returns the bytes, compared with the model in
@@ -182,10 +202,14 @@ checked in):
 
 * The engine output equals Keccak-f[1600] (`keccak-probe`): no DMA byte swap, each 64-bit lane
   stored high 32-bit half first in the SCE MSG/HOUT segments.
-* One signature = two signing passes + verify-after-sign (fault hardening), ~76k permutations,
-  then one more verification with the software Keccak on the CPU (`Policy::cpu_check`, ~1k
-  permutations) so a faulty hash engine can't release a bad signature;
-  90% of a pass runs as independent pairs, so the engine and the CPU work at the same time.
+* One signature = one signing pass (~77k permutations, in batches through the pool) + a verification with the
+  signing units, then one more verification with the software Keccak on the CPU (`Policy::cpu_check`, 829
+  permutations) so a faulty hash unit can't release a bad signature. A key built on the pool is kept only if its
+  public key equals the stored record.
+* The app must fit its RRAM region (`apps.img` at most 893,696 bytes; `build.sh` refuses a bigger one, which would
+  flash and then never start); the release profile has `panic = "abort"` and size-optimised SHA-512 for that. Xous
+  caps the process heap at 512 KiB; `main` raises it to 1 MiB (two cached keys, screen frames and batches peak at
+  about 640 KiB).
 * HID: `usb-bao1x` drops a report written while the previous one is still unread (endpoint
   polled every 5 ms), so replies are paced at 8 ms per report (~1.4 s for a signature).
 
@@ -193,7 +217,8 @@ Protocol: see `src/protocol.rs` (`len u32 || 0x51 || cmd || payload`, 64-byte HI
 
 ## Manual test
 
-Paths below assume `~/work/baochip/{quazar,xous-core}`.
+Paths below assume this repository at `~/work/baochip/quazar`, with its `xous-core` submodule. The `make` targets
+(`make flash`, `make web`, `make emu`, ...) do all of this for you; these are the steps underneath.
 
 ### 0. One-time setup
 
@@ -208,7 +233,7 @@ Build options: `./build.sh [emu|device|all] [--vdisplay[=true|false]]` (default 
 
 ```bash
 cd ~/work/baochip/quazar/firmware/dabao-app-quazar && ./build.sh emu
-cd ~/work/baochip/xous-core && cargo xtask dabao-emu ~/work/baochip/quazar/firmware/dabao-app-quazar/target/release/quazar
+cd ~/work/baochip/quazar/xous-core && cargo xtask dabao-emu ~/work/baochip/quazar/firmware/dabao-app-quazar/target/release/quazar
 ```
 
 Wait for `listening on 127.0.0.1:7610`, then open the device window (second terminal):
@@ -222,8 +247,7 @@ and use the device through it (third terminal); approve or reject in the window:
 ```bash
 cd ~/work/baochip/quazar
 tools/.venv/bin/python tools/quazar_client.py info
-tools/.venv/bin/python tools/quazar_client.py sign-test     # click APPROVE (or REJECT) in the window
-tools/.venv/bin/python tools/quazar_client.py status
+tools/.venv/bin/python tools/quazar_client.py sign-test     # click APPROVE (or REJECT) in the window, then the PIN
 ```
 
 Stop the emulator with Ctrl-C.
@@ -236,11 +260,14 @@ Build the images (this replaces the eth-burner images in xous-core's target dire
 cd ~/work/baochip/quazar/firmware/dabao-app-quazar && ./build.sh device
 ```
 
+Fit the tripwire first: a jumper wire from header pin 4 (PC11) to pin 5 (PC10). It's always on; without it a device
+with a wallet locks itself.
+
 Flash: plug the dabao in (it starts in the bootloader and mounts `BAOCHIP`; if it starts the
 app instead, hold PROG while plugging in), then:
 
 ```bash
-cd ~/work/baochip/xous-core/target/riscv32imac-unknown-xous-elf/release
+cd ~/work/baochip/quazar/xous-core/target/riscv32imac-unknown-xous-elf/release
 cp loader.uf2 xous.uf2 apps.uf2 /media/$USER/BAOCHIP/ && sync
 ```
 
@@ -256,8 +283,7 @@ Then, in another terminal (approve each signature in the window):
 ```bash
 cd ~/work/baochip/quazar
 tools/.venv/bin/python tools/quazar_client.py info
-tools/.venv/bin/python tools/quazar_client.py sign-test --hw --parallel   # ~4 s on the chip after APPROVE
-tools/.venv/bin/python tools/quazar_client.py status
+tools/.venv/bin/python tools/quazar_client.py sign-test   # ~3.5 s on the chip (the pool), approved + PIN on the device
 ```
 
 A transaction on the devnet, approved on the device screen:
@@ -266,12 +292,13 @@ A transaction on the devnet, approved on the device screen:
 node tools/dabao-tx.mjs --rpc http://127.0.0.1:<EL port> --dora http://127.0.0.1:<Dora port>
 ```
 
-The public key must equal the emulator's (same test phrase). Boot logs, including the account
-0 key and signing times, are on the serial console (PB13/PB14, 1,000,000 baud).
+The board's seed comes from its own TRNG, so its keys differ from the emulator's. Boot logs, including the account
+0 key and signing times, are on the serial console (PB13/PB14, 1,000,000 baud). `tools/sign_loop.py` signs (or
+approves what another tool sends) in a loop and prints the pool's counters (STATS 0x45) for each signature.
 
 ### 3. On-chain check (optional)
 
-With the devnet up (`./devnet.sh info` in pq-wallet gives the RPC):
+With the devnet up (`make devnet-info` gives the RPC):
 
 ```bash
 cd ~/work/baochip/quazar

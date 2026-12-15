@@ -339,10 +339,11 @@ def api(dev, method, params):
         body = unhex(params["root"]) + unhex(params["signature"]) if params.get("root") else b""
         return {"root": "0x" + call_job(dev, CMD_SET_CLEAR_ROOT, body).hex()}
     if method == "device.tripwire":
-        # the tripwire: status (armed, tripped, whether the wire reads right), arm, disarm (PIN on the device)
+        # the tripwire (always on): armed (always), tripped, whether the wire reads right, whether a BIO core
+        # watches it; "arm" / "disarm" are refused by the device (kept so the refusal can be tested)
         act = {"status": 0, "arm": 1, "disarm": 2}[params.get("action", "status")]
-        p = call_job(dev, CMD_TRIPWIRE, bytes([act]), wait=900 if act == 2 else 60)
-        return {"armed": bool(p[0]), "tripped": bool(p[1]), "wireOk": bool(p[2])}
+        p = call_job(dev, CMD_TRIPWIRE, bytes([act]), wait=60)
+        return {"armed": bool(p[0]), "tripped": bool(p[1]), "wireOk": bool(p[2]), "bioCore": len(p) > 3 and bool(p[3])}
     if method == "device.status":
         # leanSPHINCS keys are stateless: no signature count, just "is the device there"
         call_job(dev, CMD_VERSION)

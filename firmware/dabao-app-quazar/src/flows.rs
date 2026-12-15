@@ -412,21 +412,6 @@ pub fn passphrase(io: &mut dyn Io) -> Option<String> {
 // ---------------------------------------------------------------- wipe
 
 /// Two confirmations before erasing the wallet.
-/// The tripwire still reads wrong after the recovery words: disarm it, or stay locked.
-pub fn confirm_disarm(io: &mut dyn Io) -> bool {
-    confirm(
-        io,
-        "TRIPWIRE",
-        "The wire is still broken",
-        &[
-            (None, "The words are right, but the tripwire wire doesn't read back."),
-            (Some(Tone::Warn), "Disarm the tripwire to unlock? Anyone who opened the device could be doing this."),
-        ],
-        ("STAY LOCKED", Btn::Good),
-        ("DISARM", Btn::Bad),
-    )
-}
-
 pub fn confirm_wipe(io: &mut dyn Io) -> bool {
     confirm(
         io,

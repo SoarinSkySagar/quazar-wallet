@@ -2,7 +2,9 @@
 
 A post-quantum Ethereum hardware wallet on the Baochip-1x (Dabao board). The device
 signs EIP-8141 frame-transaction sig hashes with a hash-based signature (leanSPHINCS),
-and the account contract's VERIFY frame checks it on chain and APPROVEs.
+and the account contract's VERIFY frame checks it on chain and APPROVEs. The chip's CPU, its hash engine and three
+of its BIO cores share the signing work (about 3.5 s a signature); the fourth BIO core watches a tamper wire (the
+tripwire) and locks the device if it is cut.
 
 See [PLAN.md](PLAN.md) for the architecture, decisions and milestones, and
 [CLAUDE.md](CLAUDE.md) for working notes (repos, commands, leanSPHINCS facts, rules).
@@ -19,7 +21,8 @@ the Baochip's hardware and its verifiability for security:
 the wallet up for you: checks the tools, starts the devnet (or reuses a running one) and
 deploys the contracts, builds and flashes the firmware to the Dabao (hold PROG while plugging
 it in when it asks), then starts the bridge, the device window and the wallet website. When
-it's done, open http://localhost:5173 and set the signing PIN on the device. `/setup emu` does
+it's done, open http://localhost:5173 and set the wallet up on the device (a new wallet or a restore, then the
+signing PIN). `/setup emu` does
 the same on the emulator; `/setup fresh` starts a new chain. (The skill is in
 `.claude/skills/setup/`.)
 
@@ -29,9 +32,14 @@ git clone --recursive https://github.com/SoarinSkySagar/quazar-wallet && cd quaz
 make install      # Rust, Foundry, Node (+ what to run for Docker/Kurtosis), submodules, npm, venv, Xous toolchain
 make devnet       # Hegota devnet + Dora explorer, contracts deployed, companion configured
 make flash        # build + flash the Dabao (hold PROG while plugging it in); its screen opens
-make web          # bridge + device window + wallet website (http://localhost:5173): set the
-                  # signing PIN on the device, then create the wallet
+make web          # bridge + device window + wallet website (http://localhost:5173): create (or
+                  # restore) the wallet on the device, then set its signing PIN
 ```
+
+**Fit the tripwire before flashing:** a jumper wire from header pin 4 (PC11) to pin 5 (PC10) of the Dabao. The
+tripwire is always on (no setting): a BIO core sends a random signal through the wire and checks every bit, and a
+device with a wallet whose wire is cut or missing locks itself; putting the wire back doesn't unlock it (only the PIN
+reset with the 24 words does, or erasing the device). See [walkthrough 6.9](walkthrough.md#69-the-tripwire).
 
 `make install` installs what needs no root (Rust via rustup, Foundry, Node via nvm) and prints
 the commands for the rest (Docker, Kurtosis, the Dabao USB udev rule); `make doctor` checks.
@@ -48,8 +56,8 @@ runs the bridge without a window, e.g. `make flash SCREEN=panel`. It applies to 
 again, hold PROG while plugging the board in (or `make flash BOOTWAIT=on` once, then a plain replug is enough).
 
 Tests: `make test` (unit tests, no devnet), `make test-emu` (the whole wallet on a fresh
-emulator: send, reject, messages + ERC-1271, sponsorship, key switch, multisig; the script
-answers the device screens and refuses to run against a real board), `make e2e` (contracts
+emulator: send, reject, batches, clear signing, messages + ERC-1271, sponsorship, key switch, multisig, the tripwire;
+the script answers the device screens and refuses to run against a real board), `make e2e` (contracts
 with software keys), `make screens` (every device screen as a PNG, no device needed).
 
 | Command | What |
@@ -74,6 +82,12 @@ with software keys), `make screens` (every device screen as a PNG, no device nee
 | `crates/lean-cli` | `quazar-lean` host CLI (public key, sign, verify, ERC-1271 message digest) for tools and tests |
 | `crates/c12` | `quazar-c12`: the earlier SPHINCS- C12 scheme (no longer used to sign); its `hash` module (Keccak sponge, `Permutation`) is the hashing layer of every crate |
 | `contracts/` | Foundry: `LeanSphincs.sol` verifier, `QuazarAccount.yul` (EIP-8141 account), `QuazarFactory.sol` |
+| `crates/keccak-fast` | the CPU's Keccak-f[1600] kernel for the Baochip (RISC-V assembly, bit-interleaved) |
+| `firmware/dabao-app-quazar` | the Xous app on the device: protocol, transaction decoder, screens, PIN and recovery flows, the hashing pool (CPU + engine + BIO cores), the tripwire ([firmware README](firmware/dabao-app-quazar/README.md)) |
+| `firmware/bio` | BIO core programs (the Keccak worker's generator, display and button engines, self-test cores) |
+| `companion/` | the wallet website, the Chrome extension and their shared core (no keys: it builds transactions, the device signs) |
+| `benchmarking/` | standalone Keccak benchmark firmware: 14.3 µs per permutation on the CPU, the engine and four BIO cores |
+| `tools/` | bridge + device window (`quazar_display.py`), device client, deploy, flash, boot1 audit / hardening, test scripts |
 | `tools/m1-e2e.mjs` | Devnet end-to-end: deploy, leanSPHINCS-signed frame txs, rotation, ERC-1271 |
 
 ## quazar-lean-sphincs
@@ -108,8 +122,8 @@ assert!(verify(&mut ctx, &pk, &message_of(&sig_hash), &sig[..]));
   operation the Baochip-1x combohash SHA3 mode provides; independent hashes go in pairs
   through `permute_many_lanes` / `chains`, so the CPU, the engine and three BIO cores work together (about 3.5 s
   per signature on the board; the account's top tree, about 15 s, is built while the device boots or when the app
-  switches account). `benchmarking/` holds the firmware that reached 14.3 us per permutation with the CPU, the
-  engine and four BIO cores hashing at once.
+  switches account; the fourth BIO core watches the tripwire). `benchmarking/` holds the firmware that reached
+  14.3 us per permutation with the CPU, the engine and four BIO cores hashing at once.
 - **Fault checks** (in `quazar-signer`): every signature is verified with the signing engine
   and again on the CPU. Signatures are made once, not twice: the "grafting trees" attack (a
   glitch off the signing path gives a valid signature that makes a one-time key sign two

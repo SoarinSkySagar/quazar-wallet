@@ -1,6 +1,6 @@
 ---
 name: setup
-description: Get the Quazar demo ready end to end. Starts the Hegota devnet (or reuses a running one) and deploys the contracts, builds and flashes the firmware to the Dabao board (or uses the emulator), and starts the bridge, the device window and the wallet website, leaving everything waiting for the user to set the signing PIN in the website. Use when the user runs /setup or asks to set up, prepare or start the wallet or the demo.
+description: Get the Quazar demo ready end to end. Starts the Hegota devnet (or reuses a running one) and deploys the contracts, builds and flashes the firmware to the Dabao board (or uses the emulator), and starts the bridge, the device window and the wallet website, leaving everything waiting for the user to set the wallet up (wallet, then PIN) in the website. Use when the user runs /setup or asks to set up, prepare or start the wallet or the demo.
 argument-hint: "[emu] [fresh]"
 ---
 
@@ -74,6 +74,11 @@ Linux: `ss -ltn | grep -E ':(7610|7620|7630|5173) '`; macOS:
      **unplug it, hold PROG, and plug it back in** (they can do that while the build runs).
    - Nothing: ask the user to plug it in holding PROG. If they say there is no board, continue
      with the emulator (4b) and say so.
+   - **The tripwire wire.** Ask the user to confirm a jumper wire joins header pin 4 (PC11) and pin 5 (PC10) before
+     flashing. The tripwire is always on: a device with a wallet and no wire locks itself at its first check, and
+     only the 24-word PIN reset (or erasing the device) undoes that. Don't flash until they confirm. (If a Quazar app
+     is already running, `curl -s -H 'content-type: application/json' -d '{"method":"device.tripwire","params":{}}' http://127.0.0.1:7630/rpc`
+     through a bridge shows `wireOk`.)
 2. Run `make flash-only` in the background: it builds the firmware (several minutes the first
    time), waits up to 3 minutes for the `BAOCHIP` drive, copies the images, turns boot1's
    "boot wait" off (so every normal plug-in starts Quazar; PROG still enters the bootloader)
@@ -81,7 +86,8 @@ Linux: `ss -ltn | grep -E ':(7610|7620|7630|5173) '`; macOS:
    bootloader on every plug-in, use `make flash-only BOOTWAIT=keep` instead.
    When it finishes, check the board shows as `1d50:6197` (`lsusb`, or `ioreg` on macOS;
    `flash.sh` itself reports "Quazar is running" where `lsusb` exists). If the board stays in the bootloader
-   (`1d50:6196`), run `make boot` once, or ask the user to press PROG.
+   (`1d50:6196`), run `make boot` once, or ask the user to press PROG. The board then shows QUAZAR and *Booting…*
+   for about 15 s while it builds Account 1's key (only once a wallet exists); that's normal.
 3. Start the stack in the background: `make web` (bridge + device window + website). With the ST7789 and the two
    buttons wired to the board (or if the user asks for "the board's own display"), pass `SCREEN=panel` to
    `make flash-only` and `make web`: the firmware then draws through the chip's SPI2, the buttons are on the board and
@@ -109,9 +115,11 @@ Then ask the device itself, through the bridge:
 make security
 ```
 
-It should print the chip (`Baochip-1x`, or `emulator`), developer mode, the seed storage, and
-`PIN not set` on a new device or `PIN set` on one already set up. If it fails, show the bridge's
-output from the background job.
+It should print the chip (`Baochip-1x`, or `emulator`), developer mode, the seed storage, whether a wallet is on
+the device, and `PIN not set` or `PIN set`. If it fails, show the bridge's output from the background job. On the
+board also check the tripwire through the bridge (`device.tripwire`, as above): `tripped` must be false and
+`wireOk` true; if it's tripped, tell the user (walkthrough 6.9: put the wire back, restart, then Forgot PIN with
+the 24 words, or erase the device).
 
 ## 6. Hand over
 
@@ -120,9 +128,12 @@ Tell the user, briefly:
   board it shows the chip's own screen; its two buttons are left = 0 / Reject and right = 1 /
   Approve).
 - What's next on the website, depending on `make security`:
-  - **PIN not set**: click **Set PIN on the device** and choose the 8-digit PIN with the two
-    buttons (then the same 8 again); then **Create wallet**.
-  - **PIN set**: the wallet opens, or offers **Create wallet** on first use in this browser.
+  - **No wallet on the device**: **Create a new wallet** (the device shows the 24 words on its own screen: write
+    them down) or **Restore from recovery words**; then **Set PIN on the device** (8 presses, left = 0, right = 1,
+    then the same 8 again); then **Create wallet** deploys Account 1.
+  - **Wallet, PIN not set**: **Set PIN on the device**, then **Create wallet**.
+  - **Wallet and PIN set**: the wallet opens, or offers **Create wallet** on first use in this browser.
+- The tripwire is always on: keep the pin 4 – pin 5 wire in place; cutting it locks the device.
 - The devnet RPC and explorer URLs.
 - How to stop it: Ctrl+C in the stack's terminal, or ask to stop it (stop the process group of
   the background job by its PID). The devnet keeps running until `make devnet-down`.

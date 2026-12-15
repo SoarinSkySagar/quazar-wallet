@@ -12,6 +12,8 @@
 #[cfg(target_os = "xous")]
 mod biopool;
 #[cfg(target_os = "xous")]
+mod biowire;
+#[cfg(target_os = "xous")]
 mod bioio;
 #[cfg_attr(not(target_os = "xous"), allow(dead_code))]
 mod bioproto;
@@ -287,6 +289,11 @@ struct App {
     tw: tripwire::State,
     /// The wire's pins, set up when first needed.
     wire: Option<Box<dyn tripwire::Wire>>,
+    /// A BIO core watches the wire (`biowire.rs`); else the CPU tests it (`wire`).
+    #[cfg(target_os = "xous")]
+    wire_on_bio: bool,
+    /// Why the BIO core couldn't take the wire (TRIPWIRE status shows it).
+    wire_note: String,
 }
 
 /// The release key's public key (leanSPHINCS, 36 bytes): the signer of the descriptors this device reads.
@@ -298,6 +305,14 @@ const SIGN_PERMS: u32 = 77_000;
 
 /// Calls in one signed transaction (each is shown on its own page before the approval).
 const MAX_BATCH: usize = 8;
+
+/// The BIO core latched a wrong bit (always false without one).
+fn biowire_tripped() -> bool {
+    #[cfg(target_os = "xous")]
+    return biowire::TRIPPED.load(Ordering::Relaxed);
+    #[cfg(not(target_os = "xous"))]
+    false
+}
 
 /// How often an idle device tests its tripwire.
 const TRIPWIRE_EVERY: Duration = Duration::from_secs(3);
@@ -1195,9 +1210,9 @@ impl App {
             Some(Some(p)) => {
                 // the words are right: the tripwire's lock lifts only for a wire that tests right
                 let mut tw = self.tw;
-                let outcome = tripwire::reset(&mut tw, || self.wire_test().is_ok(), || flows::confirm_disarm(&mut io));
+                let outcome = tripwire::reset(&mut tw, || self.wire_ok());
                 if outcome == tripwire::Reset::StillLocked {
-                    io.result(Tone::Bad, "STILL LOCKED", vec!["The tripwire still reads wrong".into(), "Fix the wire, or disarm".into()]);
+                    io.result(Tone::Bad, "STILL LOCKED", vec!["The tripwire reads wrong".into(), "Put the wire back and restart".into()]);
                     return protocol::error(Status::Tripped, "the tripwire wire still tests wrong: the device stays locked");
                 }
                 if outcome != tripwire::Reset::Nothing {
@@ -1215,7 +1230,27 @@ impl App {
         protocol::error(Status::Tripped, "tripwire tripped: the device is locked until the PIN is reset with your 24 recovery words (and the wire reads right)")
     }
 
-    /// One test of the wire (a fresh random pattern from the TRNG).
+    /// The BIO core watching the wire (`biowire.rs`) is running: it, not the CPU test, decides.
+    #[cfg(target_os = "xous")]
+    fn bio_wire(&self) -> bool {
+        self.wire_on_bio
+    }
+    #[cfg(not(target_os = "xous"))]
+    fn bio_wire(&self) -> bool {
+        false
+    }
+
+    /// The wire reads right now: the BIO core has seen no wrong bit since this start and keeps reporting, or (no BIO
+    /// core) a CPU test passes.
+    fn wire_ok(&mut self) -> bool {
+        #[cfg(target_os = "xous")]
+        if self.bio_wire() {
+            return !biowire::TRIPPED.load(Ordering::Relaxed) && biowire::alive();
+        }
+        self.wire_test().is_ok()
+    }
+
+    /// One test of the wire from the CPU (a fresh random pattern from the TRNG): builds without a BIO core for it.
     fn wire_test(&mut self) -> Result<(), tripwire::Fault> {
         let wire = self.wire.get_or_insert_with(|| {
             #[cfg(target_os = "xous")]
@@ -1227,18 +1262,24 @@ impl App {
         tripwire::test(&mut **wire, &mut |b| getrandom::getrandom(b).is_ok())
     }
 
-    /// Test the wire when the tripwire is armed; a failed test trips it. `true`: carry on.
+    /// The tripwire is always on: a wire that reads wrong (once is enough) trips the device. `true`: carry on. A
+    /// device with no wallet has nothing to lock: it refuses until the wire reads right, without a lock to lift.
     fn tripwire_check(&mut self) -> bool {
         if self.tw.tripped {
             return false;
         }
-        if !self.tw.armed {
-            return true;
-        }
-        match self.wire_test() {
-            Ok(()) => true,
-            Err(fault) => {
-                log::error!("tripwire tripped: {fault:?}");
+        let fault = if self.wire_ok() {
+            None
+        } else if self.bio_wire() {
+            Some(if biowire_tripped() { "the BIO core saw the signal come back wrong" } else { "the BIO core watching the wire stopped" })
+        } else {
+            Some("the CPU's test pattern came back wrong")
+        };
+        match fault {
+            None => true,
+            Some(_) if !self.wallet_set => false,
+            Some(fault) => {
+                log::error!("tripwire tripped: {fault}");
                 self.sig.fill(0);
                 if !tripwire::trip(&mut self.store, &mut self.tw) {
                     log::error!("could not store the tripwire state");
@@ -1249,51 +1290,18 @@ impl App {
         }
     }
 
-    /// TRIPWIRE: 0 status, 1 arm (only with a wire that reads right and a PIN set), 2 disarm (the PIN).
+    /// TRIPWIRE: 0 status (always armed: 1, tripped, the wire reads right, the BIO core watches it). It is always on:
+    /// there is nothing to arm or disarm.
     fn tripwire_cmd(&mut self, p: &[u8]) -> Vec<u8> {
         let status = |app: &mut Self| {
-            let ok = app.wire_test().is_ok() as u8;
-            protocol::response(Status::Ok, &[app.tw.armed as u8, app.tw.tripped as u8, ok])
+            let ok = app.wire_ok() as u8;
+            let mut p = vec![1, app.tw.tripped as u8, ok, app.bio_wire() as u8];
+            p.extend_from_slice(app.wire_note.as_bytes());
+            protocol::response(Status::Ok, &p)
         };
         match p.first() {
-            Some(0) => status(self),
-            Some(1) => {
-                if self.tw.tripped {
-                    return Self::tripped_reply();
-                }
-                if !storage::pin_is_set(&mut self.store) {
-                    return protocol::error(Status::NoPin, "set the signing PIN first: a tripped device is unlocked by resetting it");
-                }
-                if let Err(f) = self.wire_test() {
-                    return protocol::error(Status::BadRequest, &format!("the wire doesn't read back ({f:?}): connect PC11 (pin 4) to PC10 (pin 5), then arm"));
-                }
-                self.tw.armed = true;
-                if !self.tw.save(&mut self.store) {
-                    self.tw.armed = false;
-                    return protocol::error(Status::StoreFailed, "could not store the tripwire state");
-                }
-                self.refresh_idle(self.idle_path);
-                status(self)
-            }
-            Some(2) => {
-                if let Some(e) = Self::no_display() {
-                    return e;
-                }
-                if let Some(e) = self.pin_refusal() {
-                    return e;
-                }
-                let mut io = flows::DeviceIo;
-                match flows::check_pin(&mut io, &mut self.store, "Your PIN, to disarm the tripwire") {
-                    flows::PinOk::Right => {
-                        self.tw.armed = false;
-                        self.tw.save(&mut self.store);
-                        self.refresh_idle(self.idle_path);
-                        status(self)
-                    }
-                    other => Self::pin_failure(other),
-                }
-            }
-            _ => protocol::error(Status::BadRequest, "expected action u8: 0 status, 1 arm, 2 disarm"),
+            Some(0) | None => status(self),
+            Some(_) => protocol::error(Status::BadRequest, "the tripwire is always on: nothing to arm or disarm"),
         }
     }
 
@@ -1406,6 +1414,14 @@ impl App {
         let mut io = flows::DeviceIo;
         let reply = if flows::confirm_wipe(&mut io) {
             self.erase_wallet();
+            // no wallet, nothing locked: a trip is forgotten (a device without a wallet still refuses everything
+            // until the wire reads right; the BIO core's latch clears at the next start)
+            if self.tw.tripped {
+                self.tw.tripped = false;
+                if !self.tw.save(&mut self.store) {
+                    log::error!("could not store the tripwire state");
+                }
+            }
             io.result(Tone::Good, "ERASED", vec!["No wallet on this device".into(), "Set it up again in the app".into()]);
             protocol::response(Status::Ok, b"wiped")
         } else {
@@ -1665,14 +1681,20 @@ impl transport::Handler for App {
             return protocol::error(Status::BadRequest, "not a Quazar message");
         }
         let payload = &body[2..];
-        // a tripped device answers only what lets the owner see why and reset it; an armed one tests
-        // its wire before anything else
+        // a tripped device answers only what lets the owner see why and reset it (the 24 words), or erase it (two
+        // confirmations on the device: the seed is destroyed, so nothing is gained by it); every other command
+        // tests the wire first
         let open = matches!(
             body[1],
-            protocol::CMD_GET_VERSION | protocol::CMD_GET_INFO | protocol::CMD_GET_SECURITY | protocol::CMD_TRIPWIRE | protocol::CMD_RESET_PIN
+            protocol::CMD_GET_VERSION
+                | protocol::CMD_GET_INFO
+                | protocol::CMD_GET_SECURITY
+                | protocol::CMD_TRIPWIRE
+                | protocol::CMD_RESET_PIN
+                | protocol::CMD_WIPE
         );
         if !open {
-            if self.tw.tripped || (self.tw.armed && !self.tripwire_check()) {
+            if self.tw.tripped || !self.tripwire_check() {
                 return Self::tripped_reply();
             }
         }
@@ -1686,6 +1708,7 @@ impl transport::Handler for App {
                 | protocol::CMD_KECCAK_PROBE
                 | protocol::CMD_KECCAK_BENCH
                 | protocol::CMD_BIO_SELFTEST
+                | protocol::CMD_TRIPWIRE
         );
         if needs_wallet && !self.wallet_set {
             return protocol::error(Status::NoWallet, "no wallet on this device yet: create or restore one first");
@@ -1949,6 +1972,9 @@ fn main() -> ! {
                 clear_root: None,
                 tw: tripwire::State::default(),
                 wire: None,
+                #[cfg(target_os = "xous")]
+                wire_on_bio: false,
+                wire_note: String::new(),
                 booting: true,
             };
             app.tw = tripwire::State::load(&mut app.store);
@@ -1970,8 +1996,20 @@ fn main() -> ! {
             } else {
                 log::info!("no wallet on this device yet: waiting for NEW_WALLET or RESTORE");
             }
-            // an armed tripwire is tested at start; a tripped one stays locked
-            if app.tw.armed && !app.tw.tripped {
+            // the tripwire is always on: a BIO core watches the wire from now on (or the CPU tests it, in a build
+            // with no free BIO core); a device tripped before stays locked
+            #[cfg(target_os = "xous")]
+            match biowire::start() {
+                Ok(()) => {
+                    app.wire_on_bio = true;
+                    log::info!("tripwire: a BIO core watches PC11 -> PC10");
+                }
+                Err(e) => {
+                    log::warn!("tripwire: no BIO core for the wire ({e}): the CPU tests it");
+                    app.wire_note = e;
+                }
+            }
+            if !app.tw.tripped {
                 app.tripwire_check();
             }
             app.refresh_idle(KeyPath::new(0, 0));

@@ -8,7 +8,10 @@ checks the signature on chain and APPROVEs.
 **Status (2026-12-15):** the wallet runs end to end on the Dabao with the real ST7789 and two buttons (`SCREEN=panel`):
 create or restore a wallet on the device, PIN, accounts, sends and batches, gas sponsorship, multisig, personal_sign /
 EIP-712 / Sign-In with Ethereum, and ERC-7730 clear signing, with the demo dApp and the Chrome extension. A signature
-takes about 3.5 s (CPU, engine and three BIO cores together); `benchmarking/` shows the chip's hashing at 14.3 us per permutation. The unchecked boxes in M1 to M3
+takes about 3.5 s (CPU, engine and three BIO cores together; account keys are built ahead, on the boot screen or when
+the app switches account); `benchmarking/` shows the chip's hashing at 14.3 us per permutation. The fourth BIO core
+runs the **tripwire** (always on): a random signal through a wire from PC11 to PC10, checked bit by bit; one wrong
+bit locks the device. The unchecked boxes in M1 to M3
 below are historical: the work they describe was done differently (stateless signing, the device decoding frame
 transactions in `firmware/dabao-app-quazar/src/frametx.rs`).
 
@@ -19,7 +22,7 @@ transactions in `firmware/dabao-app-quazar/src/frametx.rs`).
 | Works | Live demo on the board: seed → deploy account → clear-signed transfer → dApp tx → multisig |
 | New | Post-quantum signer on open silicon; first public use of the Baochip SHA3 (Keccak-f[1600]) engine |
 | Open | Everything in this repo, reproducible devnet, test vectors |
-| Uses the silicon | Keccak engine, TRNG, one-way counters (PIN tries), key storage, glitch sensors, BIO cores, Xous/MMU |
+| Uses the silicon | Keccak engine, TRNG, one-way counters (PIN tries), key storage, glitch sensors, BIO cores (three hash for the signer; one runs the tripwire as custom I/O), Xous/MMU |
 
 ## Architecture
 
@@ -166,9 +169,11 @@ Approval rules (same for virtual and physical buttons):
       492 us/permutation, ~7x slower than the CPU, so not a hashing speed-up on its own
 - [x] Everything at once (`benchmarking/`): the CPU assembly kernel, the engine and four hand-written assembly
       BIO workers on whole hash chains: **14.3 us per permutation** on the board, results checked against the
-      reference (about 1.1 s of hashing per signature; ~3 s per signature wired into the signer, which is not in main)
+      reference (about 1.1 s of hashing per signature); wired into the signer (`pool.rs`, with three BIO cores, the
+      fourth running the tripwire): about 3.5 s per signature
 - [x] Independent verify-after-sign: every signature is verified again with the software
-      Keccak on the CPU, against a key derived on the CPU (`Policy::cpu_check`)
+      Keccak on the CPU (`Policy::cpu_check`); a key built on the hardware units is kept only if its public key
+      equals the stored one (`Signer::prepare_checked`), else it is built again on the CPU
 - [x] Chip security state (developer / paranoid / PQ boot / alarms) on the device and in the
       companion; seed wrapped under the chip's master key; `make audit`, `make harden`
 - [x] 8-digit binary signing PIN (two buttons) on every signature, locks after 5 wrong, reset
@@ -180,7 +185,8 @@ Approval rules (same for virtual and physical buttons):
       buttons works; the BIO display engine variant leaves this panel blank
 - [x] BIO custom I/O: display engine (palette/RLE -> SPI) and button engine (debounce, hold
       time), checked on the board by capture/drive test cores (`make bio-test`)
-- [ ] Better BIO uses: (b) buttons / OLED I/O,
+- [x] BIO custom I/O in the shipped build: the tripwire (`biowire.rs`, M8)
+- [ ] Better BIO uses: (b) buttons / OLED I/O on the real panel (the BIO display engine leaves the ST7789 blank),
       (c) glitch/timing monitor
 
 ### M5 Companion app
@@ -221,9 +227,9 @@ fake. Runs on BIO cores (custom I/O); needs the panel build (`SCREEN=panel`).
       tries. Parts: copper foil tape (~$3-8 / ₹150-500 a roll; 4 pads of ~1.5 x 1.5 cm) or bare
       touch-pad PCBs (not TTP223 modules, which have their own touch chip), wires, 4 free
       BIO-capable pins (PB0-15 / PC0-15). Check `captouch.rs` for any series resistor first.
-- [ ] **Tamper switch / mesh** (once there's a case): a BIO core watches a microswitch or a
-      wire loop around the enclosure; opening locks signing and counts a tamper event. Parts:
-      microswitch or conductive mesh/foil, an enclosure (3D-printed).
+- [x] **Tamper wire** (`biowire.rs`): a BIO core sends a random signal from PC11 to PC10 through a
+      wire loop and checks every bit; one wrong bit locks the device (always on, the wire going back
+      changes nothing). Still open: routing it through an enclosure (3D-printed) or a mesh/foil.
 - [ ] **Second entropy source** (optional): avalanche noise sampled by `bio-lib` `av_trng`,
       mixed into seed generation with the chip TRNG. Parts: transistor noise circuit + ~10-12 V
       boost module.
@@ -239,11 +245,14 @@ Limit: none of these protect against someone who can reflash the board (develope
 ## Open questions / risks
 
 - Keccak engine on silicon: 81 µs per permutation (the RTL estimate was ~70 µs), slower than the CPU alone (70 µs);
-  the win is running it next to the CPU (~42 µs effective) and, with the BIO cores, `benchmarking/` (14.3 µs).
+  the win is running it next to the CPU and three BIO cores (the pool, about 3.5 s a signature); `benchmarking/`
+  reaches 14.3 µs a permutation on hash chains alone.
 - 300k cap is a proposal; mainnet defaults may differ per client. Alt mempool is the fallback.
-- C12 and its reference are unaudited research; C12 is not a NIST parameter set.
+- leanSPHINCS and this signer are unaudited research; leanSPHINCS is a proposal, not a NIST parameter set.
 - The default build (`SCREEN=virtual`) draws the device screen and buttons on the laptop, which is not a trust
   boundary (laptop malware could fake it). The real ST7789 and two buttons work (`SCREEN=panel`); the security
   story needs that build.
-- Device signature counting must survive power loss and never reuse a budget slot after restore
-  (restoring a seed on a new device resets its counter).
+- The app has to fit its RRAM region (`apps.img` at most 893,696 bytes; `build.sh` checks): the panel build is at
+  about 824 KB with `panic = "abort"`; new features have about 70 KB left.
+- The process heap is capped by Xous (512 KiB by default; the app raises it to 1 MiB): two cached keys, the screen
+  frames and the pool's batches peak at about 640 KiB.
