@@ -6,7 +6,8 @@ signature that a quantum computer can't break. The account is an **EIP-8141 smar
 that signature on chain. The chip's CPU, its SHA3 engine and three of its BIO cores share the signing work, and the
 fourth BIO core runs a **tripwire** that locks the device the moment its tamper wire is cut.
 
-**Demo video: <https://youtu.be/KDN00G__g6E>** · **[Walkthrough](walkthrough.md)** (setup and every step explained) ·
+**Demo video: <https://youtu.be/KDN00G__g6E>** · **[Setup](#setup)** (one command with Claude Code: `/setup`) ·
+**[Walkthrough](walkthrough.md)** (every step explained) ·
 **[Benchmarks](benchmarking/README.md)** (14.3 µs per Keccak permutation) · [Hardware security](HARDWARE_SECURITY.md) ·
 [Plan and milestones](PLAN.md)
 
@@ -21,7 +22,15 @@ fourth BIO core runs a **tripwire** that locks the device the moment its tamper 
 - [Benchmarks](#benchmarks)
 - [Why the wallet is slower than the benchmark firmware](#why-the-wallet-is-slower-than-the-benchmark-firmware)
 - [How the work progressed: SPHINCS- C12 to leanSPHINCS](#how-the-work-progressed-sphincs--c12-to-leansphincs)
-- [Quick start](#quick-start)
+- [Setup](#setup)
+  - [With Claude Code (the setup skill)](#with-claude-code-the-setup-skill)
+  - [By hand](#by-hand)
+  - [Board or emulator](#board-or-emulator)
+  - [Virtual display or the real one](#virtual-display-or-the-real-one)
+  - [Clock](#clock)
+  - [Clear signing](#clear-signing)
+  - [Extension and demo dApp](#extension-and-demo-dapp)
+  - [Tests](#tests)
 - [Commands](#commands)
 - [Layout](#layout)
 - [quazar-lean-sphincs](#quazar-lean-sphincs)
@@ -197,16 +206,22 @@ Measured on the board, about 2.0-2.2 s of the 2.8 s is in the hashing batches.
    signed once instead of twice, moved the hashing onto every unit of the chip at once, and reshaped the signer for
    batches: from about 6 s to 2.8 s.
 
-## Quick start
+## Setup
 
 Everything runs through `make` (`make help` lists every command). The [walkthrough](walkthrough.md) explains every
 step, on the emulator or the board, and which cryptography runs on which part of the Baochip.
 
-**With Claude Code:** open this folder in Claude Code and ask Claude to **run `/setup`**. It checks the tools, starts
-the devnet (or reuses a running one) and deploys the contracts, builds and flashes the firmware to the Dabao (hold PROG
-while plugging it in when it asks), then starts the bridge, the device window and the wallet website. When it's done,
-open http://localhost:5173 and set the wallet up on the device (a new wallet or a restore, then the signing PIN).
-`/setup emu` does the same on the emulator; `/setup fresh` starts a new chain. (The skill is in `.claude/skills/setup/`.)
+### With Claude Code (the setup skill)
+
+Open this folder in Claude Code and ask Claude to **run `/setup`**. It checks the tools, starts the devnet (or reuses
+a running one) and deploys the contracts, asks you to confirm the tripwire jumper is in, builds and flashes the
+firmware to the Dabao (hold PROG while plugging it in when it asks), then starts the bridge, the device window and the
+wallet website. It picks the real display when the panel is wired (or you ask for the board's own screen) and the
+virtual display otherwise. When it's done, open http://localhost:5173 and set the wallet up on the device (a new
+wallet or a restore, then the signing PIN). `/setup emu` does the same on the emulator; `/setup fresh` starts a new
+chain. (The skill is in [`.claude/skills/setup/`](.claude/skills/setup/SKILL.md).)
+
+### By hand
 
 ```bash
 git clone --recursive https://github.com/SoarinSkySagar/quazar-wallet && cd quazar-wallet
@@ -217,41 +232,59 @@ make web          # bridge + device window + wallet website (http://localhost:51
                   # restore) the wallet on the device, then set its signing PIN
 ```
 
-**Fit the tripwire before flashing:** a jumper wire from header pin 4 (PC11) to pin 5 (PC10). It's always on: a
-device with a wallet whose wire is cut or missing locks itself ([The tripwire](#the-tripwire)).
-
-**Board or emulator.** No board? `make web-emu` runs the same firmware in the Xous emulator with the device window and
-the website (`make emu` without the website).
-
-**Virtual display or the real one.** `SCREEN=virtual` (the default) draws the device screen and its Approve / Reject
-buttons in a window on the laptop (development only: the laptop could fake it). `SCREEN=panel` builds for the 1.69"
-240×280 ST7789 and two buttons wired to the board ([wiring](firmware/dabao-app-quazar/README.md), section
-"Wiring"), drawn through the chip's SPI2, with the bridge running without a window: `make flash SCREEN=panel`, then
-`make web SCREEN=panel`. It applies to `firmware*`, `flash`, `boot`, `emu`, `web*` and `bridge`.
-
-**Flashing.** A flash turns the bootloader's boot wait off, so a normal plug-in starts the wallet; to flash again,
-hold PROG while plugging the board in (or `make flash BOOTWAIT=on` once, then a plain replug is enough).
-
-**Clock.** The board runs at the chip's default 700 MHz (CPU 350 MHz). `OVERCLOCK=1` builds for 800 MHz (CPU 400 MHz,
-core voltage 0.893 V), the vendor's overclock point: signing about 2.4 s instead of 2.8 s. It's a special case, out of
-the chip's normal range; a restart from 800 MHz once left the board off USB until it was unplugged. Every time in
-these docs is at 700 MHz unless it says otherwise.
-
-**Clear signing.** `make devnet` (through `make deploy`) compiles the ERC-7730 descriptors in `clear/` against the
-deployed contracts and signs them with a release key it makes on first run (`tools/.release-seed`, kept local; its
-public half goes into the firmware), so run it before building the firmware or the extension. To clear-sign your own
-contract, add its descriptor to `clear/` and run `make deploy`.
-
-**Extension and demo dApp.** `make extension`, then load `companion/apps/extension/dist` unpacked in Chrome; `make
-dapp` serves the demo dApp on http://localhost:5175 (Sign-In with Ethereum, contract calls in words, batches).
-
 `make install` installs what needs no root (Rust via rustup, Foundry, Node via nvm) and prints the commands for the
 rest (Docker, Kurtosis, the Dabao USB udev rule); `make doctor` checks. Ctrl+C stops everything a command started.
 
-Tests: `make test` (unit tests, no devnet), `make test-emu` (the whole wallet on a fresh emulator: send, reject,
-batches, clear signing, messages + ERC-1271, sponsorship, key switch, multisig, the tripwire; the script answers the
-device screens and refuses to run against a real board), `make e2e` (contracts with software keys), `make screens`
-(every device screen as a PNG, no device needed).
+**Fit the tripwire before flashing:** a jumper wire from header pin 4 (PC11) to pin 5 (PC10). It's always on: a
+device with a wallet whose wire is cut or missing locks itself ([The tripwire](#the-tripwire)).
+
+### Board or emulator
+
+- **The Dabao board:** `make flash`, then `make web` (above). A flash turns the bootloader's boot wait off, so a
+  normal plug-in starts the wallet; to flash again, hold PROG while plugging the board in (or `make flash
+  BOOTWAIT=on` once, then a plain replug is enough).
+- **The emulator (no hardware):** `make web-emu` runs the same firmware in the Xous emulator, with the device window
+  and the website (`make emu` without the website). The seed lives in a plain file and there's no hashing hardware,
+  so it's for development and trying the wallet.
+
+### Virtual display or the real one
+
+- **Virtual display** (`SCREEN=virtual`, the default): the device screen and its Approve / Reject buttons are drawn in
+  a window on the laptop. The firmware still renders every frame on the chip, but the laptop could fake the screen or
+  a press, so this is for development only.
+- **The real display** (`SCREEN=panel`): a 1.69" 240×280 ST7789 SPI panel and two push buttons wired to the board
+  ([wiring](firmware/dabao-app-quazar/README.md), section "Wiring"). The chip draws the screen through its SPI2 and
+  reads the buttons itself; the bridge runs without a window: `make flash SCREEN=panel`, then `make web SCREEN=panel`.
+
+`SCREEN` applies to `firmware*`, `flash`, `boot`, `emu`, `web*` and `bridge`.
+
+### Clock
+
+The board runs at the chip's default 700 MHz (CPU 350 MHz). `OVERCLOCK=1` builds for 800 MHz (CPU 400 MHz, core
+voltage 0.893 V), the vendor's overclock point: signing about 2.4 s instead of 2.8 s. It's a special case, out of the
+chip's normal range; a restart from 800 MHz once left the board off USB until it was unplugged. Every time in these
+docs is at 700 MHz unless it says otherwise.
+
+### Clear signing
+
+`make devnet` (through `make deploy`) compiles the ERC-7730 descriptors in `clear/` against the deployed contracts and
+signs them with a release key it makes on first run (`tools/.release-seed`, kept local; its public half goes into the
+firmware), so run it before building the firmware or the extension. To clear-sign your own contract, add its
+descriptor to `clear/` and run `make deploy`.
+
+### Extension and demo dApp
+
+`make extension` (after `make devnet`: it bundles the clear-signing release), then load
+`companion/apps/extension/dist` unpacked in Chrome; `make dapp` serves the demo dApp on http://localhost:5175
+(Sign-In with Ethereum, contract calls in words, batches). After a later `make devnet` (a new chain, new addresses),
+run `make extension` again and reload it in Chrome.
+
+### Tests
+
+`make test` (unit tests, no devnet), `make test-emu` (the whole wallet on a fresh emulator: send, reject, batches,
+clear signing, messages + ERC-1271, sponsorship, key switch, multisig, the tripwire; the script answers the device
+screens and refuses to run against a real board), `make e2e` (contracts with software keys), `make screens` (every
+device screen as a PNG, no device needed).
 
 ## Commands
 
