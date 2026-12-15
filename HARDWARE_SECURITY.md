@@ -147,7 +147,8 @@ and kept in memory. The work runs on several parts of the chip:
 | **three BIO cores** (PicoRV32, 700 MHz) | hand-written assembly Keccak on separate small cores, each running whole hash chains | about 107 µs each |
 | **the pool** (`pool.rs`) | batches of independent hashes (WOTS chains, tree levels, search trials) handed to whichever of the above is free | about 2.8 s per signature |
 
-What the signer in this repository does, measured on the board: a signature takes about **2.8 s** with the CPU, the
+What the signer in this repository does, measured on the board at the chip's default clock (700 MHz, CPU 350 MHz): a
+signature takes about **2.8 s** with the CPU, the
 engine and three BIO cores hashing together, and building an account's top tree (565,000 permutations) takes about
 **15 s** on the same units. The tree is kept in memory and built ahead: the current account's while the device boots,
 another account's on a KEY screen when the app switches to it, so a first signature waits for none. A tree built on
@@ -155,6 +156,12 @@ the hardware units is kept only if its root matches the account's stored public 
 very first key, about **40 s**) it is built on the CPU alone. The device starts signing as soon as a request arrives,
 behind the approval and PIN screens, and releases the signature only after Approve and the right PIN (a reject, a
 timeout or a wrong PIN cancels the work), so the time you spend reading and pressing counts toward those 2.8 s.
+
+**Overclocked (a special case).** Built with `OVERCLOCK=1`, the board runs at 800 MHz (CPU 400 MHz), the vendor's
+overclock point, with the core voltage raised from 0.81 V to 0.893 V: about **2.4 s** a signature (2.32-2.44 s
+measured, no glitch alarms, results checked as always). It is outside the chip's normal range: more heat, less
+margin against the faults the checks above exist for, and a restart from 800 MHz once left the board off USB until
+it was unplugged. The default build stays at 700 MHz.
 
 The firmware in `benchmarking/` shows how far the same chip goes with everything working at once: the CPU running
 a hand-scheduled assembly kernel (58 µs a permutation, 46 µs for the rounds alone), the combohash engine, and **all

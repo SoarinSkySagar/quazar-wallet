@@ -28,18 +28,32 @@ FUNDED    := $(DEVNET)/funded.json
 # EIP-8141 VERIFY budget for the devnet's public mempool: a leanSPHINCS VERIFY frame is ~150k gas
 VERIFY_GAS ?= 300000
 
-# Where the device screen and its two buttons live. Switch the default to `panel` once the
-# ST7789 and the buttons are wired to the board (src/panel.rs; untested on hardware so far).
+# Where the device screen and its two buttons live: SCREEN=virtual (a window on the laptop, the default) or
+# SCREEN=panel (the ST7789 and the two buttons on the board).
 # Flashing turns boot1's "boot wait" off so a normal plug-in starts Quazar. BOOTWAIT=keep
 # leaves it as it is (handy for development: a board with boot wait on stops in its
 # bootloader on every plug-in, ready for the next flash), e.g. `make flash BOOTWAIT=keep`.
 BOOTWAIT ?= off
 ifeq ($(BOOTWAIT),keep)
   FLASH_FLAGS := --keep-bootwait
+else ifeq ($(BOOTWAIT),on)
+  FLASH_FLAGS := --bootwait-on
 else ifeq ($(BOOTWAIT),off)
   FLASH_FLAGS :=
 else
-  $(error BOOTWAIT must be `off` (default) or `keep`, not `$(BOOTWAIT)`)
+  $(error BOOTWAIT must be `off` (default), `on` or `keep`, not `$(BOOTWAIT)`)
+endif
+
+# OVERCLOCK=1: the board images run the chip at 800 MHz (CPU 400 MHz) instead of 700 / 350, the vendor's overclock
+# point (core voltage 0.893 V instead of 0.81 V): signing about 2.45 s instead of 2.8 s. Out of the chip's normal
+# range: a special case, not the default. `make flash SCREEN=panel OVERCLOCK=1`.
+OVERCLOCK ?= 0
+ifeq ($(OVERCLOCK),1)
+  OC_FLAG := --overclock
+else ifeq ($(OVERCLOCK),0)
+  OC_FLAG :=
+else
+  $(error OVERCLOCK must be 0 (default) or 1, not `$(OVERCLOCK)`)
 endif
 
 SCREEN ?= virtual
@@ -125,13 +139,13 @@ deploy: contracts ## deploy missing contracts to the running devnet, update the 
 
 .PHONY: firmware firmware-emu firmware-device flash flash-only boot emu sim emu-only emu-reset screens
 firmware: ## build for the emulator and the board
-	$(FW)/build.sh all $(VDISPLAY_FLAG)
+	$(FW)/build.sh all $(VDISPLAY_FLAG) $(OC_FLAG)
 
 firmware-emu: ## build the emulator binary
 	$(FW)/build.sh emu $(VDISPLAY_FLAG)
 
 firmware-device: ## build the board images (loader.uf2, xous.uf2, apps.uf2)
-	$(FW)/build.sh device $(VDISPLAY_FLAG)
+	$(FW)/build.sh device $(VDISPLAY_FLAG) $(OC_FLAG)
 
 flash: flash-only ## build, flash and start the Dabao, then open its screen (hold PROG while plugging in)
 	@$(ROOT)/tools/stack.sh $(STACK_FLAGS)

@@ -8,7 +8,7 @@ checks the signature on chain and APPROVEs.
 **Status (2026-12-15):** the wallet runs end to end on the Dabao with the real ST7789 and two buttons (`SCREEN=panel`):
 create or restore a wallet on the device, PIN, accounts, sends and batches, gas sponsorship, multisig, personal_sign /
 EIP-712 / Sign-In with Ethereum, and ERC-7730 clear signing, with the demo dApp and the Chrome extension. A signature
-takes about 2.8 s (CPU, engine and three BIO cores together; account keys are built ahead, on the boot screen or when
+takes about 2.8 s at the default 700 MHz (about 2.4 s overclocked to 800 MHz with `OVERCLOCK=1`, a special case) (CPU, engine and three BIO cores together; account keys are built ahead, on the boot screen or when
 the app switches account); `benchmarking/` shows the chip's hashing at 14.3 us per permutation. The fourth BIO core
 runs the **tripwire** (always on): a random signal through a wire from PC11 to PC10, checked bit by bit; one wrong
 bit locks the device. The unchecked boxes in M1 to M3
@@ -254,5 +254,7 @@ Limit: none of these protect against someone who can reflash the board (develope
   story needs that build.
 - The app has to fit its RRAM region (`apps.img` at most 893,696 bytes; `build.sh` checks): the panel build is at
   about 824 KB with `panic = "abort"`; new features have about 70 KB left.
+- Overclocking (`OVERCLOCK=1`: 800 MHz, CPU 400 MHz, 0.893 V) signs in about 2.4 s instead of 2.8 s but runs the chip
+  outside its normal range; a soft restart from 800 MHz once hung the board until it was unplugged. Not the default.
 - The process heap is capped by Xous (512 KiB by default; the app raises it to 1 MiB): two cached keys, the screen
   frames and the pool's batches peak at about 640 KiB.

@@ -578,17 +578,24 @@ impl<P: Permutation> Ctx<P> {
             }
             let h = z as u32 + 1; // height of the nodes being made
             let half = cur[0].len() / 2;
-            let mut st: Vec<[u64; 25]> = Vec::with_capacity(cs.len() * half);
-            for (g, &(c, _)) in cs.iter().enumerate() {
-                for j in 0..half {
-                    let a = adrs(0, tree, FORS_TREE, leaf, h, (c << (FORS_HEIGHT as u32 - h)) + j as u32);
-                    st.push(th_state(p, &a, &[&cur[g][2 * j], &cur[g][2 * j + 1]]));
+            // the nodes of every tree, LEAF_BATCH states at a time: one batch for a whole level would be up to
+            // 2,048 states (400 KB), more than the device's heap can spare
+            let mut next: Vec<Vec<Node>> = cs.iter().map(|_| Vec::with_capacity(half)).collect();
+            let total = cs.len() * half;
+            let mut st = vec![[0u64; 25]; LEAF_BATCH.min(total)];
+            for b0 in (0..total).step_by(LEAF_BATCH) {
+                let n = LEAF_BATCH.min(total - b0);
+                for (k, s) in st[..n].iter_mut().enumerate() {
+                    let (g, j) = ((b0 + k) / half, (b0 + k) % half);
+                    let a = adrs(0, tree, FORS_TREE, leaf, h, (cs[g].0 << (FORS_HEIGHT as u32 - h)) + j as u32);
+                    *s = th_state(p, &a, &[&cur[g][2 * j], &cur[g][2 * j + 1]]);
+                }
+                self.perm.permute_many_lanes(&mut st[..n], 3);
+                for k in 0..n {
+                    next[(b0 + k) / half].push(first_n(&st[k]));
                 }
             }
-            self.perm.permute_many_lanes(&mut st, 3);
-            for (g, next) in cur.iter_mut().enumerate() {
-                *next = st[g * half..(g + 1) * half].iter().map(first_n).collect();
-            }
+            cur = next;
         }
         Some(cs.iter().enumerate().map(|(g, _)| (cur[g][0], secrets[g], paths[g])).collect())
     }

@@ -195,7 +195,9 @@ addresses to `companion/packages/core/src/devnet.json`). Chain ID 3151908, endpo
   492 us per permutation. Engine layout: no OPT3 swap, lane high half first. The signer batches its work
   (`Permutation::permute_many_lanes` / `chains`) through the pool (`pool.rs`): the CPU assembly kernel
   (`crates/keccak-fast`), the engine and **three** BIO cores (`biopool.rs`, FIFO0..2, claimed per signature), about
-  about 2.8 s per signature on the board in the panel build (2.6-3.4 s measured; ≈2.0-2.2 s of it in batches; the panel renders a frame
+  about 2.8 s per signature on the board in the panel build at 700 MHz (2.7-2.8 s measured, up to 3.7 s when the PIN
+  screens are being pressed while it still signs; overclocked to 800 MHz with
+  `OVERCLOCK=1` / `build.sh --overclock`, a special case: 2.32-2.44 s, see below; ≈2.0-2.2 s of it in batches; the panel renders a frame
   only when the screen changes and progress moves in 5% steps; the 16 FORS trees are built in groups of 4, their
   secrets squeezed side by side, so only ~250 permutations per signature run one at a time; 14.3 us/permutation is the pure-chain rate of
   `benchmarking/`, the signature's small batches and serial parts can't reach it). Key builds (the top tree, 565,000
@@ -211,6 +213,10 @@ addresses to `companion/packages/core/src/devnet.json`). Chain ID 3151908, endpo
   app). STATS 0x45 (pool counters, `pool::STATS`) and REBOOT 0x44 (dev: reset, so `tools/flash.sh` reflashes a
   boot-wait board without a replug) are answered on the USB thread; `tools/sign_loop.py` signs or approves in a loop
   and prints them.
+- Clock: 700 MHz fclk / CPU 350 MHz by default (the loader's `DEFAULT_FCLK_FREQUENCY` in xous-core). `OVERCLOCK=1`
+  (`build.sh --overclock`) builds for 800 / 400 MHz (core 0.893 V) by changing that constant only during the build
+  (never commit it in the submodule): signing ~2.4 s, no glitch alarms; a REBOOT from 800 MHz once left the board off
+  USB until a power cycle. Quote 700 MHz times everywhere and the overclocked ones as the special case.
 - App size: `apps.img` must fit APP_RRAM_LEN (0xDA000 + 768 = 893,696 B); a bigger image flashes fine and then never
   starts (USB up, no answer). `build.sh` checks it. SHA-512 crates are built for size, the BIO self-test is behind
   the `bio-selftest` feature and the release profile has `panic = "abort"` (no unwind tables: ~80 KB) to stay under it.

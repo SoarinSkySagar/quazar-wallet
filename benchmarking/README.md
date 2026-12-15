@@ -13,7 +13,7 @@ hashing hardware work at the same time on the same job and reports how fast they
 The job is the one a leanSPHINCS signature is made of: hash chains of the shape `P | ADRS | x` (one Keccak block per
 step, the first 18 bytes of the result being the next `x`). A signature is about 77,000 permutations, so this rate
 is about 1.1 s of hashing per signature; the wallet in this repository uses the same method (the CPU, the engine and
-three BIO cores) at about 2.8 s per signature: small batches and serial steps keep it from the pure-chain rate. The results of a run are checked against the reference implementation before the timed
+three BIO cores) at about 2.8 s per signature (at the default 700 MHz; about 2.4 s overclocked to 800 MHz): small batches and serial steps keep it from the pure-chain rate. The results of a run are checked against the reference implementation before the timed
 run, so a unit that computed something wrong shows up as "DO NOT MATCH".
 
 ## How it gets there

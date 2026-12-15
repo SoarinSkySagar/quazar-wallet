@@ -183,7 +183,8 @@ rotating to the next key starts a fresh allowance.
   padding stay in software). On its own it is slightly slower than the CPU (81 µs against
   70 µs per permutation). The gain comes from running it *alongside* the CPU and the BIO cores: the signer hands
   out batches of independent hashes (whole WOTS chains, tree levels, search trials) to whichever unit is free
-  (`pool.rs`). A leanSPHINCS signature (~77,000 permutations) takes about **2.8 s** on the board. Building an
+  (`pool.rs`). A leanSPHINCS signature (~77,000 permutations) takes about **2.8 s** on the board at the chip's default 700 MHz
+  (about 2.4 s overclocked to 800 MHz, see [5.2](#52-flash-the-firmware)). Building an
   account's top tree (565,000 permutations) takes about 15 s, once per account per restart, and happens ahead: on
   the boot screen for the current account, on a KEY screen when the app switches to another, so no first signature
   waits for it. `benchmarking/` runs the CPU, the engine and four BIO cores on hash chains alone at 14.3 µs per
@@ -371,6 +372,12 @@ make flash
    The second starts Xous, and the board comes back as **Dabao HID** (`1d50:6197`).
 5. **The screen opens.** `make flash` then starts the bridge and device window, so the
    board's screen appears as soon as the firmware runs.
+
+**Overclocking (a special case).** `make flash OVERCLOCK=1` builds the images for 800 MHz (CPU 400 MHz) instead of
+the default 700 MHz (CPU 350 MHz): the vendor's overclock point, with the core voltage raised from 0.81 V to 0.893 V.
+Signing takes about 2.4 s instead of 2.8 s. It runs the chip outside its normal range, and a restart from 800 MHz
+once left the board off USB until it was unplugged and plugged back in. The build changes the clock constant in
+`xous-core` only while it compiles. Every time in this guide is at 700 MHz unless it says otherwise.
 
 `make flash-only` flashes without opening the screen. `make boot` starts a board that's
 sitting in the bootloader (the same as pressing PROG) and opens the screen.
@@ -1035,6 +1042,7 @@ Neither leaves developer mode ([10.2](#102-developer-mode-and-why-every-quazar-b
 | Addresses look wrong after `make devnet` | a fresh chain has new contract addresses; restart `make web` so it reloads `devnet.json` (if you saved Settings in the app, they override it: re-save them) |
 | *No decision on the device within 60 s* | the approval timed out; nothing was signed |
 | Device shows **LOCKED**, everything answers status 16 (*tripwire tripped*) | the PC11–PC10 wire was cut or missing ([6.9](#69-the-tripwire)): put it back, restart the device, then Settings → Recovery → **Forgot PIN** with your 24 words; without them, **Erase device** and set up again |
+| Overclocked board (`OVERCLOCK=1`) gone from USB after a restart | unplug it and plug it back in (with boot wait on it comes up in the bootloader); flash without `OVERCLOCK=1` to go back to 700 MHz |
 | After flashing, USB shows `1d50:6197` but nothing answers | the app image was larger than the app region (893,696 bytes): `build.sh` now refuses such a build; rebuild from a clean tree |
 | A **KEY** screen (*Preparing Account N*) after switching accounts | normal: the device builds that account's key once per start (about 15 s; a brand-new account about 40 s) |
 

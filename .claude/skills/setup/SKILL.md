@@ -84,6 +84,7 @@ Linux: `ss -ltn | grep -E ':(7610|7620|7630|5173) '`; macOS:
    "boot wait" off (so every normal plug-in starts Quazar; PROG still enters the bootloader)
    and starts the app. If the user says they're developing and want the board to stop in its
    bootloader on every plug-in, use `make flash-only BOOTWAIT=keep` instead.
+   Don't pass `OVERCLOCK=1` (800 MHz, out of the chip's normal range) unless the user asks for overclocking by name.
    When it finishes, check the board shows as `1d50:6197` (`lsusb`, or `ioreg` on macOS;
    `flash.sh` itself reports "Quazar is running" where `lsusb` exists). If the board stays in the bootloader
    (`1d50:6196`), run `make boot` once, or ask the user to press PROG. The board then shows QUAZAR and *Booting…*

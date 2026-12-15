@@ -123,7 +123,8 @@ polls and prints a progress line, and warns if the count stops moving.
 
 ## Measured on a Dabao
 
-leanSPHINCS (n = 18, about 77,000 Keccak permutations per signature): **about 2.8 s per signature** with the CPU, the
+At the chip's default clock (700 MHz, CPU 350 MHz), leanSPHINCS (n = 18, about 77,000 Keccak permutations per
+signature): **about 2.8 s per signature** with the CPU, the
 engine and three BIO cores hashing together (`src/pool.rs`), and about **15 s to build an account's top tree** (565,000
 permutations) on the same units, kept only if its root matches the account's stored public key (otherwise, and for an
 account's very first key, about 40 s on the CPU). The tree is built ahead, once per account per restart: the current
@@ -132,6 +133,12 @@ assembly kernel 58 µs (the `keccak` crate 70 µs), combohash engine 81 µs, a B
 worker about 107 µs (three of them in the pool). The
 fastest the chip has been made to go is in [`benchmarking/`](../../benchmarking): the CPU assembly kernel, the
 engine and four BIO cores on whole hash chains reach 14.3 µs per permutation.
+
+**Overclocked, a special case** (`./build.sh device --overclock`, `make flash OVERCLOCK=1`): 800 MHz, CPU 400 MHz, core
+voltage 0.893 V (the vendor's overclock point; `build.sh` sets `DEFAULT_FCLK_FREQUENCY` in xous-core for that build
+only). CPU 52 µs, engine 73 µs a permutation; a signature 2.32-2.44 s (mean 2.4 s), no glitch alarms, every result
+checked as usual; the device clock still agrees with the host's. A soft restart from 800 MHz once left the board off
+USB until a power cycle (the next try came back). Not the default.
 
 The earlier scheme (SPHINCS- C12, 2026-11-12), for comparison of the units:
 

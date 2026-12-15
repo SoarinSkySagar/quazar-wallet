@@ -3,7 +3,7 @@
 A post-quantum Ethereum hardware wallet on the Baochip-1x (Dabao board). The device
 signs EIP-8141 frame-transaction sig hashes with a hash-based signature (leanSPHINCS),
 and the account contract's VERIFY frame checks it on chain and APPROVEs. The chip's CPU, its hash engine and three
-of its BIO cores share the signing work (about 2.8 s a signature); the fourth BIO core watches a tamper wire (the
+of its BIO cores share the signing work (about 2.8 s a signature at the chip's default 700 MHz; about 2.4 s overclocked to 800 MHz, a special case); the fourth BIO core watches a tamper wire (the
 tripwire) and locks the device if it is cut.
 
 See [PLAN.md](PLAN.md) for the architecture, decisions and milestones, and
@@ -35,6 +35,11 @@ make flash        # build + flash the Dabao (hold PROG while plugging it in); it
 make web          # bridge + device window + wallet website (http://localhost:5173): create (or
                   # restore) the wallet on the device, then set its signing PIN
 ```
+
+**Clock:** the board runs at the chip's default 700 MHz (CPU 350 MHz). `OVERCLOCK=1` (e.g. `make flash SCREEN=panel
+OVERCLOCK=1`) builds images for 800 MHz (CPU 400 MHz, core voltage 0.893 V), the vendor's overclock point: signing
+about 2.4 s instead of 2.8 s. It's a special case, out of the chip's normal range; a restart from 800 MHz once left the
+board off USB until it was unplugged. Every time in these docs is at 700 MHz unless it says otherwise.
 
 **Fit the tripwire before flashing:** a jumper wire from header pin 4 (PC11) to pin 5 (PC10) of the Dabao. The
 tripwire is always on (no setting): a BIO core sends a random signal through the wire and checks every bit, and a
@@ -120,7 +125,7 @@ assert!(verify(&mut ctx, &pk, &message_of(&sig_hash), &sig[..]));
   tests use the crate's vectors, including the known answer, and flip every value of a signature).
 - **Hardware hook:** all hashing goes through `Permutation::permute(&mut [u64; 25])`, the one
   operation the Baochip-1x combohash SHA3 mode provides; independent hashes go in pairs
-  through `permute_many_lanes` / `chains`, so the CPU, the engine and three BIO cores work together (about 2.8 s
+  through `permute_many_lanes` / `chains`, so the CPU, the engine and three BIO cores work together (about 2.8 s at 700 MHz, 2.4 s overclocked
   per signature on the board; the account's top tree, about 15 s, is built while the device boots or when the app
   switches account; the fourth BIO core watches the tripwire). `benchmarking/` holds the firmware that reached
   14.3 us per permutation with the CPU, the engine and four BIO cores hashing at once.
