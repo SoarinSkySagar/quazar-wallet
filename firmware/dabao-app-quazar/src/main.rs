@@ -10,13 +10,14 @@
 //! counters, frame-tx decoding and on-device approval are later milestones (PLAN.md M2-M4).
 
 #[cfg(target_os = "xous")]
-mod biokeccak;
+mod biopool;
 #[cfg(target_os = "xous")]
 mod bioio;
 #[cfg_attr(not(target_os = "xous"), allow(dead_code))]
 mod bioproto;
 #[cfg(target_os = "xous")]
 mod hwkeccak;
+mod pool;
 mod calls;
 mod clear;
 mod flows;
@@ -61,21 +62,35 @@ type Store = storage::Keystore;
 #[cfg(not(target_os = "xous"))]
 type Store = storage::HostFile;
 
-/// Keccak-f[1600] backend switchable at runtime: software (CPU) or the combohash engine.
+/// Keccak-f[1600] backend, switchable at runtime: the CPU, the combohash engine, the BIO cores, or all of them as a
+/// pool (`pool.rs`): batches of independent work (`permute_many_lanes`, `chains`) go to whichever unit is free.
 pub struct Keccak {
     #[cfg(target_os = "xous")]
     hw: Option<hwkeccak::HwKeccak>,
+    /// the BIO cores, claimed for one signature at a time (`release`)
     #[cfg(target_os = "xous")]
-    bio: Option<biokeccak::BioKeccak>,
+    bio: Option<biopool::BioPool>,
+    /// the BIO cores couldn't be claimed or stopped answering: not tried again until `release`
+    bio_off: bool,
+    /// the CPU's kernel (the assembly one if it passed its check at start-up)
+    cpu: pool::CpuKernel,
+    /// the engine takes work
     pub use_hw: bool,
-    /// Use the BIO core instead of the combohash engine (when `use_hw`).
+    /// the BIO cores take work (batches only)
     pub use_bio: bool,
-    /// With `use_hw`: overlap the engine and the CPU on paired hashes.
+    /// the CPU takes work too when the engine or the BIO cores are on
     pub parallel: bool,
 }
 
+/// The FIFOs (one BIO core each) the pool may use: three (FIFO3 and its core stay free), or two when the panel's
+/// BIO display and buttons hold FIFO2 and FIFO3.
+#[cfg(target_os = "xous")]
+const BIO_FIFOS: &[usize] = if cfg!(all(feature = "panel", not(feature = "panel-udma"))) { &[0, 1] } else { &[0, 1, 2] };
+
 impl Keccak {
     fn new() -> Self {
+        let cpu = pool::cpu_kernel();
+        log::info!("CPU Keccak kernel: {cpu:?}");
         #[cfg(target_os = "xous")]
         {
             let hw = match hwkeccak::HwKeccak::new() {
@@ -85,17 +100,10 @@ impl Keccak {
                     None
                 }
             };
-            let bio = match biokeccak::BioKeccak::new() {
-                Ok(b) => Some(b),
-                Err(e) => {
-                    log::warn!("BIO keccak worker unavailable: {e}");
-                    None
-                }
-            };
-            Self { hw, bio, use_hw: false, use_bio: false, parallel: false }
+            Self { hw, bio: None, bio_off: false, cpu, use_hw: false, use_bio: false, parallel: false }
         }
         #[cfg(not(target_os = "xous"))]
-        Self { use_hw: false, use_bio: false, parallel: false }
+        Self { bio_off: false, cpu, use_hw: false, use_bio: false, parallel: false }
     }
     fn has_hw(&self) -> bool {
         #[cfg(target_os = "xous")]
@@ -104,10 +112,82 @@ impl Keccak {
         false
     }
     fn has_bio(&self) -> bool {
+        cfg!(target_os = "xous")
+    }
+
+    /// Set the units from the engine byte of a signing request: 0 the CPU, 1 the engine, 2 everything (CPU,
+    /// engine, BIO cores), 3 and 4 the BIO cores and the CPU.
+    fn select(&mut self, engine: u8) {
+        self.use_hw = engine == 1 || engine == 2;
+        self.use_bio = engine >= 2;
+        self.parallel = engine >= 2;
+    }
+
+    /// Back to the CPU alone, and the BIO cores handed back (scrubbed).
+    fn release(&mut self) {
+        self.use_hw = false;
+        self.use_bio = false;
+        self.parallel = false;
         #[cfg(target_os = "xous")]
-        return self.bio.is_some();
-        #[cfg(not(target_os = "xous"))]
-        false
+        {
+            self.bio = None;
+        }
+        self.bio_off = false;
+        pool::ENGINE_DEAD.store(false, Ordering::Relaxed);
+    }
+
+    fn cpu_takes_work(&self) -> bool {
+        !(self.use_hw || self.use_bio) || self.parallel
+    }
+
+    /// A batch through the pool.
+    fn batch(&mut self, mut work: pool::Work) {
+        #[cfg(target_os = "xous")]
+        if self.use_bio && self.bio.is_none() && !self.bio_off {
+            let t0 = Instant::now();
+            let r = biopool::BioPool::new(BIO_FIFOS);
+            pool::stat(5, t0.elapsed().as_micros() as u32);
+            pool::stat(12, 1);
+            match r {
+                Ok(b) => self.bio = Some(b),
+                Err(e) => {
+                    log::warn!("BIO cores unavailable for hashing: {e}");
+                    self.bio_off = true;
+                }
+            }
+        }
+        let cpu = self.cpu_takes_work().then_some(self.cpu);
+        let mut units = pool::Units {
+            cpu,
+            #[cfg(target_os = "xous")]
+            hw: if self.use_hw { self.hw.as_mut() } else { None },
+            #[cfg(target_os = "xous")]
+            bio: if self.use_bio { self.bio.as_mut() } else { None },
+            #[cfg(not(target_os = "xous"))]
+            _p: core::marker::PhantomData,
+        };
+        #[cfg(target_os = "xous")]
+        if units.cpu.is_none() && units.hw.is_none() && units.bio.is_none() {
+            units.cpu = Some(self.cpu);
+        }
+        let before = PERMS.load(Ordering::Relaxed);
+        let t0 = Instant::now();
+        pool::run(&mut units, &mut work, &CANCEL, &PERMS);
+        let us = t0.elapsed().as_micros() as u32;
+        pool::stat(0, 1);
+        pool::stat(1, us);
+        pool::STATS[9].fetch_max(us, Ordering::Relaxed);
+        let after = PERMS.load(Ordering::Relaxed);
+        if after / LOG_EVERY != before / LOG_EVERY {
+            log::info!("job {}: {after} keccak permutations", JOB.load(Ordering::Relaxed));
+        }
+        #[cfg(target_os = "xous")]
+        if self.bio.as_ref().is_some_and(|b| b.failed) {
+            pool::stat(6, 1);
+            log::warn!("BIO cores stopped answering: the rest of this job runs without them");
+            self.bio = None;
+            self.bio_off = true;
+        }
     }
 }
 
@@ -119,6 +199,7 @@ const YIELD_EVERY: u32 = 16;
 impl Permutation for Keccak {
     fn permute(&mut self, state: &mut [u64; 25]) {
         let n = PERMS.fetch_add(1, Ordering::Relaxed) + 1;
+        pool::stat(7, 1);
         if n % YIELD_EVERY == 0 {
             std::thread::yield_now();
         }
@@ -126,49 +207,43 @@ impl Permutation for Keccak {
             log::info!("job {}: {n} keccak permutations ({})", JOB.load(Ordering::Relaxed), if self.use_hw { "hw" } else { "sw" });
         }
         #[cfg(target_os = "xous")]
-        if self.use_hw {
-            if self.use_bio {
-                if let Some(bio) = self.bio.as_mut() {
-                    return bio.permute(state);
-                }
-            } else if let Some(hw) = self.hw.as_mut() {
+        if self.use_hw && !self.parallel {
+            if let Some(hw) = self.hw.as_mut() {
                 return hw.permute(state);
             }
         }
-        SoftKeccak.permute(state)
+        pool::cpu_permute(self.cpu, state)
     }
 
     /// CPU and combohash engine in parallel: the engine permutes `a` while the CPU permutes `b`.
     fn permute2(&mut self, a: &mut [u64; 25], b: &mut [u64; 25]) {
-        let n = PERMS.fetch_add(2, Ordering::Relaxed) + 2;
-        if n % YIELD_EVERY < 2 {
-            std::thread::yield_now();
-        }
-        if n % LOG_EVERY < 2 {
-            log::info!("job {}: {n} keccak permutations (pairs)", JOB.load(Ordering::Relaxed));
-        }
         #[cfg(target_os = "xous")]
-        if self.use_hw && self.parallel && self.use_bio {
-            if let Some(bio) = self.bio.as_mut() {
-                bio.start(a);
-                SoftKeccak.permute(b);
-                bio.finish(a);
-                return;
-            }
-        }
-        #[cfg(target_os = "xous")]
-        if self.use_hw && self.parallel && !self.use_bio {
+        if self.use_hw && self.parallel {
             if let Some(hw) = self.hw.as_mut() {
+                PERMS.fetch_add(2, Ordering::Relaxed);
                 hw.start(a);
-                SoftKeccak.permute(b);
+                pool::cpu_permute(self.cpu, b);
                 hw.finish(a);
                 return;
             }
         }
-        // sequential fallback (software, or hardware without overlap)
-        PERMS.fetch_sub(2, Ordering::Relaxed);
         self.permute(a);
         self.permute(b);
+    }
+
+    fn permute_many(&mut self, states: &mut [[u64; 25]]) {
+        self.permute_many_lanes(states, 25);
+    }
+
+    fn permute_many_lanes(&mut self, states: &mut [[u64; 25]], lanes: usize) {
+        if states.len() == 1 {
+            return self.permute(&mut states[0]);
+        }
+        self.batch(pool::Work::States(states, lanes));
+    }
+
+    fn chains(&mut self, jobs: &mut [quazar_c12::hash::HashChain]) {
+        self.batch(pool::Work::Chains(jobs));
     }
 
     fn cancelled(&self) -> bool {
@@ -307,11 +382,12 @@ impl App {
         protocol::response(Status::Ok, &out)
     }
 
-    /// Engine byte: 0 software, 1 combohash, 2 combohash + CPU, 3 BIO, 4 BIO + CPU.
+    /// Engine byte: 0 the CPU, 1 the combohash engine, 2 everything (CPU, engine, BIO cores), 3 and 4 the BIO
+    /// cores and the CPU.
     fn check_engine(&mut self, engine: u8) -> Result<(), Vec<u8>> {
-        let (use_hw, use_bio) = (engine >= 1, engine == 3 || engine == 4);
+        let (use_hw, use_bio) = (engine == 1, engine >= 3);
         let k = self.signer.perm_mut();
-        if (use_hw && !use_bio && !k.has_hw()) || (use_bio && !k.has_bio()) {
+        if (use_hw && !k.has_hw()) || (use_bio && !k.has_bio()) {
             return Err(protocol::error(Status::NoHardware, "requested Keccak hardware not available (emulator?)"));
         }
         Ok(())
@@ -399,10 +475,7 @@ impl App {
             // the signature is checked against never comes from the engine
             let t = Instant::now();
             let r = signer.prepare(path).and_then(|()| {
-                let k = signer.perm_mut();
-                k.use_hw = engine >= 1;
-                k.use_bio = engine == 3 || engine == 4;
-                k.parallel = engine == 2 || engine == 4;
+                signer.perm_mut().select(engine);
                 let r = match what {
                     SignWhat::Tx(h) => signer.sign_frame_tx(path, h, sig),
                     SignWhat::Personal { chain_id, account, message } => {
@@ -412,13 +485,12 @@ impl App {
                         signer.sign_typed_data(path, chain_id, account, &domain, &structh, sig)
                     }
                 };
-                let k = signer.perm_mut();
-                k.use_hw = false;
-                k.use_bio = false;
-                k.parallel = false;
+                signer.perm_mut().release();
                 r
             });
             let ms = t.elapsed().as_millis() as u32;
+            pool::stat(10, 1);
+            pool::STATS[11].store(t.elapsed().as_micros() as u32, Ordering::Relaxed);
             let (decision, pin) = person.join().expect("approval thread");
             (decision, pin, r, ms)
         });
@@ -1339,7 +1411,7 @@ impl App {
             "host file (emulator, not secret, not one-way)".into()
         };
         let text = format!(
-            "{VERSION}\nseed: {} (TRNG entropy, keystore slots {}..={})\nstate: {state}\nscheme: leanSPHINCS, stateless (no signature counters)\ncombohash engine: {}\nBIO keccak worker: {}\napproval: {}\nfault checks: each signature verified by the signing engine, then again on the CPU (software Keccak); not signed twice\n{}",
+            "{VERSION}\nseed: {} (TRNG entropy, keystore slots {}..={})\nstate: {state}\nscheme: leanSPHINCS, stateless (no signature counters)\ncombohash engine: {}\nBIO keccak: {}\napproval: {}\nfault checks: each signature verified by the signing engine, then again on the CPU (software Keccak); not signed twice\n{}",
             match self.origin {
                 storage::SeedOrigin::Created => "created on this boot",
                 storage::SeedOrigin::Loaded => "loaded from the keystore",
@@ -1349,7 +1421,7 @@ impl App {
             storage::SEED_SLOT,
             storage::WRAP_SLOT + 1,
             if self.signer.perm_mut().has_hw() { "available" } else { "not available" },
-            if self.signer.perm_mut().has_bio() { "running on a BIO core" } else { "not available" },
+            if self.signer.perm_mut().has_bio() { "up to four BIO cores in the signing pool (claimed per signature)" } else { "not available" },
             approval_text(),
             self.security.describe(),
         );
@@ -1358,14 +1430,14 @@ impl App {
 
     /// BIO_SELFTEST: the BIO display and button engines against the BIO test cores.
     fn bio_selftest() -> Vec<u8> {
-        #[cfg(all(target_os = "xous", not(feature = "panel")))]
+        #[cfg(all(target_os = "xous", feature = "bio-selftest", not(feature = "panel")))]
         {
             let (ok, report) = bioio::selftest();
             log::info!("BIO self-test:\n{report}");
             return protocol::response(if ok { Status::Ok } else { Status::SigningFailed }, report.as_bytes());
         }
         #[allow(unreachable_code)]
-        protocol::error(Status::NoHardware, "BIO self-test: on the board only, and not in a panel build (the panel owns the pins)")
+        protocol::error(Status::NoHardware, "BIO self-test: on the board only, built with --features bio-selftest, and not in a panel build (the panel owns the pins)")
     }
 
     /// Raw engine run for layout discovery.
@@ -1391,44 +1463,132 @@ impl App {
         protocol::error(Status::NoHardware, "no combohash engine (emulator?)")
     }
 
-    /// Time `count` permutations on one engine and check one hardware result against software.
+    /// Time `count` permutations and check the results against the software Keccak. Engine byte: 0 the CPU, 1 the
+    /// combohash engine (one at a time), 2 the pool (batches of 64 independent states on the CPU, the engine and
+    /// the BIO cores).
     fn keccak_bench(&mut self, payload: &[u8]) -> Vec<u8> {
         if payload.len() != 5 {
             return protocol::error(Status::BadRequest, "expected engine u8, count u32");
         }
-        let use_hw = payload[0] >= 1;
-        let use_bio = payload[0] == 2;
-        let count = u32::from_be_bytes(payload[1..5].try_into().unwrap());
+        let engine = payload[0];
+        let count = u32::from_be_bytes(payload[1..5].try_into().unwrap()).max(64);
         let k = self.signer.perm_mut();
-        if (use_hw && !use_bio && !k.has_hw()) || (use_bio && !k.has_bio()) {
+        if engine == 1 && !k.has_hw() {
             return protocol::error(Status::NoHardware, "requested Keccak hardware not available (emulator?)");
         }
-        k.use_bio = use_bio;
-        // correctness: a non-trivial state through the selected engine vs software
-        let mut a = [0u64; 25];
-        for (i, l) in a.iter_mut().enumerate() {
-            *l = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x0123_4567_89AB_CDEF;
+        if engine == 3 {
+            return Self::keccak_bench_shaped(k, count);
         }
-        let mut b = a;
-        k.use_hw = use_hw;
-        k.permute(&mut a);
-        SoftKeccak.permute(&mut b);
-        let matches = a == b;
-        let mut s = [0u64; 25];
+        k.select(engine);
+        // correctness: non-trivial states through the selected units vs software
+        let mut batch: Vec<[u64; 25]> = (0..64u64).map(|j| core::array::from_fn(|i| (i as u64 + j).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x0123_4567_89AB_CDEF)).collect();
+        let mut want = batch.clone();
+        for w in want.iter_mut() {
+            SoftKeccak.permute(w);
+        }
+        if engine == 2 {
+            k.permute_many(&mut batch);
+        } else {
+            for st in batch.iter_mut() {
+                k.permute(st);
+            }
+        }
+        let matches = batch == want;
         let t = Instant::now();
-        for _ in 0..count {
-            k.permute(&mut s);
+        let mut done = 0;
+        while done < count {
+            if engine == 2 {
+                k.permute_many(&mut batch);
+            } else {
+                for st in batch.iter_mut() {
+                    k.permute(st);
+                }
+            }
+            done += batch.len() as u32;
         }
         let us = t.elapsed().as_micros() as u32;
-        k.use_hw = false;
-        k.use_bio = false;
+        k.release();
         log::info!(
-            "keccak bench: {} x {} in {us} us, matches software: {matches}",
-            count,
-            if use_bio { "BIO core" } else if use_hw { "combohash" } else { "software" }
+            "keccak bench: {done} x {} in {us} us, matches software: {matches}",
+            match engine {
+                0 => "CPU",
+                1 => "combohash",
+                _ => "pool",
+            }
         );
         let mut out = us.to_be_bytes().to_vec();
         out.push(matches as u8);
+        protocol::response(Status::Ok, &out)
+    }
+}
+
+impl App {
+    /// KECCAK_BENCH engine 3: the pool on work shaped like a signature's (no key involved): batches of 64
+    /// tree-node blocks `P | ADRS | L | R` and of 36 WOTS chains of 15 steps under one `P`, each checked against the
+    /// software Keccak.
+    fn keccak_bench_shaped(k: &mut Keccak, count: u32) -> Vec<u8> {
+        use quazar_c12::hash::{single_block_state, HashChain};
+        let p: [u8; 18] = core::array::from_fn(|i| 0xA0 ^ i as u8);
+        let blocks = |round: u32| -> Vec<[u64; 25]> {
+            (0..64u32)
+                .map(|j| {
+                    let mut b = [0u8; 76];
+                    b[..18].copy_from_slice(&p);
+                    b[18..40].copy_from_slice(&[(round as u8) ^ 0x22; 22]);
+                    b[36..40].copy_from_slice(&j.to_be_bytes());
+                    for (i, x) in b[40..].iter_mut().enumerate() {
+                        *x = (i as u32 * 7 + j + round) as u8;
+                    }
+                    single_block_state(&b)
+                })
+                .collect()
+        };
+        let chains = |round: u32| -> Vec<HashChain> {
+            (0..36u32)
+                .map(|i| {
+                    let mut prefix = [0u8; 40];
+                    prefix[..18].copy_from_slice(&p);
+                    prefix[18] = 1;
+                    prefix[32..36].copy_from_slice(&i.to_be_bytes());
+                    HashChain { prefix, start: 0, steps: 15, x: core::array::from_fn(|b| (b as u32 + i + round) as u8) }
+                })
+                .collect()
+        };
+        k.select(2);
+        // checks
+        let mut b = blocks(0);
+        let mut want_b = b.clone();
+        for w in want_b.iter_mut() {
+            SoftKeccak.permute(w);
+        }
+        k.permute_many_lanes(&mut b, 3);
+        let mut c = chains(0);
+        let mut want_c = c.clone();
+        for j in want_c.iter_mut() {
+            for s in 0..j.steps {
+                j.step(&mut SoftKeccak, s);
+            }
+        }
+        k.chains(&mut c);
+        let matches = b.iter().zip(&want_b).all(|(x, y)| x[..3] == y[..3]) && c.iter().zip(&want_c).all(|(x, y)| x.x == y.x);
+        // timing: half blocks, half chain steps
+        let t = Instant::now();
+        let mut done = 0u32;
+        let mut round = 1;
+        while done < count {
+            let mut b = blocks(round);
+            k.permute_many_lanes(&mut b, 3);
+            let mut c = chains(round);
+            k.chains(&mut c);
+            done += 64 + 36 * 15;
+            round += 1;
+        }
+        let us = t.elapsed().as_micros() as u32;
+        k.release();
+        log::info!("keccak bench (signing-shaped pool): {done} permutations in {us} us, matches software: {matches}");
+        let mut out = us.to_be_bytes().to_vec();
+        out.push(matches as u8);
+        out.extend_from_slice(&done.to_be_bytes());
         protocol::response(Status::Ok, &out)
     }
 }
@@ -1557,6 +1717,37 @@ impl transport::Handler for Dispatcher {
         // version always answers at once: a liveness check even while a job runs
         if body[1] == protocol::CMD_GET_VERSION {
             return protocol::response(Status::Ok, VERSION.as_bytes());
+        }
+        // development: reset the chip (answered here, on the USB thread, so it works while the worker is busy); with
+        // boot wait on the board comes back in the bootloader and can be flashed without a replug (tools/flash.sh)
+        if body[1] == protocol::CMD_REBOOT {
+            #[cfg(all(target_os = "xous", feature = "board-dabao"))]
+            {
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_millis(300));
+                    let xns = xous_names::XousNames::new().unwrap();
+                    match susres::Susres::new_without_hook(&xns) {
+                        Ok(s) => {
+                            if let Err(e) = s.reboot(true) {
+                                log::error!("reboot: {e:?}");
+                            }
+                        }
+                        Err(e) => log::error!("susres: {e:?}"),
+                    }
+                });
+                return protocol::response(Status::Ok, b"rebooting");
+            }
+            #[cfg(not(all(target_os = "xous", feature = "board-dabao")))]
+            return protocol::error(Status::UnknownCommand, "no reboot here");
+        }
+        // development: the pool's counters (pool::STATS), JOB and PERMS
+        if body[1] == protocol::CMD_STATS {
+            let mut p = vec![JOB.load(Ordering::Relaxed)];
+            p.extend_from_slice(&PERMS.load(Ordering::Relaxed).to_be_bytes());
+            for st in pool::STATS.iter() {
+                p.extend_from_slice(&st.load(Ordering::Relaxed).to_be_bytes());
+            }
+            return protocol::response(Status::Ok, &p);
         }
         // the screen is read and the buttons pressed while a job waits for a decision
         if body[1] == protocol::CMD_DISPLAY_POLL {

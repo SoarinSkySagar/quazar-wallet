@@ -65,6 +65,10 @@ pub const MSG_TYPE: u8 = 0x51;
 pub const MAX_LEN: usize = 16 * 1024;
 
 pub const CMD_GET_VERSION: u8 = 0x01;
+/// development: reset the chip (back in the bootloader when boot wait is on)
+pub const CMD_REBOOT: u8 = 0x44;
+/// development: the signing pool's counters
+pub const CMD_STATS: u8 = 0x45;
 pub const CMD_GET_PUBLIC_KEY: u8 = 0x02;
 pub const CMD_SIGN_TEST: u8 = 0x03;
 pub const CMD_GET_INFO: u8 = 0x05;

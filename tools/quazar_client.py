@@ -18,7 +18,7 @@ Commands:
   bench      [-n N]   sign N random hashes, report timings
   keccak-probe        run the combohash engine on a test state in every lane layout /
                       byte-swap setting and report which one is Keccak-f[1600]
-  keccak-bench [-n N] time N permutations on the CPU and on the engine, check equality
+  keccak-bench [-n N] time N permutations on the CPU, the engine and the pool, check them against software
   sign-test and bench use the combohash engine and the CPU together by default;
   --cpu: CPU only, --hw: engine alone, --bio / --parallel: BIO core variants
   --bio (sign-test, bench): a BIO core instead of the combohash engine
@@ -377,14 +377,22 @@ def main():
             print("no layout matched Keccak-f[1600]")
             sys.exit(1)
     elif a.command == "keccak-bench":
-        for eng, name in ((0, "software (CPU)"), (1, "combohash (hardware)"), (2, "BIO core (PicoRV32)")):
+        for eng, name in ((0, "CPU (one at a time)"), (1, "combohash (one at a time)"), (2, "pool (CPU+engine+BIO)")):
             try:
                 r = call(t, CMD_KECCAK_BENCH, bytes([eng]) + struct.pack(">I", a.n))
             except RuntimeError as e:
                 print(f"{name}: {e}")
                 continue
             us, ok = struct.unpack(">IB", r)
-            print(f"{name:22s} {a.n} permutations in {us} us = {us / a.n:.1f} us each; matches software: {bool(ok)}")
+            n = (max(a.n, 64) + 63) // 64 * 64  # the device runs whole batches of 64
+            print(f"{name:26s} {n} permutations in {us} us = {us / n:.1f} us each; matches software: {bool(ok)}")
+        try:
+            r = call(t, CMD_KECCAK_BENCH, bytes([3]) + struct.pack(">I", a.n))
+            us, ok, n = struct.unpack(">IBI", r)
+            print(f"{'pool, signing-shaped':26s} {n} permutations in {us} us = {us / n:.1f} us each "
+                  f"(tree nodes and 15-step chains); matches software: {bool(ok)}")
+        except RuntimeError as e:
+            print(f"pool, signing-shaped: {e}")
 
 
 if __name__ == "__main__":

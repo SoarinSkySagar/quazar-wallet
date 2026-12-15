@@ -188,16 +188,25 @@ addresses to `companion/packages/core/src/devnet.json`). Chain ID 3151908, endpo
 - usb-bao1x drops HID reports written before the host read the previous one (5 ms poll):
   replies are paced at 8 ms/report.
 - Keccak backends measured: CPU (`keccak` crate) 70 us, combohash engine 81 us, BIO core with the compiled C worker
-  492 us per permutation. Engine layout: no OPT3 swap, lane high half first. The current signer (n = 18, ~77,000
-  permutations per signature, one at a time or in engine + CPU pairs) signs in about 6 s on the board; the first
-  signature after a restart takes about 40 s more, because it builds that account's top tree (565,000 permutations on
-  the CPU) once per restart. Faster: `benchmarking/` (below) reaches 14.3 us per permutation on hash chains with the CPU
-  assembly kernel, the engine and four BIO cores working at once (about 1.1 s of hashing per signature); wired into the
-  signer, that gave about 3 s per signature on the board, but that integration is not in this commit.
+  492 us per permutation. Engine layout: no OPT3 swap, lane high half first. The signer batches its work
+  (`Permutation::permute_many_lanes` / `chains`) through the pool (`pool.rs`): the CPU assembly kernel
+  (`crates/keccak-fast`), the engine and **three** BIO cores (`biopool.rs`, FIFO0..2, claimed per signature), about
+  2.3-2.6 s per signature on the board (≈1.7 s of it in batches; 14.3 us/permutation is the pure-chain rate of
+  `benchmarking/`, the signature's small batches and serial parts can't reach it). The first signature after a restart
+  takes about 30 s more: it builds that account's top tree (565,000 permutations, CPU only) once per restart.
+  Pool safety: `biopool::give` holds back a job's last word until the core has read the rest (waiting for level 0
+  after the whole job raced with the result and dropped the BIO cores); a unit holding a job over 300 ms is left out
+  and its work requeued; the loop yields while it only waits (a stalled unit used to spin it forever and freeze the
+  app). STATS 0x45 (pool counters, `pool::STATS`) and REBOOT 0x44 (dev: reset, so `tools/flash.sh` reflashes a
+  boot-wait board without a replug) are answered on the USB thread; `tools/sign_loop.py` signs or approves in a loop
+  and prints them.
+- App size: `apps.img` must fit APP_RRAM_LEN (0xDA000 + 768 = 893,696 B); a bigger image flashes fine and then never
+  starts (USB up, no answer). `build.sh` checks it. SHA-512 crates are built for size and the BIO self-test is behind
+  the `bio-selftest` feature to keep the vdisplay build under it.
 - BIO custom I/O (`bioio.rs`, `bioproto.rs`): display engine (FIFO2 in, BIO pins 16-19 = PC0-3,
   opcodes cmd/data/run/pal/sync), button engine (FIFO3 out, BIO 14/13 = PB1/PB2, 1 kHz,
   10 ms debounce, event `0x8000_0000|btn<<24|held_ms`). Keccak keeps FIFO0/1. One FIFO
-  mapping per process (`Fifos`). Self-test CMD 0x12 / `make bio-test` with capture + drive
+  mapping per process (`Fifos`). Self-test CMD 0x12 / `make bio-test` (firmware built with `--features bio-selftest`) with capture + drive
   test cores. BIO translator: no const tables or folded addresses (see keccak/capture).
 - BIO C code: `firmware/bio` (Zig 0.15.2 + clang2rustasm.py, copied from xous-core).
   The translator drops byte tables and `symbol+offset` addresses: use u32 tables and opaque pointers.

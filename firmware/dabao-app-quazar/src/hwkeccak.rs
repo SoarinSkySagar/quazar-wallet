@@ -83,6 +83,55 @@ impl HwKeccak {
         self.perms += 1;
     }
 
+    /// Whether the permutation started last is done (the CPU polls this between its own work).
+    pub fn is_done(&self) -> bool {
+        self.csr.rf(utra::combohash::SFR_FR_MFSM_DONE) != 0
+    }
+
+    /// After `is_done()`: read only the first `lanes` lanes of the result (the rest of `state` is left as it is).
+    pub fn finish_lanes(&mut self, state: &mut [u64; 25], lanes: usize) {
+        self.csr.rmwf(utra::combohash::SFR_FR_MFSM_DONE, 1);
+        for (i, lane) in state.iter_mut().enumerate().take(lanes) {
+            // safety: HOUT (64 words) lies in the mapped segment page
+            let (a, b) = unsafe { (self.seg.add(HOUT_OFF + 2 * i).read_volatile() as u64, self.seg.add(HOUT_OFF + 2 * i + 1).read_volatile() as u64) };
+            *lane = if self.layout.high_first { (a << 32) | b } else { (b << 32) | a };
+        }
+        self.perms += 1;
+    }
+
+    /// Chain step (`quazar_c12::hash::HashChain`), after `is_done()`: the next block straight from the result in HOUT
+    /// into the message segment, which still holds the block before (the engine doesn't write it): x, the
+    /// first 18 bytes, moves to lanes 5..7 (lane 7: its last two bytes, then the 0x01), lane 4 becomes
+    /// `lane4`. Then the engine starts again.
+    pub fn chain_next(&mut self, lane4: u64) {
+        self.csr.rmwf(utra::combohash::SFR_FR_MFSM_DONE, 1);
+        let mut o = [0u64; 3];
+        for (i, lane) in o.iter_mut().enumerate() {
+            // safety: as in `finish_lanes`
+            let (a, b) = unsafe { (self.seg.add(HOUT_OFF + 2 * i).read_volatile() as u64, self.seg.add(HOUT_OFF + 2 * i + 1).read_volatile() as u64) };
+            *lane = if self.layout.high_first { (a << 32) | b } else { (b << 32) | a };
+        }
+        let lanes = [lane4, o[0], o[1], (o[2] & 0xFFFF) | 1 << 16];
+        for (k, lane) in lanes.iter().enumerate() {
+            let i = 4 + k;
+            let (lo, hi) = (*lane as u32, (*lane >> 32) as u32);
+            let (a, b) = if self.layout.high_first { (hi, lo) } else { (lo, hi) };
+            // safety: MSG (128 words) lies in the mapped segment page
+            unsafe {
+                self.seg.add(MSG_OFF + 2 * i).write_volatile(a);
+                self.seg.add(MSG_OFF + 2 * i + 1).write_volatile(b);
+            }
+        }
+        self.perms += 1;
+        self.csr.wo(utra::combohash::SFR_SEGPTR_SEGID_MSG, 0);
+        self.csr.wo(utra::combohash::SFR_SEGPTR_SEGID_HOUT, 0);
+        self.csr.wo(utra::combohash::SFR_OPT1, 0);
+        self.csr.wfo(utra::combohash::SFR_CRFUNC_CR_FUNC, FUNC_SHA3);
+        self.csr.wo(utra::combohash::SFR_OPT3, self.layout.opt3);
+        self.csr.wo(utra::combohash::SFR_FR, 0xf);
+        self.csr.wo(utra::combohash::SFR_AR, 0x5a);
+    }
+
     /// Run the engine on 50 raw segment words with the given OPT3; returns HOUT (64 words).
     pub fn raw(&mut self, input: &[u32; 50], opt3: u32) -> [u32; 64] {
         // safety: `seg` maps the SCE segment page; MSG (128 words) and HOUT (64 words)

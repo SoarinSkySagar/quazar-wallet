@@ -253,6 +253,7 @@ dependencies = [
  "keystore-api",
  "log",
  "quazar-c12",
+ "quazar-keccak-fast",
  "quazar-lean-sphincs",
  "quazar-signer",
  "sha2",
@@ -261,6 +262,7 @@ dependencies = [
  "xous",
  "xous-api-log",
  "xous-api-names",
+ "xous-api-susres",
  "xous-ipc",
  "zeroize",
 ]
@@ -808,6 +810,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "quazar-keccak-fast"
+version = "0.1.0"
+dependencies = [
+ "keccak",
+]
+
+[[package]]
 name = "quazar-lean-sphincs"
 version = "0.1.0"
 dependencies = [
@@ -1300,6 +1309,21 @@ dependencies = [
  "rkyv",
  "xous",
  "xous-api-log",
+ "xous-ipc",
+]
+
+[[package]]
+name = "xous-api-susres"
+version = "0.9.69"
+dependencies = [
+ "log",
+ "num-derive",
+ "num-traits",
+ "rkyv",
+ "utralib",
+ "xous",
+ "xous-api-log",
+ "xous-api-names",
  "xous-ipc",
 ]
 

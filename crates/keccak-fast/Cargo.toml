@@ -1,0 +1,11 @@
+[package]
+name = "quazar-keccak-fast"
+version = "0.1.0"
+edition = "2021"
+description = "Keccak-f[1600] for a 32-bit RISC-V core without rotate instructions (the Baochip's VexRiscv): several implementations to compare on the board"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+keccak = "0.1"
+
+[dev-dependencies]

@@ -25,6 +25,8 @@ getrandom = "0.2"
 quazar-c12 = { path = "../../crates/c12" }
 quazar-signer = { path = "../../crates/signer" }
 quazar-lean-sphincs = { path = "../../crates/lean-sphincs" }
+# the CPU's Keccak kernel (RISC-V assembly, bit-interleaved, lane complementing)
+quazar-keccak-fast = { path = "../../crates/keccak-fast" }
 
 # device builds only: USB HID transport
 usb-bao1x = { path = "../../xous-core/services/usb-bao1x", optional = true }
@@ -36,6 +38,8 @@ keystore-api = { path = "../../xous-core/libs/keystore-api", optional = true, fe
 xous-ipc = { version = "0.10.11", optional = true }
 # BIO cores (Keccak worker): client of the BIO service in bao1x-hal-service
 bao1x-hal = { path = "../../xous-core/libs/bao1x-hal", optional = true, features = ["std", "board-dabao"] }
+# REBOOT (0x44, development): reset the chip so a board with boot wait on can be flashed without a replug
+susres = { package = "xous-api-susres", path = "../../xous-core/api/xous-api-susres", optional = true, features = ["bao1x"] }
 
 [features]
 # Approval screen drawn on the laptop by tools/quazar_display.py (dev stand-in until a real
@@ -48,7 +52,10 @@ panel = []
 # With `panel`: draw through the chip's hardware SPI (uDMA SPI2, `Panel`) instead of the BIO display
 # engine, and poll the buttons from the CPU. `./build.sh device --panel-udma`.
 panel-udma = ["panel"]
-board-dabao = ["usb-bao1x", "bao1x-api", "keystore-api", "xous-ipc", "bao1x-hal", "utralib/std"]
+# BIO_SELFTEST (0x12, `make bio-test`): the BIO display and button engines against BIO test cores. Opt-in: its code
+# (~15 KB) doesn't fit the app region next to the signing pool in a vdisplay build.
+bio-selftest = []
+board-dabao = ["susres", "usb-bao1x", "bao1x-api", "keystore-api", "xous-ipc", "bao1x-hal", "utralib/std"]
 bao1x = ["utralib/bao1x"]
 
 [patch.crates-io]
@@ -64,3 +71,10 @@ strip = false
 lto = "fat"
 incremental = true
 opt-level = 3
+
+# The app has to fit its RRAM region (APP_RRAM_LEN, about 893 KB for apps.img: build.sh checks it). SHA-512 (key
+# derivation and BIP-39 only) is fully unrolled at opt-level 3 (~100 KB); optimised for size it is a fraction of that.
+[profile.release.package.sha2]
+opt-level = "s"
+[profile.release.package.bitcoin_hashes]
+opt-level = "s"

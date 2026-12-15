@@ -56,6 +56,16 @@ if [ "$what" = device ] || [ "$what" = all ]; then
     app_elf="$(pwd)/target/riscv32imac-unknown-xous-elf/release/quazar"
     (cd "$XOUS" && cargo xtask dabao "$app_elf" --feature usb-bao1x/generic-hid)
     echo "device images:   $XOUS/target/riscv32imac-unknown-xous-elf/release/{loader,xous,apps}.uf2"
+    # The app must fit its RRAM region (bao1x-api offsets/dabao.rs: APP_RRAM_LEN = 0xDA000 + SIGBLOCK_LEN 768).
+    # A larger apps.img is flashed without complaint, then the app never starts (USB comes up, nothing answers).
+    app_img="$XOUS/target/riscv32imac-unknown-xous-elf/release/apps.img"
+    app_max=$((0xDA000 + 768))
+    app_size=$(wc -c < "$app_img")
+    if [ "$app_size" -gt "$app_max" ]; then
+        echo "apps.img is $app_size bytes, over the app region ($app_max): the board would not start it" >&2
+        exit 1
+    fi
+    echo "apps.img:        $app_size of $app_max bytes"
     # what was built, for comparing a flashed board or another build with this one
     imgs="$XOUS/target/riscv32imac-unknown-xous-elf/release"
     # sha256sum on Linux, shasum on macOS
