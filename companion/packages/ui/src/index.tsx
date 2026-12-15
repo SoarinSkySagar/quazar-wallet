@@ -1,11 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { formatEther, formatUnits, isAddress, parseEther, parseUnits, type Address, type Hex } from "viem";
+import { formatEther, formatUnits, isAddress, parseEther, parseUnits, toFunctionSelector, type Address, type Hex } from "viem";
 import {
   DEFAULT_CONFIG,
   MAX_ACCOUNTS,
   MAX_GENERATIONS,
   QuazarWallet,
+  WAIT_STOPPED,
   decodeSponsorRequest,
+  sponsoredTxHash,
+  type ChainTx,
+  type Progress,
   encodeSponsorRequest,
   type Call,
   type SponsorRequest,
@@ -59,6 +63,10 @@ export interface ActivityItem {
   origin?: string;
   /** Account index that signed it (older entries: account 0). */
   account?: number;
+  /** Who paid the gas, when it was not this account (its tx was sponsored). */
+  paidBy?: Address;
+  /** Whose tx this account paid the gas for (it was the sponsor). */
+  paidFor?: Address;
 }
 
 /** The addresses and RPC of this build's devnet (devnet.json): what a saved config is tied to. */
@@ -73,19 +81,96 @@ export async function loadConfig(store: Store): Promise<QuazarConfig> {
   return { ...DEFAULT_CONFIG, ...saved, contracts: { ...DEFAULT_CONFIG.contracts, ...(saved?.contracts ?? {}) }, tokens: DEFAULT_CONFIG.tokens };
 }
 
-export async function recordActivity(store: Store, tx: SentTx, summary: string, origin?: string) {
+export async function recordActivity(
+  store: Store,
+  tx: SentTx,
+  summary: string,
+  origin?: string,
+  gas?: { paidBy?: Address; paidFor?: Address },
+) {
+  await addActivity(store, [
+    {
+      hash: tx.hash,
+      summary,
+      time: Date.now(),
+      success: tx.success,
+      block: tx.blockNumber.toString(),
+      signMs: tx.signMs,
+      origin,
+      account: tx.account,
+      ...gas,
+    },
+  ]);
+}
+
+/** Add entries (newest first); an entry already there for the same tx and account is kept. */
+async function addActivity(store: Store, items: ActivityItem[]) {
   const list = (await store.get<ActivityItem[]>("activity")) ?? [];
-  list.unshift({
-    hash: tx.hash,
-    summary,
-    time: Date.now(),
-    success: tx.success,
-    block: tx.blockNumber.toString(),
-    signMs: tx.signMs,
-    origin,
-    account: tx.account,
-  });
-  await store.set("activity", list.slice(0, 100));
+  const key = (a: ActivityItem) => `${a.hash.toLowerCase()}:${a.account ?? 0}`;
+  const seen = new Set(list.map(key));
+  const fresh = items.filter((a) => !seen.has(key(a)) && (seen.add(key(a)), true));
+  if (!fresh.length) return;
+  const all = [...fresh, ...list].sort((a, b) => Number(BigInt(b.block) - BigInt(a.block)) || b.time - a.time);
+  await store.set("activity", all.slice(0, 200));
+}
+
+/** Sponsored requests this device signed as the sender, by the hash the sponsored tx will have
+ *  (to name it in Activity once a sponsor sends it). */
+interface SponsoredOut {
+  hash: Hex;
+  summary: string;
+  account: number;
+  sponsor: Address;
+}
+
+async function rememberSponsored(store: Store, o: SponsoredOut) {
+  const list = (await store.get<SponsoredOut[]>("sponsorOutbox")) ?? [];
+  await store.set("sponsorOutbox", [o, ...list.filter((x) => x.hash !== o.hash)].slice(0, 50));
+}
+
+const RECORD_SPONSOR = toFunctionSelector("recordSponsor(bytes32)");
+const TOKEN_TRANSFER = "0xa9059cbb";
+
+/** A tx found on chain, in words (no summary was recorded for it here). */
+function describeCalls(calls: ChainTx["calls"], name: (a: string) => string): string {
+  const one = (c: ChainTx["calls"][number]) => {
+    if (c.data.startsWith(RECORD_SPONSOR)) return `Approve paying the gas for ${name(c.to ?? "")}`;
+    if (c.data.startsWith(TOKEN_TRANSFER) && c.data.length >= 138) return `Token transfer to ${name(`0x${c.data.slice(34, 74)}`)}`;
+    if (c.data === "0x" || c.data === "0x0") return `Send ${eth(c.value)} ETH to ${name(c.to ?? "")}`;
+    return `Call ${name(c.to ?? "")}${c.value ? ` with ${eth(c.value)} ETH` : ""}`;
+  };
+  if (!calls.length) return "Transaction";
+  return calls.length === 1 ? one(calls[0]) : `${one(calls[0])} and ${calls.length - 1} more`;
+}
+
+/** Bring Activity up to date with the chain: every frame tx sent or paid for by one of the device's accounts, also
+ *  the ones this app did not see finish (a sponsored tx the sponsor sent, a tx it stopped waiting for, the extension). */
+async function syncActivity(store: Store, wallet: QuazarWallet, accounts: AccountEntry[]) {
+  if (!accounts.length) return;
+  const head = await wallet.chainHead();
+  const st = await store.get<{ genesis: string; block: string }>("activityScan");
+  // a restarted devnet starts again from block 0; the first scan looks back at most 5,000 blocks
+  let from = st && st.genesis === head.genesis ? BigInt(st.block) + 1n : head.number > 5000n ? head.number - 5000n : 0n;
+  if (from > head.number + 1n) from = 0n;
+  const to = from + 2000n < head.number ? from + 2000n : head.number;
+  if (from > to) return;
+  const txs = await wallet.scanFrameTxs(from, to, accounts.map((a) => a.address));
+  const own = new Map(accounts.map((a) => [a.address.toLowerCase(), a.index]));
+  const name = (a: string) => (own.has(a.toLowerCase()) ? accountName(own.get(a.toLowerCase())!) : short(a, 4));
+  const outbox = (await store.get<SponsoredOut[]>("sponsorOutbox")) ?? [];
+  const items: ActivityItem[] = [];
+  for (const t of txs) {
+    const sponsored = t.payer.toLowerCase() !== t.from.toLowerCase();
+    const known = outbox.find((o) => o.hash.toLowerCase() === t.hash.toLowerCase())?.summary;
+    const what = known ?? describeCalls(t.calls, name);
+    const base = { hash: t.hash, time: t.time || Date.now(), success: t.success, block: t.blockNumber.toString(), signMs: 0 };
+    const sender = own.get(t.from.toLowerCase());
+    if (sender !== undefined) items.push({ ...base, account: sender, summary: what, ...(sponsored ? { paidBy: t.payer } : {}) });
+    const payer = own.get(t.payer.toLowerCase());
+    if (sponsored && payer !== undefined) items.push({ ...base, account: payer, summary: `Paid gas for ${name(t.from)}: ${what}`, paidFor: t.from });
+  }
+  await addActivity(store, items);
+  await store.set("activityScan", { genesis: head.genesis, block: to.toString() });
 }
 
 // ------------------------------------------------------------ accounts (all from the device's one seed)
@@ -178,7 +263,7 @@ const lcdUnits = (v: bigint, decimals: number) => {
   return `${i}.${f.slice(0, 4).padEnd(4, "0")}`;
 };
 
-type Status = { kind: "info" | "ok" | "err"; text: string } | null;
+type Status = { kind: "info" | "ok" | "err"; text: string; stop?: () => void } | null;
 
 /** Which stage of a signing the progress text of the wallet core is in. */
 function signStage(s: Status): "wait" | "done" | null {
@@ -188,13 +273,34 @@ function signStage(s: Status): "wait" | "done" | null {
   return null;
 }
 
-/** Full-screen progress while the device signs: "please sign" first, then a spinner once it is signed. */
-function SigningScreen({ stage, text }: { stage: "wait" | "done"; text: string }) {
+/** Full-screen progress while the device signs: "please sign" first, then a spinner once it is signed.
+ *  While it waits for a block, "Stop waiting" is the way out (the tx may still be mined; Activity finds it). */
+function SigningScreen({ stage, text, stop }: { stage: "wait" | "done"; text: string; stop?: () => void }) {
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    setSlow(false);
+    if (stage !== "done") return;
+    const t = setTimeout(() => setSlow(true), 20_000);
+    return () => clearTimeout(t);
+  }, [stage]);
   return (
     <div className="qz-signing" role="status" aria-live="polite">
       <div className="qz-spinner" aria-hidden="true" />
       <div className="qz-signing-title">{stage === "wait" ? "Waiting for signing" : "Signed on the device"}</div>
       <div className="qz-signing-text">{stage === "wait" ? "Please sign on the device." : text}</div>
+      {stage === "done" && stop && (
+        <>
+          {slow && (
+            <div className="qz-signing-text">
+              The devnet is slow to include it. The wallet keeps re-sending it for up to 3 minutes; you can stop waiting, it then shows up in
+              Activity if it is mined.
+            </div>
+          )}
+          <button className="qz-btn ghost small" onClick={stop}>
+            Stop waiting
+          </button>
+        </>
+      )}
     </div>
   );
 }
@@ -202,7 +308,7 @@ function SigningScreen({ stage, text }: { stage: "wait" | "done"; text: string }
 function StatusLine({ s }: { s: Status }) {
   if (!s) return null;
   const stage = signStage(s);
-  if (stage) return <SigningScreen stage={stage} text={s.text} />;
+  if (stage) return <SigningScreen stage={stage} text={s.text} stop={s.stop} />;
   return (
     <div className={`qz-status ${s.kind}`} role={s.kind === "err" ? "alert" : "status"}>
       {s.text}
@@ -213,15 +319,27 @@ function StatusLine({ s }: { s: Status }) {
 function useTask() {
   const [status, setStatus] = useState<Status>(null);
   const [busy, setBusy] = useState(false);
-  const run = useCallback(async (fn: (progress: (t: string) => void) => Promise<string | void>) => {
+  const run = useCallback(async (fn: (progress: Progress) => Promise<string | void>) => {
     setBusy(true);
+    const ctrl = new AbortController();
+    const stop = () => ctrl.abort();
     setStatus({ kind: "info", text: "Working..." });
+    const progress: Progress = Object.assign((t: string) => !ctrl.signal.aborted && setStatus({ kind: "info", text: t, stop }), {
+      signal: ctrl.signal,
+    });
+    // "Stop waiting" frees the screen at once, even if the wallet is inside a slow devnet call
+    const stopped = new Promise<never>((_, reject) =>
+      ctrl.signal.addEventListener("abort", () =>
+        reject(new Error("Stopped waiting for a block. The transaction may still be mined: it then shows up in Activity.")),
+      ),
+    );
     try {
-      const done = await fn((t) => setStatus({ kind: "info", text: t }));
+      const done = await Promise.race([fn(progress), stopped]);
       setStatus(done ? { kind: "ok", text: done } : null);
     } catch (e: any) {
-      setStatus({ kind: "err", text: e?.message ?? String(e) });
+      setStatus({ kind: "err", text: e?.code === WAIT_STOPPED ? e.message : (e?.message ?? String(e)) });
     } finally {
+      ctrl.abort(); // ends the race promise's listener; the task is over
       setBusy(false);
     }
   }, []);
@@ -736,6 +854,9 @@ function DevicePanel({
 
 // ------------------------------------------------------------ send
 
+/** A transaction went out: back to the home screen with this message (ok: it confirmed). */
+type Done = (message: string, ok: boolean) => void;
+
 /** Requests addressed to this device's own accounts (another account sponsors), so they show up
  *  in that account's Sponsor inbox without passing a code around. */
 async function addToInbox(store: Store, r: SponsorRequest) {
@@ -764,27 +885,45 @@ function Copy({ text, label }: { text: string; label: string }) {
 }
 
 /** After the sender signed: share the request and wait for the sponsor. */
-function SponsorPending({ wallet, req, own, onDone }: { wallet: QuazarWallet; req: SponsorRequest; own: boolean; onDone: () => void }) {
-  const [state, setState] = useState<"pending" | "done-or-stale">("pending");
+function SponsorPending({
+  wallet,
+  store,
+  req,
+  own,
+  onSent,
+}: {
+  wallet: QuazarWallet;
+  store: Store;
+  req: SponsorRequest;
+  own: boolean;
+  onSent: Done;
+}) {
+  const [state, setState] = useState<"pending" | "paid" | "stale">("pending");
   useEffect(() => {
     let live = true;
     const t = setInterval(async () => {
       const st = await wallet.sponsorRequestState(req).catch(() => "pending" as const);
-      if (live && st !== "pending") {
-        setState(st);
-        clearInterval(t);
-        onDone();
+      if (!live || st === "pending") return;
+      clearInterval(t);
+      setState(st);
+      if (st === "paid") {
+        const tx = await wallet.sponsoredReceipt(req).catch(() => null);
+        if (tx) {
+          await recordActivity(store, tx, req.summary, undefined, { paidBy: tx.payer ?? req.sponsor });
+          if (live) onSent(`${tx.success ? "The sponsor paid: confirmed" : "Sponsored, but a frame failed"} in block ${tx.blockNumber}`, tx.success);
+        }
       }
     }, 4000);
     return () => {
       live = false;
       clearInterval(t);
     };
-  }, [wallet, req, onDone]);
+  }, [wallet, store, req, onSent]);
   const code = encodeSponsorRequest(req);
   const link = shareLink(code);
-  if (state !== "pending")
-    return <div className="qz-status ok">The sponsor paid. Your transaction is on chain.</div>;
+  if (state === "paid") return <div className="qz-status ok">The sponsor paid. Your transaction is on chain.</div>;
+  if (state === "stale")
+    return <div className="qz-status err">This request can no longer be sent: the account sent another transaction since. Sign a new one.</div>;
   return (
     <div className="qz-sponsor-box">
       <div className="qz-status info">Signed by you. Waiting for the sponsor to approve the gas on their Quazar.</div>
@@ -1120,6 +1259,7 @@ function Send({
   wallet,
   store,
   refresh,
+  onSent,
   accounts,
   balance,
   tokens,
@@ -1128,6 +1268,7 @@ function Send({
   wallet: QuazarWallet;
   store: Store;
   refresh: () => void;
+  onSent: Done;
   accounts: AccountEntry[];
   balance?: bigint;
   tokens: TokenInfo[];
@@ -1215,13 +1356,14 @@ function Send({
                 const req = await wallet.requestSponsorship(calls, sponsor as Address, summary, p);
                 const own = accounts.some((a) => a.address.toLowerCase() === sponsor.toLowerCase());
                 if (own) await addToInbox(store, req);
+                await rememberSponsored(store, { hash: sponsoredTxHash(req), summary, account: wallet.account, sponsor: sponsor as Address });
                 setPending({ req, own });
                 return;
               }
               const tx = await wallet.send(calls, p);
               await recordActivity(store, tx, summary);
               refresh();
-              return `${tx.success ? "Sent. Confirmed" : "Mined, but a frame failed"} in block ${tx.blockNumber}`;
+              onSent(`${tx.success ? "Sent. Confirmed" : "Mined, but a frame failed"} in block ${tx.blockNumber}`, tx.success);
             })
           }
         >
@@ -1234,7 +1376,7 @@ function Send({
               : "Review on device"}
         </button>
         <StatusLine s={status} />
-        {pending && <SponsorPending wallet={wallet} req={pending.req} own={pending.own} onDone={refresh} />}
+        {pending && <SponsorPending wallet={wallet} store={store} req={pending.req} own={pending.own} onSent={onSent} />}
       </div>
     </section>
   );
@@ -1297,12 +1439,14 @@ function Sponsor({
   store,
   me,
   refresh,
+  onSent,
   incoming,
 }: {
   wallet: QuazarWallet;
   store: Store;
   me?: Address;
   refresh: () => void;
+  onSent: Done;
   incoming?: string;
 }) {
   const [inbox, setInbox] = useState<SponsorRequest[]>([]);
@@ -1370,7 +1514,7 @@ function Sponsor({
         ) : (
           <div className="qz-list">
             {inbox.map((r) => {
-              const live = states[r.senderSig] !== "done-or-stale";
+              const live = states[r.senderSig] === "pending" || states[r.senderSig] === undefined;
               return (
                 <div className="qz-li" key={r.senderSig} style={{ alignItems: "flex-start" }}>
                   <div className="qz-li-main">
@@ -1380,7 +1524,7 @@ function Sponsor({
                         From <span className="qz-mono">{short(r.sender, 4)}</span>
                       </span>
                       <span>Their max fee {fee(r)} ETH</span>
-                      <span>{live ? "Waiting for you" : "Done or no longer valid"}</span>
+                      <span>{live ? "Waiting for you" : states[r.senderSig] === "paid" ? "Paid" : "No longer valid"}</span>
                     </div>
                   </div>
                   <div className="qz-row">
@@ -1391,10 +1535,10 @@ function Sponsor({
                         onClick={() =>
                           run(async (p) => {
                             const tx = await wallet.sponsor(r, p);
-                            await recordActivity(store, tx, `Paid gas for ${short(r.sender, 4)}: ${r.summary}`);
+                            await recordActivity(store, tx, `Paid gas for ${short(r.sender, 4)}: ${r.summary}`, undefined, { paidFor: r.sender });
                             await load();
                             refresh();
-                            return `${tx.success ? "Paid. Their transaction confirmed" : "Mined, but a frame failed"} in block ${tx.blockNumber}`;
+                            onSent(`${tx.success ? "Paid. Their transaction confirmed" : "Mined, but a frame failed"} in block ${tx.blockNumber}`, tx.success);
                           })
                         }
                       >
@@ -1418,11 +1562,43 @@ function Sponsor({
 
 // ------------------------------------------------------------ activity
 
-function Activity({ store, cfg, tick, account }: { store: Store; cfg: QuazarConfig; tick: number; account: number }) {
+function Activity({
+  store,
+  cfg,
+  tick,
+  account,
+  wallet,
+  accounts,
+}: {
+  store: Store;
+  cfg: QuazarConfig;
+  tick: number;
+  account: number;
+  wallet: QuazarWallet;
+  accounts: AccountEntry[];
+}) {
   const [items, setItems] = useState<ActivityItem[]>([]);
+  const [poll, setPoll] = useState(0);
   useEffect(() => {
-    store.get<ActivityItem[]>("activity").then((v) => setItems((v ?? []).filter((a) => (a.account ?? 0) === account)));
-  }, [store, tick, account]);
+    let live = true;
+    const show = () => store.get<ActivityItem[]>("activity").then((v) => live && setItems((v ?? []).filter((a) => (a.account ?? 0) === account)));
+    show();
+    // then what the chain has that this app did not record (sponsored txs, txs it stopped waiting for)
+    syncActivity(store, wallet, accounts).then(show, () => {});
+    return () => {
+      live = false;
+    };
+  }, [store, tick, account, wallet, accounts, poll]);
+  // keep it current while it is open (a sponsor may pay a request later)
+  useEffect(() => {
+    const t = setInterval(() => setPoll((n) => n + 1), 12_000);
+    return () => clearInterval(t);
+  }, []);
+  const own = (a: string) => accounts.find((x) => x.address.toLowerCase() === a.toLowerCase());
+  const who = (a: string) => {
+    const o = own(a);
+    return o ? `${accountName(o.index)} (${short(a, 4)})` : short(a, 4);
+  };
   return (
     <section className="qz-section">
       <h1 className="qz-h1">Activity</h1>
@@ -1432,7 +1608,7 @@ function Activity({ store, cfg, tick, account }: { store: Store; cfg: QuazarConf
       ) : (
         <div className="qz-list">
           {items.map((a) => (
-            <div className="qz-li" key={a.hash}>
+            <div className="qz-li" key={`${a.hash}-${a.account ?? 0}`}>
               <span className={a.success ? "qz-mark-ok" : "qz-mark-bad"} aria-label={a.success ? "confirmed" : "failed"}>
                 {a.success ? "✓" : "✕"}
               </span>
@@ -1440,6 +1616,8 @@ function Activity({ store, cfg, tick, account }: { store: Store; cfg: QuazarConf
                 <div className="qz-li-title">{a.summary}</div>
                 <div className="qz-li-meta">
                   <span>Block {a.block}</span>
+                  {a.paidBy && <span className="qz-tag">Sponsored: gas paid by {who(a.paidBy)}</span>}
+                  {a.paidFor && <span className="qz-tag">You sponsored {who(a.paidFor)}</span>}
                   {a.origin && <span>{a.origin}</span>}
                   <span>{new Date(a.time).toLocaleString()}</span>
                 </div>
@@ -1501,12 +1679,14 @@ function Multisig({
   store,
   me,
   refresh,
+  onSent,
   tokens,
 }: {
   wallet: QuazarWallet;
   store: Store;
   me?: Address;
   refresh: () => void;
+  onSent: Done;
   tokens: TokenInfo[];
 }) {
   // each account keeps its own list (account 0 keeps the original key)
@@ -1565,7 +1745,7 @@ function Multisig({
       await recordActivity(store, tx, label);
       if (sel) await load(sel);
       refresh();
-      return `${label}: ${tx.success ? "confirmed" : "failed"} in block ${tx.blockNumber}`;
+      onSent(`${label}: ${tx.success ? "confirmed" : "failed"} in block ${tx.blockNumber}`, tx.success);
     });
   const isMe = (o: string) => !!me && o.toLowerCase() === me.toLowerCase();
   // the wallet's own token balances
@@ -1805,7 +1985,7 @@ function Multisig({
                 if (!tx.success) throw new Error(`The create frame failed in block ${tx.blockNumber} (${tx.hash.slice(0, 12)}...).`);
                 await save([...new Set([...list, address])]);
                 await load(address);
-                return `Multisig ${short(address)} created in block ${tx.blockNumber}`;
+                onSent(`Multisig ${short(address)} created in block ${tx.blockNumber}`, true);
               })
             }
           >
@@ -2207,6 +2387,13 @@ export function WalletApp({
   // the asset shown on the main balance (picked in the Tokens tab; ETH by default)
   const [asset, setAsset] = useState<Address | "eth">("eth");
   const [tick, setTick] = useState(0);
+  // the outcome of the last transaction, shown on the home screen it returns to
+  const [sent, setSent] = useState<Status>(null);
+  useEffect(() => {
+    if (!sent) return;
+    const t = setTimeout(() => setSent(null), 12_000);
+    return () => clearTimeout(t);
+  }, [sent]);
   useEffect(() => {
     loadConfig(base).then(setCfg);
   }, [base]);
@@ -2279,6 +2466,13 @@ export function WalletApp({
   const selected = accounts?.selected ?? 0;
   const wallet = useMemo(() => (cfg ? new QuazarWallet(cfg, selected) : null), [cfg, selected]);
   const refresh = useCallback(() => setTick((t) => t + 1), []);
+  // a transaction went out: back to the home screen (balance + actions), with its Activity tab open
+  const onSent = useCallback<Done>((text, ok) => {
+    setTick((t) => t + 1);
+    setSent({ kind: ok ? "ok" : "err", text });
+    setTab("activity");
+    setFlow(null);
+  }, []);
   const tokenList = useTokens(store, cfg);
   const acct = useAccount(wallet ?? new QuazarWallet(DEFAULT_CONFIG), tick);
   const balances = useTokenBalances(wallet, acct.address, tokenList.all, tick);
@@ -2472,6 +2666,7 @@ export function WalletApp({
                   wallet={wallet}
                   store={store}
                   refresh={refresh}
+                  onSent={onSent}
                   accounts={accounts.list}
                   balance={acct.balance}
                   tokens={tokenList.all}
@@ -2479,8 +2674,8 @@ export function WalletApp({
                 />
               )}
               {flow === "receive" && <Receive key={selected} wallet={wallet} address={acct.address} name={accountName(selected)} chainName={cfg.chainName} refresh={refresh} />}
-              {flow === "sponsor" && <Sponsor key={selected} wallet={wallet} store={store} me={acct.address} refresh={refresh} incoming={incoming} />}
-              {flow === "multisig" && <Multisig key={selected} wallet={wallet} store={store} me={acct.address} refresh={refresh} tokens={tokenList.all} />}
+              {flow === "sponsor" && <Sponsor key={selected} wallet={wallet} store={store} me={acct.address} refresh={refresh} onSent={onSent} incoming={incoming} />}
+              {flow === "multisig" && <Multisig key={selected} wallet={wallet} store={store} me={acct.address} refresh={refresh} onSent={onSent} tokens={tokenList.all} />}
               {flow === "settings" && !group && (
                 <section className="qz-section">
                   <Menu
@@ -2539,6 +2734,7 @@ export function WalletApp({
               notice={setup}
               onAction={(f) => {
                 if (f === "send") setSendAsset(selToken ? asset : "eth");
+                setSent(null);
                 setFlow(f);
               }}
               switcher={<AccountSwitcher list={accounts.list} selected={selected} onSelect={select} onAdd={add} />}
@@ -2558,6 +2754,7 @@ export function WalletApp({
                 </button>
               </div>
             )}
+            {sent && <StatusLine s={sent} />}
             <nav className="qz-nav" aria-label="Sections">
               {tabs.map(([t, label]) => (
                 <button key={t} aria-current={tab === t ? "page" : undefined} onClick={() => setTab(t)}>
@@ -2581,7 +2778,7 @@ export function WalletApp({
                   refresh={refresh}
                 />
               )}
-              {tab === "activity" && <Activity store={store} cfg={cfg} tick={tick} account={selected} />}
+              {tab === "activity" && <Activity store={store} cfg={cfg} tick={tick} account={selected} wallet={wallet} accounts={accounts.list} />}
             </main>
           </>
         )}

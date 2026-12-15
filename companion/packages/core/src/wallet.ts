@@ -43,6 +43,8 @@ export interface SentTx {
   signMs: number;
   /** Which account of the device signed it. */
   account: number;
+  /** Who paid the gas (the receipt's payer): the sender, or its sponsor. */
+  payer?: Address;
 }
 
 /** A sponsored transaction the sender signed, waiting for the sponsor to approve paying its
@@ -65,6 +67,11 @@ const txToJson = (tx: FrameTx) =>
   JSON.parse(JSON.stringify(tx, (_k, v) => (typeof v === "bigint" ? `${v}n` : v)));
 const txFromJson = (j: Record<string, unknown>): FrameTx =>
   JSON.parse(JSON.stringify(j), (_k, v) => (typeof v === "string" && /^\d+n$/.test(v) ? BigInt(v.slice(0, -1)) : v));
+
+/** The hash the sponsored tx of `r` will have on chain (its bytes carry only the sender's signature). */
+export function sponsoredTxHash(r: SponsorRequest): Hex {
+  return keccak256(encodeSigned(txFromJson(r.tx), [r.senderSig]));
+}
 
 /** "quazar-sponsor:<base64url JSON>" */
 export function encodeSponsorRequest(r: SponsorRequest): string {
@@ -177,7 +184,41 @@ export interface KeyStatus {
    *  stateless: there is no signature count. */
   generation: number;
 }
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** Sleep; with a signal, wake early when it is aborted (the caller then checks it). */
+const sleep = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((r) => {
+    const t = setTimeout(r, ms);
+    signal?.addEventListener("abort", () => (clearTimeout(t), r()), { once: true });
+  });
+
+function checkStopped(signal?: AbortSignal) {
+  if (signal?.aborted)
+    throw new QuazarError("Stopped waiting for a block. The transaction may still be mined: it then shows up in Activity.", WAIT_STOPPED);
+}
+
+const RPC_TIMEOUT_MS = 15_000;
+/** QuazarError code: the devnet's RPC did not answer (network error or timeout). */
+export const RPC_UNREACHABLE = -32098;
+/** QuazarError code: the user stopped waiting for a block (the tx may still be mined). */
+export const WAIT_STOPPED = -32099;
+/** How long a sent transaction is waited for before giving up (it may still be mined later). */
+const RECEIPT_TIMEOUT_MS = 180_000;
+
+/** A progress callback. When it carries an AbortSignal (`signal`), aborting it stops the wait for
+ *  a block (the UI's "Stop waiting"); signing on the device is not affected. */
+export type Progress = ((s: string) => void) & { signal?: AbortSignal };
+
+/** A frame transaction found on chain that involves one of the given accounts. */
+export interface ChainTx {
+  hash: Hex;
+  blockNumber: bigint;
+  time: number;
+  from: Address;
+  /** Who paid the gas: `from`, or a sponsor's account (EIP-8141 pay frame). */
+  payer: Address;
+  success: boolean;
+  calls: { to: Address | null; value: bigint; data: Hex }[];
+}
 
 /** The Quazar hardware wallet as seen from a browser: the devnet over JSON-RPC, the Dabao
  *  through the local bridge. Every signature is approved on the device screen. */
@@ -196,14 +237,46 @@ export class QuazarWallet {
   // ------------------------------------------------------------ transports
 
   async rpc<T = any>(method: string, params: unknown[] = []): Promise<T> {
-    const r = await fetch(this.cfg.rpcUrl, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: ++this.rpcId, method, params }),
-    });
-    const j = await r.json();
+    let j: any;
+    try {
+      // a devnet that stops answering must not hang the app forever (e.g. on the "waiting for a block" screen)
+      const r = await fetch(this.cfg.rpcUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: ++this.rpcId, method, params }),
+        signal: AbortSignal.timeout(RPC_TIMEOUT_MS),
+      });
+      j = await r.json();
+    } catch (e: any) {
+      throw new QuazarError(
+        e?.name === "TimeoutError" ? `The devnet did not answer ${method} within ${RPC_TIMEOUT_MS / 1000} s.` : `Can't reach the devnet (${method}).`,
+        RPC_UNREACHABLE,
+      );
+    }
     if (j.error) throw new QuazarError(`${method}: ${j.error.message}`, j.error.code);
     return j.result as T;
+  }
+
+  /** Several calls in one JSON-RPC batch (results in order; a failed call gives undefined). */
+  private async rpcBatch<T = any>(calls: [string, unknown[]][]): Promise<(T | undefined)[]> {
+    if (!calls.length) return [];
+    const base = this.rpcId;
+    this.rpcId += calls.length;
+    let j: any;
+    try {
+      const r = await fetch(this.cfg.rpcUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(calls.map(([method, params], i) => ({ jsonrpc: "2.0", id: base + i + 1, method, params }))),
+        signal: AbortSignal.timeout(RPC_TIMEOUT_MS * 2),
+      });
+      j = await r.json();
+    } catch {
+      throw new QuazarError("Can't reach the devnet.", RPC_UNREACHABLE);
+    }
+    if (!Array.isArray(j)) throw new QuazarError(`The devnet refused a batch: ${j?.error?.message ?? "unknown error"}`);
+    const byId = new Map<number, any>(j.map((x: any) => [Number(x.id), x]));
+    return calls.map((_, i) => byId.get(base + i + 1)?.result as T | undefined);
   }
 
   async bridge<T = any>(method: string, params: Record<string, unknown> = {}): Promise<T> {
@@ -650,12 +723,16 @@ export class QuazarWallet {
     return signed;
   }
 
-  private async submit(tx: FrameTx, sigs: Hex[], signed: { ms: number }, onStatus?: (s: string) => void): Promise<SentTx> {
+  private async submit(tx: FrameTx, sigs: Hex[], signed: { ms: number }, onStatus?: Progress): Promise<SentTx> {
     onStatus?.("Broadcasting...");
     const raw = encodeSigned(tx, sigs);
     const hash = await this.broadcast(raw);
     onStatus?.(`Sent ${hash.slice(0, 10)}..., waiting for a block...`);
-    const rc = await this.waitFrameReceipt(raw, hash);
+    const rc = await this.waitFrameReceipt(raw, hash, tx, onStatus);
+    return this.sentTx(hash, rc, signed.ms);
+  }
+
+  private sentTx(hash: Hex, rc: any, signMs: number): SentTx {
     const frames: FrameReceipt[] = (rc.frameReceipts ?? []).map((f: any) => ({
       status: ["failed", "ok", "skipped"][Number(f.status)] as FrameReceipt["status"],
       gasUsed: BigInt(f.gasUsed),
@@ -666,8 +743,9 @@ export class QuazarWallet {
       success: frames.length > 0 && frames.every((f) => f.status === "ok"),
       frames,
       gasUsed: BigInt(rc.gasUsed),
-      signMs: signed.ms,
+      signMs,
       account: this.account,
+      payer: rc.payer as Address | undefined,
     };
   }
 
@@ -690,23 +768,35 @@ export class QuazarWallet {
     };
   }
 
-  /** Is the request still usable (the sender hasn't sent anything since)? */
-  async sponsorRequestState(r: SponsorRequest): Promise<"pending" | "done-or-stale"> {
+  /** Where a request stands: still waiting for the sponsor, paid (the sponsored tx is on chain),
+   *  or stale (the sender's nonce moved on with another tx: it can never be sent). */
+  async sponsorRequestState(r: SponsorRequest): Promise<"pending" | "paid" | "stale"> {
+    if (await this.rpc("eth_getTransactionReceipt", [sponsoredTxHash(r)])) return "paid";
     const nonce = BigInt(await this.rpc<Hex>("eth_getTransactionCount", [r.sender, "latest"]));
-    return nonce === BigInt(String(r.tx.nonceSeq).replace(/n$/, "")) ? "pending" : "done-or-stale";
+    return nonce === BigInt(String(r.tx.nonceSeq).replace(/n$/, "")) ? "pending" : "stale";
+  }
+
+  /** The sponsored tx of `r` once it is on chain (for the sender's activity), else null. */
+  async sponsoredReceipt(r: SponsorRequest): Promise<SentTx | null> {
+    const hash = sponsoredTxHash(r);
+    const rc = await this.rpc("eth_getTransactionReceipt", [hash]);
+    return rc ? this.sentTx(hash, rc, 0) : null;
   }
 
   /** As the sponsor (this wallet's account): pay the gas of `r`. The device is shown the
    *  sponsored tx and signs this account's approval: a tx calling recordSponsor(its sig hash)
    *  on the sender's account (the validation prefix may only read the sender's storage). Once
    *  that is mined, the sponsored tx goes out and this account pays its gas. */
-  async sponsor(r: SponsorRequest, onStatus?: (s: string) => void): Promise<SentTx> {
+  async sponsor(r: SponsorRequest, onStatus?: Progress): Promise<SentTx> {
     const me = await this.accountAddress();
     if (r.sponsor.toLowerCase() !== me.toLowerCase())
       throw new QuazarError(`This request is for sponsor ${r.sponsor}, not this account.`);
     if (r.chainId !== this.cfg.chainId) throw new QuazarError(`This request is for chain ${r.chainId}.`);
     const tx = txFromJson(r.tx);
-    if ((await this.sponsorRequestState(r)) !== "pending")
+    const state = await this.sponsorRequestState(r);
+    // already on chain: an earlier try stopped waiting for its block
+    if (state === "paid") return { ...(await this.sponsoredReceipt(r))! };
+    if (state !== "pending")
       throw new QuazarError("This request is no longer valid: the sender has sent another transaction since.");
     const hash = sigHash(tx);
     const approved = await this.call<boolean>(r.sender, accountAbi as Abi, "sponsoredBy", [hash, me]);
@@ -726,7 +816,8 @@ export class QuazarWallet {
       const a = await this.submit(approval, [signed.signature], signed, onStatus);
       if (!a.success) throw new QuazarError(`The approval failed in block ${a.blockNumber}.`);
       // the approval changed the sender's storage: send their tx in the next block (see waitFrameReceipt)
-      await this.nextBlock();
+      onStatus?.("Sending their transaction (you pay the gas): waiting for the next block...");
+      await this.nextBlock(onStatus?.signal);
     }
     onStatus?.("Sending their transaction (you pay the gas)...");
     return this.submit(tx, [r.senderSig], { ms: 0 }, onStatus);
@@ -743,27 +834,113 @@ export class QuazarWallet {
 
   /** ethrex can drop a frame tx from the pool (e.g. sent in the slot its sender was created):
    *  re-send the same signed bytes until it is mined. */
-  private async waitFrameReceipt(raw: Hex, hash: Hex): Promise<any> {
-    for (let attempt = 0; attempt < 4; attempt++) {
-      for (let i = 0; i < 40; i++) {
+  private async waitFrameReceipt(raw: Hex, hash: Hex, tx: FrameTx, onStatus?: Progress): Promise<any> {
+    const signal = onStatus?.signal;
+    const deadline = Date.now() + RECEIPT_TIMEOUT_MS;
+    const started = Date.now();
+    let resent = 0;
+    let rpcErrors = 0;
+    const say = () => {
+      const s = Math.round((Date.now() - started) / 1000);
+      onStatus?.(`Sent ${hash.slice(0, 10)}..., waiting for a block (${s} s${resent ? `, re-sent ${resent}x` : ""})...`);
+    };
+    while (Date.now() < deadline) {
+      checkStopped(signal);
+      try {
         const rc = await this.rpc("eth_getTransactionReceipt", [hash]);
         if (rc) return rc;
-        if (!(await this.rpc("eth_getTransactionByHash", [hash]))) break;
-        await sleep(1000);
+        const inPool = await this.rpc("eth_getTransactionByHash", [hash]);
+        rpcErrors = 0;
+        if (!inPool) {
+          // dropped: ethrex evicts a frame tx sent in the slot its sender was created or funded, or whose sender's
+          // state changed in the block being built (e.g. a sponsor's approval just written to it). If the nonce
+          // moved on, another tx took its place and it can never be mined; else re-send it in the next block.
+          const nonce = BigInt(await this.rpc<Hex>("eth_getTransactionCount", [tx.sender, "latest"]));
+          if (nonce > tx.nonceSeq) {
+            const late = await this.rpc("eth_getTransactionReceipt", [hash]);
+            if (late) return late;
+            throw new QuazarError(`Transaction ${hash.slice(0, 10)}... was replaced: the account sent another transaction with its nonce.`);
+          }
+          await this.nextBlock(signal);
+          const rc2 = await this.rpc("eth_getTransactionReceipt", [hash]);
+          if (rc2) return rc2;
+          try {
+            await this.rpc("eth_sendRawTransaction", [raw]);
+          } catch (e: any) {
+            // "already known" is fine; anything else (the tx no longer validates) won't get better by waiting
+            if (e?.code !== RPC_UNREACHABLE && !/already|known/i.test(e?.message ?? "")) throw new QuazarError(`The devnet refused the transaction again: ${e.message}`);
+          }
+          resent++;
+        }
+      } catch (e: any) {
+        // a devnet that hiccups (timeouts) is retried; it gives up after a few in a row
+        if (!(e instanceof QuazarError) || e.code !== RPC_UNREACHABLE || ++rpcErrors >= 5) throw e;
       }
-      // dropped: ethrex evicts a frame tx whose sender's state changed in the block being built
-      // (e.g. just funded, or a sponsor's approval just written to it). Re-send in a new block.
-      await this.nextBlock();
-      const rc = await this.rpc("eth_getTransactionReceipt", [hash]);
-      if (rc) return rc;
-      await this.rpc("eth_sendRawTransaction", [raw]).catch(() => undefined);
+      say();
+      await sleep(1000, signal);
     }
-    throw new QuazarError(`transaction ${hash} was not mined`);
+    throw new QuazarError(
+      `Transaction ${hash.slice(0, 10)}... was not mined within ${RECEIPT_TIMEOUT_MS / 1000} s. If it is mined later, it shows up in Activity.`,
+    );
   }
 
-  private async nextBlock() {
+  /** Wait (at most ~20 s) until the chain is past the current block. */
+  private async nextBlock(signal?: AbortSignal) {
     const start = BigInt(await this.rpc<Hex>("eth_blockNumber"));
-    for (let i = 0; i < 40 && BigInt(await this.rpc<Hex>("eth_blockNumber")) <= start; i++) await sleep(500);
+    for (let i = 0; i < 40; i++) {
+      checkStopped(signal);
+      if (BigInt(await this.rpc<Hex>("eth_blockNumber")) > start) return;
+      await sleep(500, signal);
+    }
+  }
+
+  // ------------------------------------------------------------ activity from the chain
+
+  /** The frame txs in blocks `from..to` sent or paid for by any of `accounts` (EIP-8141 receipts name the payer). */
+  async scanFrameTxs(from: bigint, to: bigint, accounts: Address[]): Promise<ChainTx[]> {
+    const mine = new Set(accounts.map((a) => a.toLowerCase()));
+    const out: ChainTx[] = [];
+    for (let b = from; b <= to; b += 50n) {
+      const end = b + 49n < to ? b + 49n : to;
+      const nums: bigint[] = [];
+      for (let n = b; n <= end; n++) nums.push(n);
+      const blocks = await this.rpcBatch<any>(nums.map((n) => ["eth_getBlockByNumber", [toHex(n), true]]));
+      const frameTxs = blocks.flatMap((blk) =>
+        (blk?.transactions ?? []).filter((t: any) => t && typeof t === "object" && Array.isArray(t.frames)).map((t: any) => ({ t, blk })),
+      );
+      if (!frameTxs.length) continue;
+      const rcs = await this.rpcBatch<any>(frameTxs.map(({ t }) => ["eth_getTransactionReceipt", [t.hash]]));
+      frameTxs.forEach(({ t, blk }, i) => {
+        const rc = rcs[i];
+        if (!rc) return;
+        const fromA = String(t.from ?? t.sender ?? "").toLowerCase();
+        const payer = String(rc.payer ?? fromA).toLowerCase();
+        if (!mine.has(fromA) && !mine.has(payer)) return;
+        const frames: any[] = rc.frameReceipts ?? [];
+        out.push({
+          hash: t.hash,
+          blockNumber: BigInt(t.blockNumber ?? blk.number),
+          time: Number(BigInt(blk.timestamp ?? "0x0")) * 1000,
+          from: fromA as Address,
+          payer: payer as Address,
+          success: frames.length > 0 && frames.every((f) => Number(f.status) === 1),
+          calls: t.frames
+            .filter((f: any) => Number(f.mode) !== MODE.VERIFY)
+            .map((f: any) => ({ to: f.target ?? null, value: BigInt(f.value ?? "0x0"), data: (f.data ?? "0x") as Hex })),
+        });
+      });
+    }
+    return out;
+  }
+
+  /** The latest block number and the genesis hash (to notice a restarted devnet). */
+  async chainHead(): Promise<{ number: bigint; genesis: Hex }> {
+    const [n, g] = await this.rpcBatch<any>([
+      ["eth_blockNumber", []],
+      ["eth_getBlockByNumber", ["0x0", false]],
+    ]);
+    if (n === undefined || !g) throw new QuazarError("Can't read the devnet's head.", RPC_UNREACHABLE);
+    return { number: BigInt(n), genesis: g.hash };
   }
 
   // ------------------------------------------------------------ messages (ERC-1271 on the account)
