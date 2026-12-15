@@ -113,8 +113,7 @@ addresses to `companion/packages/core/src/devnet.json`). Chain ID 3151908, endpo
 - Signing waits on an approval screen (60 s timeout), then the PIN. `tools/quazar_display.py
   [--emu]` draws the screen + Approve/Reject and is the bridge to the device on 127.0.0.1:7620;
   the client and `dabao-tx.mjs` go through it by default. The chip renders the screen
-  (`screen.rs`, embedded-graphics, 240x240, 16-colour palette, for the target 1.54" ST7789 SPI
-  panel; seven-segment digits for numbers; `Screen` enum: Idle / Approval / Result); the window
+  (`screen.rs`, embedded-graphics, 240x280 (the whole glass of the 1.69" ST7789 panel), 16-colour palette; seven-segment digits for numbers; `Screen` enum: Idle / Approval / Result); the window
   only maps palette indices to pixels. DISPLAY_POLL / DISPLAY_INPUT carry RLE rows y0..y1 (only
   changed rows when the window has the last frame) + palette. Preview: `QUAZAR_SCREENS=dir
   cargo test --release dump_screens`. On-screen REJECT / APPROVE are labels for two physical
@@ -192,8 +191,13 @@ addresses to `companion/packages/core/src/devnet.json`). Chain ID 3151908, endpo
   (`Permutation::permute_many_lanes` / `chains`) through the pool (`pool.rs`): the CPU assembly kernel
   (`crates/keccak-fast`), the engine and **three** BIO cores (`biopool.rs`, FIFO0..2, claimed per signature), about
   2.3-2.6 s per signature on the board (≈1.7 s of it in batches; 14.3 us/permutation is the pure-chain rate of
-  `benchmarking/`, the signature's small batches and serial parts can't reach it). The first signature after a restart
-  takes about 30 s more: it builds that account's top tree (565,000 permutations, CPU only) once per restart.
+  `benchmarking/`, the signature's small batches and serial parts can't reach it). Key builds (the top tree, 565,000
+  permutations, once per account per restart): with a stored public-key record the pool builds it (~13-17 s) and
+  `Signer::prepare_checked` keeps it only if its public key equals the record, else the CPU builds it (~40 s; also the
+  first build of a brand-new account). The worker builds the current account's key (`idle_path`, moved by SET_HOME)
+  ahead, after boot (on the boot screen) and after each request (`App::prebuild`). Heap: Xous caps a process at 512 KiB;
+  `main` raises it to 1 MiB (AdjustProcessLimit) because two cached keys + 280-row frames + batches peak ~640 KiB
+  (going over the cap aborted the app: the multi-account freeze).
   Pool safety: `biopool::give` holds back a job's last word until the core has read the rest (waiting for level 0
   after the whole job raced with the result and dropped the BIO cores); a unit holding a job over 300 ms is left out
   and its work requeued; the loop yields while it only waits (a stalled unit used to spin it forever and freeze the

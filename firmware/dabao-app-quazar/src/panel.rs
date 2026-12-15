@@ -309,26 +309,15 @@ pub fn status() -> String {
     STATUS.lock().map(|g| if g.is_empty() { "not started".into() } else { g.clone() }).unwrap_or_default()
 }
 
-const TEST_FILLS: [(&str, u16); 4] = [("red", 0xF800), ("green", 0x07E0), ("blue", 0x001F), ("white", 0xFFFF)];
-const TEST_FILL_MS: u64 = 700;
-const TEST_ROUNDS: usize = 2;
-
-fn colour_test(mut fill: impl FnMut(u16)) {
-    for round in 1..=TEST_ROUNDS {
-        for (name, rgb) in TEST_FILLS {
-            set_status(format!("colour test {round}/{TEST_ROUNDS}: {name}"));
-            fill(rgb);
-            std::thread::sleep(Duration::from_millis(TEST_FILL_MS));
-        }
-    }
+/// Black before the first frame (the boot screen), instead of whatever the panel's memory held.
+fn clear(mut fill: impl FnMut(u16)) {
     fill(0x0000);
 }
 
 fn run_bio(mut panel: BioPanel) -> ! {
     set_status("BIO: ST7789 init");
     panel.init();
-    set_status("BIO: colour test");
-    colour_test(|rgb| panel.fill(rgb));
+    clear(|rgb| panel.fill(rgb));
     panel.restore_palette();
     let mut frames = 0u32;
     log::info!("panel: ST7789 on a BIO display engine (SPI {} MHz), buttons on a BIO button engine", BIO_SCK_HZ / 1_000_000);
@@ -374,8 +363,7 @@ pub fn spawn() {
             };
             set_status(format!("{bio_err}; uDMA: ST7789 init"));
             panel.init();
-            set_status(format!("{bio_err}; uDMA: colour test"));
-            colour_test(|rgb| panel.fill(rgb));
+            clear(|rgb| panel.fill(rgb));
             set_status(format!("{bio_err}; uDMA: running"));
             log::info!("panel: ST7789 240x{} on SPI2, buttons on PB{BTN_LEFT} / PB{BTN_RIGHT}", bioproto::PANEL_ROWS);
             let mut shown: Option<(u32, Frame)> = None;

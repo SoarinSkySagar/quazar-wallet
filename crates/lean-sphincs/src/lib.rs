@@ -68,7 +68,7 @@ pub const VERIFY_HASHES: u32 = 812;
 pub const KEYGEN_PERMUTATIONS: u32 = 565_000;
 
 /// One-time keys built together when a tree is made (their chains go to the backend as one batch).
-const KEY_BATCH: usize = 16;
+const KEY_BATCH: usize = 8;
 /// Trials per batch in the counter and randomizer searches (the least winner is still the one taken).
 const SEARCH_BATCH: u32 = 24;
 /// FORS leaves hashed per batch.

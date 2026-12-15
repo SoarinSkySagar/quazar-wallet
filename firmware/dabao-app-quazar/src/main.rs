@@ -176,6 +176,7 @@ impl Keccak {
         let us = t0.elapsed().as_micros() as u32;
         pool::stat(0, 1);
         pool::stat(1, us);
+        pool::heap_sample();
         pool::STATS[9].fetch_max(us, Ordering::Relaxed);
         let after = PERMS.load(Ordering::Relaxed);
         if after / LOG_EVERY != before / LOG_EVERY {
@@ -258,6 +259,8 @@ enum SignWhat {
 }
 
 struct App {
+    /// Until the first `prebuild` after a start: a key built then shows on the boot screen.
+    booting: bool,
     signer: Signer<Keccak>,
     sig: Box<[u8; SIG_LEN]>,
     origin: storage::SeedOrigin,
@@ -338,6 +341,57 @@ impl App {
         ui::ui().end_working();
         self.save_pk(path);
         pk
+    }
+
+    /// Build `path`'s key with the hashing pool (`engine` >= 2: CPU, engine and BIO cores; about 3x faster than the
+    /// CPU alone) when its public key is already known (`Signer::prepare_checked` compares the result with it). A
+    /// key whose public key isn't known yet, or a result that differs, is left to `Signer::prepare` on the CPU.
+    fn prepare_fast(signer: &mut Signer<Keccak>, path: KeyPath, engine: u8) -> Result<(), Error> {
+        if engine < 2 || signer.is_ready(path) || signer.known_public_key(path).is_none() || !signer.perm_mut().has_hw() {
+            return Ok(());
+        }
+        signer.perm_mut().select(2);
+        let r = signer.prepare_checked(path);
+        signer.perm_mut().release();
+        match r {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                log::error!("key of {path:?} built with the hashing pool differs from the stored public key: building it on the CPU");
+                pool::stat(19, 1);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Between requests: build the current account's key (`idle_path`) ahead of its first signature, so that
+    /// signature doesn't wait for it. Only with a known public key to check against; a request that arrives
+    /// meanwhile waits (the host sees PENDING / BUSY), and a signature would have built the key anyway.
+    fn prebuild(&mut self) {
+        let booting = std::mem::take(&mut self.booting);
+        let path = self.idle_path;
+        if !self.wallet_set || self.tw.tripped || self.signer.is_ready(path) || self.signer.known_public_key(path).is_none() {
+            return;
+        }
+        if !self.signer.perm_mut().has_hw() {
+            return;
+        }
+        JOB.store(6, Ordering::Relaxed);
+        let t = Instant::now();
+        let start = PERMS.load(Ordering::Relaxed);
+        let which = format!("Account {}", path.account + 1);
+        // the first one after a start stays on the boot screen ("Booting", with its progress); later ones (another
+        // account chosen in the app) get the KEY screen
+        if booting {
+            ui::ui().show_boot_progress(start, quazar_lean_sphincs::KEYGEN_PERMUTATIONS);
+        } else {
+            ui::ui().show_working_since("KEY", vec![format!("Preparing {which}"), "Once per account, per start".into()], start, quazar_lean_sphincs::KEYGEN_PERMUTATIONS);
+        }
+        let r = Self::prepare_fast(&mut self.signer, path, 2);
+        ui::ui().end_working();
+        self.refresh_idle(path);
+        JOB.store(0, Ordering::Relaxed);
+        log::info!("{which}'s key built ahead in {} ms ({:?}, ready: {})", t.elapsed().as_millis(), r, self.signer.is_ready(path));
     }
 
     /// Take the stored public keys of every account back (two hashes each, no key generation).
@@ -474,7 +528,7 @@ impl App {
             // the key is built on the CPU, before switching to a hash engine: the public key
             // the signature is checked against never comes from the engine
             let t = Instant::now();
-            let r = signer.prepare(path).and_then(|()| {
+            let r = App::prepare_fast(signer, path, engine).and_then(|()| signer.prepare(path)).and_then(|()| {
                 signer.perm_mut().select(engine);
                 let r = match what {
                     SignWhat::Tx(h) => signer.sign_frame_tx(path, h, sig),
@@ -939,7 +993,7 @@ impl App {
             log::warn!("SET_HOME: the app's address for account {} is not this device's", account + 1);
         }
         self.home = Some((account, screen::Home { balance: Some(balance), address: Some(address), address_ok, app_seen: true, asset: None }));
-        self.refresh_idle(KeyPath::new(account, self.idle_path.generation));
+        self.show_account(account);
         protocol::response(Status::Ok, &[address_ok.map_or(2, |ok| ok as u8)])
     }
 
@@ -984,8 +1038,20 @@ impl App {
             let symbol = String::from_utf8_lossy(symbol).into_owned();
             self.asset = Some((account, screen::AssetView { symbol, decimals, amount }));
         }
-        self.refresh_idle(KeyPath::new(account, self.idle_path.generation));
+        self.show_account(account);
         protocol::response(Status::Ok, &[])
+    }
+
+    /// The app shows `account` now (SET_HOME / SET_ASSET). If that's another account whose key isn't built yet, the
+    /// device builds it first, on its own KEY screen, and shows the account after: its first signature is then as
+    /// quick as any other.
+    fn show_account(&mut self, account: u32) {
+        let path = KeyPath::new(account, self.idle_path.generation);
+        if path != self.idle_path {
+            self.idle_path = path;
+            self.prebuild();
+        }
+        self.refresh_idle(path);
     }
 
     fn refresh_idle(&mut self, path: KeyPath) {
@@ -1742,6 +1808,7 @@ impl transport::Handler for Dispatcher {
         }
         // development: the pool's counters (pool::STATS), JOB and PERMS
         if body[1] == protocol::CMD_STATS {
+            pool::heap_sample();
             let mut p = vec![JOB.load(Ordering::Relaxed)];
             p.extend_from_slice(&PERMS.load(Ordering::Relaxed).to_be_bytes());
             for st in pool::STATS.iter() {
@@ -1788,10 +1855,29 @@ impl transport::Handler for Dispatcher {
     }
 }
 
+/// Heap cap asked for at start. Xous caps a process heap at 512 KiB; two cached signing keys (~37 KiB each), the
+/// screen frames and the pool's batch buffers together went over it while a second account's key was built, and the
+/// app aborted (USB up, nothing answering).
+#[cfg(target_os = "xous")]
+const HEAP_CAP: usize = 1024 * 1024;
+
 fn main() -> ! {
     log_server::init_wait().unwrap();
     log::set_max_level(log::LevelFilter::Info);
     log::info!("{VERSION}, PID {}", xous::process::id());
+    // index 1: the heap maximum; asking with `current` 0 changes nothing and returns it
+    #[cfg(target_os = "xous")]
+    {
+        let cap = |cur: usize, new: usize| match xous::rsyscall(xous::SysCall::AdjustProcessLimit(1, cur, new)) {
+            Ok(xous::Result::Scalar2(_, v)) => Some(v),
+            _ => None,
+        };
+        if let Some(cur) = cap(0, 0) {
+            let now = if cur < HEAP_CAP { cap(cur, HEAP_CAP).unwrap_or(cur) } else { cur };
+            log::info!("heap cap {cur} -> {now} bytes");
+            pool::STATS[18].store(now as u32, Ordering::Relaxed);
+        }
+    }
 
     let (to_worker, worker_rx) = mpsc::channel::<Vec<u8>>();
     let (worker_tx, from_worker) = mpsc::channel::<Vec<u8>>();
@@ -1863,6 +1949,7 @@ fn main() -> ! {
                 clear_root: None,
                 tw: tripwire::State::default(),
                 wire: None,
+                booting: true,
             };
             app.tw = tripwire::State::load(&mut app.store);
             JOB.store(6, Ordering::Relaxed);
@@ -1890,6 +1977,8 @@ fn main() -> ! {
             app.refresh_idle(KeyPath::new(0, 0));
             worker_tx.send(protocol::response(Status::Ok, b"boot key ready")).ok();
             loop {
+                // the current account's key, ahead of its first signature (does nothing once it is built)
+                app.prebuild();
                 // while nothing is asked, the wire is tested every few seconds
                 match worker_rx.recv_timeout(TRIPWIRE_EVERY) {
                     Ok(body) => {

@@ -8,7 +8,7 @@ checks the signature on chain and APPROVEs.
 **Status (2026-12-15):** the wallet runs end to end on the Dabao with the real ST7789 and two buttons (`SCREEN=panel`):
 create or restore a wallet on the device, PIN, accounts, sends and batches, gas sponsorship, multisig, personal_sign /
 EIP-712 / Sign-In with Ethereum, and ERC-7730 clear signing, with the demo dApp and the Chrome extension. A signature
-takes about 6 s; `benchmarking/` shows the chip's hashing at 14.3 us per permutation. The unchecked boxes in M1 to M3
+takes about 3.5 s (CPU, engine and three BIO cores together); `benchmarking/` shows the chip's hashing at 14.3 us per permutation. The unchecked boxes in M1 to M3
 below are historical: the work they describe was done differently (stateless signing, the device decoding frame
 transactions in `firmware/dabao-app-quazar/src/frametx.rs`).
 
@@ -130,8 +130,9 @@ Each milestone ends with something demoable. Board-only steps are marked (board)
 - [x] Xous app `firmware/dabao-app-quazar` (dev: test seed, RAM counter), USB HID + emulator,
       live job progress; C12 signs on the chip and verifies (6.1 s software Keccak)
 - [x] Combohash engine as Keccak-f[1600] (layout found on silicon) and **engine + CPU parallel
-      hashing**: about 6 s per leanSPHINCS signature (n = 18, ~77,000 permutations); the first signature
-      after a restart builds the account's top tree (about 40 s, a KEY screen on the device)
+      hashing**, then the pool (CPU asm kernel + engine + three BIO cores): about 3.5 s per leanSPHINCS
+      signature (n = 18, ~77,000 permutations); the account's top tree is built ahead (~15 s, on the boot
+      screen or a KEY screen when the app switches account), checked against the stored public key
 - [ ] Paced HID replies work around usb-bao1x dropping unread reports; fix upstream (retry)
 - [x] Keccak engine driver (combohash func 6), validated on the board, benchmarked (81 µs vs
       70 µs software per permutation; the win is overlap with the CPU)
@@ -148,9 +149,9 @@ Each milestone ends with something demoable. Board-only steps are marked (board)
 - [x] Accounts 1..8 from one seed (companion switcher) and key rotation: `rotateKey` to the
       next generation, verified on the device against its own next key; last 16 signatures of
       each key reserved for rotation (`keypolicy.rs`); companion warns from 75% used
-- [x] Screen design for the target panel, rendered on the chip (240x240, 16-colour palette,
+- [x] Screen design for the target panel, rendered on the chip (240x280, 16-colour palette,
       seven-segment amounts, coloured results; vdisplay gets RLE row updates)
-- [x] Real display: **1.54" 240x240 ST7789 IPS over SPI2** (PC0 clk, PC1 data, PC2 DC, PC3 CS,
+- [x] Real display: **1.69" 240x280 ST7789 IPS over SPI2** (PC0 clk, PC1 data, PC2 DC, PC3 CS,
       PB4 reset, PB5 backlight, 3V3); ST7789 driver on the bao1x SPIM (as `sh1107.rs`); replaces
       the `vdisplay` backend (which then stays dev-only)
 - [x] Two physical buttons on free GPIO pins (PB1 / PB2, polled by the CPU in the SPI2 panel build): **Approve** and **Reject** (the on-board RESET

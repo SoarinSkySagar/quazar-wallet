@@ -369,3 +369,37 @@ fn a_public_key_record_of_another_seed_or_path_or_damage_is_refused() {
     assert!(!b.remember_public_key_record(path, &[0u8; 32]));
     assert!(b.known_public_key(path).is_none());
 }
+
+/// A wrong-result backend: every permutation flips a bit of lane 3 (a unit that computes something wrong).
+struct Faulty;
+impl Permutation for Faulty {
+    fn permute(&mut self, s: &mut [u64; 25]) {
+        SoftKeccak.permute(s);
+        s[3] ^= 1;
+    }
+}
+
+#[test]
+fn checked_key_build_keeps_only_the_known_key() {
+    let path = KeyPath::new(0, 0);
+    // the stored record of a key built on the trusted backend
+    let mut trusted = signer(Policy::default());
+    let pk = trusted.public_key(path);
+    let record = trusted.public_key_record(path).unwrap();
+    // nothing known yet: nothing built
+    let mut s = signer(Policy::default());
+    assert!(!s.prepare_checked(path).unwrap());
+    assert!(!s.is_ready(path));
+    // with the record: built and kept, and it signs under the stored key
+    assert!(s.remember_public_key_record(path, &record));
+    assert!(s.prepare_checked(path).unwrap());
+    assert!(s.is_ready(path));
+    let mut sig = sig_buf();
+    let signed = s.sign_frame_tx(path, FrameTxSigHash::from_host_unverified([7; 32]), &mut sig).unwrap();
+    assert!(verify(&mut Ctx::new(SoftKeccak), &pk, &message_of(&signed.digest), &sig[..]));
+    // a backend that computes wrong: the key is refused, nothing kept
+    let mut f = Signer::new(Faulty, seed(), Policy::default());
+    assert!(f.remember_public_key_record(path, &record));
+    assert!(!f.prepare_checked(path).unwrap());
+    assert!(!f.is_ready(path));
+}

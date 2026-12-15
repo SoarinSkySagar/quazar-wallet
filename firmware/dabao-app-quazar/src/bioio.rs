@@ -154,7 +154,7 @@ fn expected_bits(bytes: &[(bool, u8)]) -> Vec<bool> {
 /// Content check: the display engine's SPI output, recorded bit by bit by the capture core,
 /// against the model (`bioproto`, itself equal to the uDMA driver's bytes).
 fn display_content(fifos: &mut Fifos, sck_hz: u32) -> Result<String, String> {
-    let frame = crate::screen::render(&crate::screen::Screen::Boot, 0, 60);
+    let frame = crate::screen::render(&crate::screen::Screen::Boot { phase: 0, permille: None }, 0, 60);
     let mut words = bioproto::palette_words();
     words.extend(bioproto::rows_words(&frame, 30, 32));
     let expect = bioproto::wire_bytes(&words);
@@ -207,7 +207,7 @@ fn display_content(fifos: &mut Fifos, sck_hz: u32) -> Result<String, String> {
 /// Speed check: 40 rows of pixels (~19 KB on the wire) through the display engine alone,
 /// timed until it echoes a sync word, i.e. until the last bit is out.
 fn display_speed(fifos: &mut Fifos, sck_hz: u32) -> Result<String, String> {
-    let frame = crate::screen::render(&crate::screen::Screen::Boot, 0, 60);
+    let frame = crate::screen::render(&crate::screen::Screen::Boot { phase: 0, permille: None }, 0, 60);
     let mut words = bioproto::palette_words();
     words.extend(bioproto::rows_words(&frame, 60, 100));
     let bytes = bioproto::wire_bytes(&words).len();

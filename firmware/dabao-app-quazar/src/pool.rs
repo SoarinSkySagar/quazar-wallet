@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 /// A unit holding one job longer than this has stopped answering (a 16-step chain takes about 2 ms on a BIO core):
 /// its job goes back to the queue and the unit is left out, instead of the batch waiting for it forever.
 #[cfg(target_os = "xous")]
-const UNIT_DEADLINE: Duration = Duration::from_millis(300);
+const UNIT_DEADLINE: Duration = Duration::from_millis(1000);
 /// The clock is a call to the timer service (~20 us): look at it every this many loop passes, not every pass.
 #[cfg(target_os = "xous")]
 const CHECK_EVERY: u64 = 2048;
@@ -39,8 +39,18 @@ const YIELD_EVERY: u64 = 16;
 /// Diagnostics, read with STATS (0x45, answered on the USB thread): 0 batches, 1 us in batches, 2 CPU perms,
 /// 3 engine perms, 4 BIO perms, 5 us claiming the BIO cores, 6 BIO pool failures, 7 single permutes (outside
 /// batches), 8 pool loop passes (a heartbeat), 9 longest batch us, 10 signatures, 11 us of the last signature,
-/// 12 BIO claims, 13 yields, 14 engine stalls, 15 BIO core stalls
-pub static STATS: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
+/// 12 BIO claims, 13 yields, 14 engine stalls, 15 BIO core stalls, 16 heap bytes now, 17 heap peak, 18 heap cap
+pub static STATS: [AtomicU32; 20] = [const { AtomicU32::new(0) }; 20];
+
+/// The process heap now (the device: Xous's heap is grown with IncreaseHeap and capped per process), into STATS.
+pub fn heap_sample() {
+    #[cfg(target_os = "xous")]
+    if let Ok(r) = xous::increase_heap(0, xous::MemoryFlags::R | xous::MemoryFlags::W) {
+        let n = r.len() as u32;
+        STATS[16].store(n, Ordering::Relaxed);
+        STATS[17].fetch_max(n, Ordering::Relaxed);
+    }
+}
 pub fn stat(i: usize, v: u32) {
     STATS[i].fetch_add(v, Ordering::Relaxed);
 }
@@ -192,8 +202,17 @@ pub fn run(units: &mut Units, work: &mut Work, cancel: &AtomicBool, perms: &Atom
         #[cfg(target_os = "xous")]
         if iter.is_multiple_of(CHECK_EVERY) {
             let now = Instant::now();
+            // This thread itself was away (other threads, other processes): the units' clocks start again, they
+            // can't be blamed for time nobody was looking. Only a unit that still has no result after a deadline
+            // of this loop actually running is left out.
+            let away = now - last_check > UNIT_DEADLINE / 2;
             last_check = now;
-            if let Some((i, _)) = eng {
+            if away {
+                eng_since = now;
+                bio_since.iter_mut().for_each(|t| *t = now);
+            }
+            let eng_done = units.hw.as_ref().is_some_and(|hw| hw.is_done());
+            if let Some((i, _)) = eng.filter(|_| !away && !eng_done) {
                 if now - eng_since > UNIT_DEADLINE {
                     log::error!("combohash engine stopped answering: its work goes to the other units");
                     queue.push_front(i);
@@ -203,8 +222,9 @@ pub fn run(units: &mut Units, work: &mut Work, cancel: &AtomicBool, perms: &Atom
                 }
             }
             if let Some(bio) = units.bio.as_mut() {
+                let lv = bio.levels();
                 for s in 0..bio_busy.len() {
-                    if bio_busy[s].is_some() && now - bio_since[s] > UNIT_DEADLINE && !bio.failed {
+                    if !away && bio_busy[s].is_some() && now - bio_since[s] > UNIT_DEADLINE && !bio.failed && !bio.done(lv, s) {
                         log::error!("BIO core in slot {s} stopped answering: the BIO cores are left out");
                         bio.failed = true;
                         stat(15, 1);

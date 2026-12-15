@@ -12,8 +12,8 @@ hashing hardware work at the same time on the same job and reports how fast they
 
 The job is the one a leanSPHINCS signature is made of: hash chains of the shape `P | ADRS | x` (one Keccak block per
 step, the first 18 bytes of the result being the next `x`). A signature is about 77,000 permutations, so this rate
-is about 1.1 s of hashing per signature; the wallet in this repository (about 6 s per signature) hashes them one at a
-time or in engine + CPU pairs. The results of a run are checked against the reference implementation before the timed
+is about 1.1 s of hashing per signature; the wallet in this repository uses the same method (the CPU, the engine and
+three BIO cores) at about 3.5 s per signature: small batches and serial steps keep it from the pure-chain rate. The results of a run are checked against the reference implementation before the timed
 run, so a unit that computed something wrong shows up as "DO NOT MATCH".
 
 ## How it gets there
@@ -76,7 +76,7 @@ and compared (the first versions did; the current signer signs once, so those ti
 |---|---|---|---|---|
 | Public key / signature | two 16-byte values / 6,512 B | 32 B / 7,740 B | 36 B / 5,646 B | 2,592 B / 4,627 B (FIPS 204) |
 | Hashing for one signing pass | about 36,600 keccak256 calls | about 245,000 permutations (key build 271,000) | about 77,000 permutations (key build 565,000) | not hash-based (lattice arithmetic) |
-| **Signing on the Baochip** | **hardened, two passes: 6.07 s CPU, 6.84 s engine alone, 4.16 s engine + CPU pairs**, 38.2 s on one BIO core in C (2026-11-12) | **hardened, two passes (about 490,000 permutations): 25.5 s** with the engine + CPU pairs; the top tree took 22.5 s at boot (2026-11-15) | **about 6 s** one pass, pairs (this repository's wallet); **about 3 s** with the pool of this folder wired into the signer; **1.1 s of hashing** at 14.3 µs a permutation | **not measured**: we never ran it on the board, and Qorebit's page gives no timings |
+| **Signing on the Baochip** | **hardened, two passes: 6.07 s CPU, 6.84 s engine alone, 4.16 s engine + CPU pairs**, 38.2 s on one BIO core in C (2026-11-12) | **hardened, two passes (about 490,000 permutations): 25.5 s** with the engine + CPU pairs; the top tree took 22.5 s at boot (2026-11-15) | about 6 s one pass, pairs (the wallet before the pool); **about 3.5 s** with the pool of this folder wired into the signer (this repository's wallet); **1.1 s of hashing** at 14.3 µs a permutation | **not measured**: we never ran it on the board, and Qorebit's page gives no timings |
 | **EVM verification** | about **235,000 to 276,000 gas** per signature (our Foundry runs: 235k to 256k at 1M optimizer runs; the lfglabs table lists 276k) | about **137,000 gas** per VERIFY frame, a constant 515 permutations | about **91,000 gas** per VERIFY frame, a constant 829 permutations (the verifier alone about 82,000) | **millions of gas in plain Solidity** (below); Qorebit verifies it in a chain precompile and publishes no gas figure |
 
 Notes:
@@ -102,6 +102,6 @@ Notes:
 14.3 µs is what this configuration measured on a Dabao in the larger benchmark firmware this folder was cut down from
 (the CPU assembly kernel, the engine and four BIO cores on 16-step chains, slice of four round pairs, results checked).
 This folder keeps only that configuration; it builds into flashable images, and the generator and kernel checks above
-pass. Run `keccak_bench.py` to see your own board's number. The same method wired into the wallet's signer gave about
-3 s per signature on the board (the rest is the code around the hashing, and key generation), but that integration is
-not part of this folder.
+pass. Run `keccak_bench.py` to see your own board's number. The same method is wired into the wallet's signer
+(`firmware/dabao-app-quazar/src/pool.rs`, three BIO cores): about 3.5 s per signature on the board, the rest being the
+code around the hashing and the signature's small batches.

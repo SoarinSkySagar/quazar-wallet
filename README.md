@@ -106,9 +106,10 @@ assert!(verify(&mut ctx, &pk, &message_of(&sig_hash), &sig[..]));
   tests use the crate's vectors, including the known answer, and flip every value of a signature).
 - **Hardware hook:** all hashing goes through `Permutation::permute(&mut [u64; 25])`, the one
   operation the Baochip-1x combohash SHA3 mode provides; independent hashes go in pairs
-  through `permute2`, so the engine and the CPU work in parallel (about 6 s per signature on the board; the
-  first signature after a restart also builds the account's top tree, about 40 s). `benchmarking/` holds the
-  firmware that reached 14.3 us per permutation with the CPU, the engine and four BIO cores hashing at once.
+  through `permute_many_lanes` / `chains`, so the CPU, the engine and three BIO cores work together (about 3.5 s
+  per signature on the board; the account's top tree, about 15 s, is built while the device boots or when the app
+  switches account). `benchmarking/` holds the firmware that reached 14.3 us per permutation with the CPU, the
+  engine and four BIO cores hashing at once.
 - **Fault checks** (in `quazar-signer`): every signature is verified with the signing engine
   and again on the CPU. Signatures are made once, not twice: the "grafting trees" attack (a
   glitch off the signing path gives a valid signature that makes a one-time key sign two

@@ -56,8 +56,8 @@ stand-in, not a trust boundary: the laptop draws it. With the real ST7789 and tw
 screen and the buttons are on the device and the bridge opens no window. Built with `--vdisplay=false` and no
 panel, the firmware refuses to sign.
 
-**The screen is rendered on the chip** (`src/screen.rs`, `embedded-graphics`) into a 240x240
-framebuffer with a 16-colour palette, laid out for the target panel: a **1.54" 240x240 ST7789
+**The screen is rendered on the chip** (`src/screen.rs`, `embedded-graphics`) into a 240x280
+framebuffer with a 16-colour palette, laid out for the whole glass of the panel: a **1.69" 240x280 ST7789
 IPS (SPI)**. Amounts and counters use seven-segment digits drawn as polygons; text uses the X11
 bitmap fonts. Screens: home (account, ETH balance and address from the app, the address checked against the device's own key), approval (send / contract call /
 deploy / message / typed data / test hash: amount large, full recipient address, fee, chain +
@@ -121,10 +121,11 @@ polls and prints a progress line, and warns if the count stops moving.
 
 ## Measured on a Dabao
 
-leanSPHINCS (n = 18, about 77,000 Keccak permutations per signature): **about 6 s per signature** with the engine and the
-CPU hashing in pairs, and about **40 s to build an account's top tree** (565,000 permutations on the CPU), once per
-account per restart (the device shows a KEY screen while it does; the first signature after a restart waits for
-it). Per permutation: CPU 70 µs, combohash engine 81 µs, engine + CPU in pairs about 42 µs effective. The
+leanSPHINCS (n = 18, about 77,000 Keccak permutations per signature): **about 3.5 s per signature** with the CPU, the
+engine and three BIO cores hashing together (`src/pool.rs`), and about **15 s to build an account's top tree** (565,000
+permutations) on the same units, kept only if its root matches the account's stored public key (otherwise, and for an
+account's very first key, about 40 s on the CPU). The tree is built ahead, once per account per restart: the current
+account's on the boot screen, another account's on a KEY screen when the app switches to it. Per permutation: CPU 70 µs, combohash engine 81 µs, engine + CPU in pairs about 42 µs effective. The
 fastest the chip has been made to go is in [`benchmarking/`](../../benchmarking): the CPU assembly kernel, the
 engine and four BIO cores on whole hash chains reach 14.3 µs per permutation.
 
@@ -172,8 +173,8 @@ checked in):
   showed its power-on level for a moment: a stray SCK edge the test caught).
 * **Signing screen:** after Approve and the PIN, a SIGNING screen shows a progress bar driven
   by the Keccak permutation count (~76k per hardened signature). Measured on the board,
-  signing takes about 6 s with the bar updating.
-* **Self-test** (`make bio-test`, CMD 0x12, not in a panel build): a capture core samples
+  signing takes about 3.5 s with the bar updating.
+* **Self-test** (`make bio-test`, CMD 0x12, firmware built with `--features bio-selftest`, not in a panel build): a capture core samples
   SCK/MOSI/DC at full speed and returns the bytes, compared with the model in
   `bioproto.rs` (itself checked against the uDMA driver's byte stream) at several SPI
   clocks; a drive core pulls the button pins low in timed patterns (tap, hold, bounce,

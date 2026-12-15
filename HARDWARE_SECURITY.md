@@ -27,7 +27,7 @@ what is not protected yet. The setup steps are in [walkthrough.md](walkthrough.m
 | Seed made on the chip | **TRNG** (true random number generator) | weak or host-chosen keys |
 | Seed sealed to the chip | **key store**: AES key wrap under a master key derived inside the chip | reading the seed out of storage; copying it to another chip |
 | Signing PIN attempts | **one-way counter** advanced before each check | guessing the PIN by cutting the power between tries |
-| Signing | **combohash engine** (Keccak) + CPU in parallel; **BIO core** | signing on a microcontroller taking tens of seconds (about 6 s on the board) |
+| Signing | **combohash engine** (Keccak), CPU and three **BIO cores** hashing together | signing on a microcontroller taking tens of seconds (about 3.5 s on the board) |
 | Fault-attack defence | engine and CPU cross-check each signature | glitched or faulty hashing leaking key material |
 | What you approve | screen **rendered on the chip**, decisions from its buttons (and **PROG**) | the laptop changing what the transaction says |
 | Screen and buttons as custom I/O | **BIO cores**: a display engine (palette/run decoding + SPI) and a button engine (1 ms sampling, debounce, hold time); they pass the board's self-test, but the panel build in use drives the screen through the chip's SPI2 and polls the buttons from the CPU | the trusted path stalling or missing presses while the CPU signs; glitches registering as presses |
@@ -145,12 +145,14 @@ and kept in memory. The work runs on several parts of the chip:
 | **engine + CPU in parallel** | the signer hashes two independent inputs at once, one on each | ~42 µs effective |
 | **BIO core** (PicoRV32) | Keccak in C on a separate small core, a second, independent piece of silicon | 492 µs |
 
-What the signer in this repository does, measured on the board: a signature takes about **6 s** with the engine and
-the CPU working in pairs, and building an account's top tree takes about **40 s** on the CPU (565,000 permutations).
-The tree is kept in memory, so the first signature after a restart pays for it once per account (the device shows a
-KEY screen while it builds). The device starts signing as soon as a request arrives, behind the approval and PIN
-screens, and releases the signature only after Approve and the right PIN (a reject, a timeout or a wrong PIN cancels
-the work), so the time you spend reading and pressing counts toward those 6 s.
+What the signer in this repository does, measured on the board: a signature takes about **3.5 s** with the CPU, the
+engine and three BIO cores hashing together, and building an account's top tree (565,000 permutations) takes about
+**15 s** on the same units. The tree is kept in memory and built ahead: the current account's while the device boots,
+another account's on a KEY screen when the app switches to it, so a first signature waits for none. A tree built on
+the hardware units is kept only if its root matches the account's stored public key; otherwise (and for an account's
+very first key, about **40 s**) it is built on the CPU alone. The device starts signing as soon as a request arrives,
+behind the approval and PIN screens, and releases the signature only after Approve and the right PIN (a reject, a
+timeout or a wrong PIN cancels the work), so the time you spend reading and pressing counts toward those 3.5 s.
 
 The firmware in `benchmarking/` shows how far the same chip goes with everything working at once: the CPU running
 a hand-scheduled assembly kernel (58 µs a permutation, 46 µs for the rounds alone), the combohash engine, and **all

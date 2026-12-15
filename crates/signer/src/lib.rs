@@ -232,6 +232,25 @@ impl<P: Permutation> Signer<P> {
         self.key(path).map(|_| ())
     }
 
+    /// Build `path`'s key with the backend as it is set now (e.g. hardware units, faster than the CPU) and keep it
+    /// only if its public key is the one already known for `path` (a stored record, or an earlier build): a unit
+    /// that computed something wrong can't change the key signatures are checked against. `Ok(true)` when the key
+    /// is ready; `Ok(false)` when nothing is known to check against or the result differs (nothing kept: build it
+    /// with [`prepare`](Self::prepare) on a trusted backend instead).
+    pub fn prepare_checked(&mut self, path: KeyPath) -> Result<bool, Error> {
+        if self.is_ready(path) {
+            return Ok(true);
+        }
+        let Some(known) = self.known_public_key(path) else { return Ok(false) };
+        let sk = try_derive_signing_key(&mut self.ctx, &self.seed, path).ok_or(Error::Cancelled)?;
+        if sk.public_key() != known {
+            return Ok(false);
+        }
+        self.cached.truncate(KEY_CACHE - 1);
+        self.cached.insert(0, (path, sk));
+        Ok(true)
+    }
+
     /// The public key of `path` if it was built since the seed was set (no hashing).
     pub fn known_public_key(&self, path: KeyPath) -> Option<PublicKey> {
         self.pks.iter().find(|(p, _)| *p == path).map(|(_, k)| *k)

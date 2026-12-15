@@ -1,6 +1,6 @@
 //! On-chip rendering of the device screen.
 //!
-//! The screen is a **240x240 colour panel** (ST7789-class TFT) drawn with a 16-colour palette:
+//! The screen is a **240x280 colour panel** (ST7789-class TFT) drawn with a 16-colour palette:
 //! one palette index per pixel, rendered here on the Baochip with `embedded-graphics`.
 //!
 //! * now (`vdisplay`): the chip run-length encodes the rows that changed and sends them over
@@ -22,7 +22,7 @@ use embedded_graphics::{
 };
 
 pub const WIDTH: u32 = 240;
-pub const HEIGHT: u32 = 240;
+pub const HEIGHT: u32 = 280;
 pub const FRAME_LEN: usize = (WIDTH * HEIGHT) as usize;
 
 /// A palette index.
@@ -67,7 +67,7 @@ pub const PALETTE: [[u8; 3]; 16] = [
     [0x00, 0x00, 0x00],
 ];
 
-/// 240x240 framebuffer, one palette index per pixel, row-major.
+/// 240x280 framebuffer, one palette index per pixel, row-major.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Frame(pub Vec<u8>);
 
@@ -158,6 +158,29 @@ impl DrawTarget for Double<'_> {
         for Pixel(p, c) in pixels {
             let q = Point::new(self.1.x + p.x * 2, self.1.y + p.y * 2);
             self.0.fill_solid(&Rectangle::new(q, Size::new(2, 2)), c)?;
+        }
+        Ok(())
+    }
+}
+
+/// Draws its pixels `k` times larger, from `origin`.
+struct Scaled<'a>(&'a mut Frame, Point, i32);
+
+impl OriginDimensions for Scaled<'_> {
+    fn size(&self) -> Size {
+        Size::new(WIDTH / self.2 as u32, HEIGHT / self.2 as u32)
+    }
+}
+
+impl DrawTarget for Scaled<'_> {
+    type Color = Pal;
+    type Error = core::convert::Infallible;
+
+    fn draw_iter<I: IntoIterator<Item = Pixel<Pal>>>(&mut self, pixels: I) -> Result<(), Self::Error> {
+        let k = self.2;
+        for Pixel(p, c) in pixels {
+            let q = Point::new(self.1.x + p.x * k, self.1.y + p.y * k);
+            self.0.fill_solid(&Rectangle::new(q, Size::new(k as u32, k as u32)), c)?;
         }
         Ok(())
     }
@@ -284,7 +307,9 @@ pub fn checksum_hex(a: &[u8; 20]) -> String {
 
 #[derive(Clone, Debug)]
 pub enum Screen {
-    Boot,
+    /// Start-up: QUAZAR, "Booting" and a loading animation (`phase` steps every 200 ms); with `permille`, a progress
+    /// bar instead of the sliding one (the first account's key, built while booting).
+    Boot { phase: u8, permille: Option<u16> },
     Idle { account: u32, home: Home, trust: crate::security::Trust, passphrase: bool },
     Input(Input),
     Approval(Approval),
@@ -297,8 +322,8 @@ pub enum Screen {
 
 const M: i32 = 12; // side margin
 const NAV_H: i32 = 26;
-const ACTIONS_Y: i32 = 208; // top of the Reject / Approve hints
-const BAR_Y: i32 = 196; // countdown bar
+const ACTIONS_Y: i32 = 248; // top of the Reject / Approve hints (at the bottom of the 280-row glass)
+const BAR_Y: i32 = 236; // countdown bar
 
 fn fill(f: &mut Frame, x: i32, y: i32, w: i32, h: i32, c: Pal) {
     if w > 0 && h > 0 {
@@ -540,15 +565,39 @@ fn idle(f: &mut Frame, account: u32, home: &Home, trust: crate::security::Trust,
         _ => None,
     };
     if let Some((color, line)) = status {
-        fill(f, M, 222, 6, 6, color);
-        text_at(f, &line, &FONT_6X10, color, M + 12, 220, Alignment::Left);
+        fill(f, M, 262, 6, 6, color);
+        text_at(f, &line, &FONT_6X10, color, M + 12, 260, Alignment::Left);
     }
 }
 
-fn boot(f: &mut Frame) {
-    navbar(f, "");
-    text_at(f, "Starting", &FONT_9X18_BOLD, INK, WIDTH as i32 / 2, 100, Alignment::Center);
-    text_at(f, "deriving the signing key", &FONT_6X10, MUTED, WIDTH as i32 / 2, 124, Alignment::Center);
+/// The start-up screen: QUAZAR at 3x in the middle of the glass, "Booting" with cycling dots, and a thin bar
+/// under it (a sliding segment, or the progress of the key built while booting).
+fn boot(f: &mut Frame, phase: u8, permille: Option<u16>) {
+    let word = "QUAZAR";
+    let k = 3;
+    let w = text_w(word, &FONT_9X18_BOLD) * k;
+    let top = (HEIGHT as i32 - 18 * k) / 2 - 24;
+    let mut d = Scaled(f, Point::new((WIDTH as i32 - w) / 2, top), k);
+    Text::with_baseline(word, Point::zero(), MonoTextStyle::new(&FONT_9X18_BOLD, INK), Baseline::Top).draw(&mut d).ok();
+    // "Booting" stays put while the dots after it cycle
+    let dots = ".".repeat(phase as usize % 4);
+    let tw = text_w("Booting", &FONT_7X13);
+    let tx = (WIDTH as i32 - tw - text_w("...", &FONT_7X13)) / 2;
+    let ty = top + 18 * k + 26;
+    text_at(f, "Booting", &FONT_7X13, MUTED, tx, ty, Alignment::Left);
+    text_at(f, &dots, &FONT_7X13, MUTED, tx + tw, ty, Alignment::Left);
+    let (bw, bx, by) = (120, (WIDTH as i32 - 120) / 2, ty + 26);
+    fill(f, bx, by, bw, 3, LINE);
+    match permille {
+        Some(p) => fill(f, bx, by, bw * p.min(1000) as i32 / 1000, 3, GREEN),
+        None => {
+            // a 30-pixel segment sliding across and back
+            let span = bw - 30;
+            let t = (phase as i32 * 12) % (2 * span);
+            let x = if t < span { t } else { 2 * span - t };
+            fill(f, bx + x, by, 30, 3, GREEN);
+        }
+    }
 }
 
 /// Address in two lines of five 4-character groups, alternate groups tinted for reading.
@@ -751,22 +800,22 @@ fn result(f: &mut Frame, tone: Tone, word: &str, lines: &[String]) {
     };
     navbar(f, "");
     // a full-width band in the result colour, the word at 2x
-    fill(f, 0, 62, WIDTH as i32, 64, bg);
-    fill(f, 0, 62, WIDTH as i32, 3, fg);
-    fill(f, 0, 123, WIDTH as i32, 3, fg);
+    fill(f, 0, 82, WIDTH as i32, 64, bg);
+    fill(f, 0, 82, WIDTH as i32, 3, fg);
+    fill(f, 0, 143, WIDTH as i32, 3, fg);
     let w2 = text_w(word, &FONT_9X18_BOLD);
-    let mut d = Double(f, Point::new((WIDTH as i32 - 2 * w2) / 2, 76));
+    let mut d = Double(f, Point::new((WIDTH as i32 - 2 * w2) / 2, 96));
     Text::with_baseline(word, Point::zero(), MonoTextStyle::new(&FONT_9X18_BOLD, fg), Baseline::Top).draw(&mut d).ok();
     for (i, l) in lines.iter().take(4).enumerate() {
         let c = if i == 0 { INK } else { MUTED };
-        text_at(f, l, &FONT_7X13, c, WIDTH as i32 / 2, 142 + i as i32 * 18, Alignment::Center);
+        text_at(f, l, &FONT_7X13, c, WIDTH as i32 / 2, 162 + i as i32 * 18, Alignment::Center);
     }
 }
 
 fn working(f: &mut Frame, word: &str, lines: &[String], permille: u16) {
     result(f, Tone::Good, word, lines);
     // the progress bar under the lines, and the percentage
-    let (x, y, w) = (M + 8, 196, WIDTH as i32 - 2 * (M + 8));
+    let (x, y, w) = (M + 8, 236, WIDTH as i32 - 2 * (M + 8));
     fill(f, x, y, w, 8, LINE);
     fill(f, x, y, w * permille.min(1000) as i32 / 1000, 8, GREEN);
     text_at(f, &format!("{}%", permille / 10), &FONT_7X13, MUTED, WIDTH as i32 / 2, y + 14, Alignment::Center);
@@ -776,7 +825,7 @@ fn working(f: &mut Frame, word: &str, lines: &[String], permille: u16) {
 pub fn render(screen: &Screen, left: u8, timeout: u8) -> Frame {
     let mut f = Frame::new();
     match screen {
-        Screen::Boot => boot(&mut f),
+        Screen::Boot { phase, permille } => boot(&mut f, *phase, *permille),
         Screen::Idle { account, home, trust, passphrase } => {
             idle(&mut f, *account, home, *trust, *passphrase)
         }
@@ -918,7 +967,7 @@ mod tests {
             ("8-signed", Screen::Result { tone: Tone::Good, word: "SIGNED".into(), lines: vec!["25.5 s on the chip".into(), "leanSPHINCS, stateless".into()] }, 0),
             ("9-rejected", Screen::Result { tone: Tone::Bad, word: "REJECTED".into(), lines: vec!["Nothing was signed".into()] }, 0),
             ("10-timeout", Screen::Result { tone: Tone::Warn, word: "TIMED OUT".into(), lines: vec!["No decision in 60 s".into(), "Nothing was signed".into()] }, 0),
-            ("11-boot", Screen::Boot, 0),
+            ("11-boot", Screen::Boot { phase: 3, permille: None }, 0),
             (
                 "12-sponsored-send",
                 Screen::Approval(Approval {

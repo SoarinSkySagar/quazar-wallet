@@ -99,6 +99,19 @@ impl State {
                 self.seq = self.seq.wrapping_add(1);
             }
         }
+        // the boot screen's animation (a step every 200 ms), and its progress bar while a key is built at start
+        if let Screen::Boot { phase, permille } = &mut self.screen {
+            let ph = (BOOT_CLOCK.get_or_init(Instant::now).elapsed().as_millis() / 200 % 240) as u8;
+            let p = self.work.map(|(base, expect)| {
+                let done = crate::PERMS.load(std::sync::atomic::Ordering::Relaxed).wrapping_sub(base);
+                ((done as u64 * 1000 / expect.max(1) as u64).min(1000) / 10 * 10) as u16
+            });
+            if ph != *phase || p != *permille {
+                *phase = ph;
+                *permille = p;
+                self.seq = self.seq.wrapping_add(1);
+            }
+        }
         // signing progress from the Keccak permutation count, in steps of 1%, held under 100%
         // until the result screen replaces it (a gas-guard retry can take longer than expected)
         if let (Some((base, expect)), Screen::Working { permille, .. }) = (self.work, &mut self.screen) {
@@ -142,6 +155,8 @@ pub struct Ui {
 }
 
 static UI: OnceLock<Ui> = OnceLock::new();
+/// The boot animation's clock.
+static BOOT_CLOCK: OnceLock<Instant> = OnceLock::new();
 
 pub fn ui() -> &'static Ui {
     UI.get_or_init(|| Ui {
@@ -149,8 +164,8 @@ pub fn ui() -> &'static Ui {
             seq: 1,
             id: 1,
             kind: KIND_IDLE,
-            screen: Screen::Boot,
-            idle: Screen::Boot,
+            screen: Screen::Boot { phase: 0, permille: None },
+            idle: Screen::Boot { phase: 0, permille: None },
             deadline: None,
             shown_left: 0,
             decision: None,
@@ -251,6 +266,14 @@ impl Ui {
         let mut s = self.state.lock().unwrap();
         s.show(Screen::Working { word, lines, permille: 0 });
         s.result_until = None;
+        s.work = Some((start, expect));
+    }
+
+    /// Back to the boot screen, its bar following the Keccak permutations done from `start`, out of `expect` (the
+    /// first account's key, built while booting). `end_working` leaves it for the idle screen.
+    pub fn show_boot_progress(&self, start: u32, expect: u32) {
+        let mut s = self.state.lock().unwrap();
+        s.show(Screen::Boot { phase: 0, permille: Some(0) });
         s.work = Some((start, expect));
     }
 

@@ -11,7 +11,7 @@ MSG = 0x51
 SIGN_TEST, RESULT, POLL, INPUT, STATS, VERSION = 0x03, 0x20, 0x30, 0x31, 0x45, 0x01
 PENDING = 7
 STAT_NAMES = ["batches", "batch_us", "cpu", "eng", "bio", "bionew_us", "bio_fail", "single", "loop", "max_batch_us",
-              "sigs", "last_sig_us", "bio_claims", "yields", "eng_stall", "bio_stall"]
+              "sigs", "last_sig_us", "bio_claims", "yields", "eng_stall", "bio_stall", "heap", "heap_peak", "heap_cap", "s19"]
 
 
 class Bridge:
@@ -41,7 +41,7 @@ def stats(b):
         return None
     p = r[2:]
     job, perms = p[0], struct.unpack(">I", p[1:5])[0]
-    vals = struct.unpack(">16I", p[5:5 + 64])
+    vals = struct.unpack(f">{(len(p) - 5) // 4}I", p[5:5 + 4 * ((len(p) - 5) // 4)])
     return job, perms, dict(zip(STAT_NAMES, vals))
 
 
@@ -135,6 +135,47 @@ def approver(b, a):
         time.sleep(0.2)
 
 
+def monitor(a):
+    """watch only: log each signature (time on the chip, units, BIO drops, stalls) and the screen kind, and say when
+    the device stops answering; presses nothing"""
+    last, last_kind, down = None, None, None
+    b = None
+    while True:
+        try:
+            if b is None:
+                b = Bridge(a.port)
+            st = stats(b)
+            seq, sid, kind = screen(b)
+            if down is not None:
+                print(f"{time.strftime('%T')} device answers again (silent {time.time() - down:.0f} s)", flush=True)
+                down = None
+            hp = st[2]["heap_peak"]
+            if hp // 32768 != getattr(monitor, "hp", -1):
+                monitor.hp = hp // 32768
+                print(f"{time.strftime('%T')} heap {st[2]['heap'] // 1024} KiB, peak {hp // 1024} of {st[2]['heap_cap'] // 1024} KiB", flush=True)
+            if kind != last_kind:
+                names = {0: "idle", 1: "APPROVAL", 2: "result", 3: "PIN", 4: "input"}
+                print(f"{time.strftime('%T')} screen: {names.get(kind, kind)} (job {st[0]})", flush=True)
+                last_kind = kind
+            if last and st[2]["sigs"] < last[2]["sigs"]:
+                print(f"{time.strftime('%T')} device restarted (counters reset)", flush=True)
+                last = st
+            if last and st[2]["sigs"] != last[2]["sigs"]:
+                d = {k: st[2][k] - last[2][k] for k in STAT_NAMES}
+                print(f"{time.strftime('%T')} SIGNED in {st[2]['last_sig_us'] / 1000:.0f} ms on the chip | batches "
+                      f"{d['batches']} in {d['batch_us'] / 1000:.0f} ms | cpu {d['cpu']} eng {d['eng']} bio {d['bio']} | "
+                      f"BIO drops {d['bio_fail']} stalls eng {d['eng_stall']} bio {d['bio_stall']} | heap {st[2]['heap'] // 1024} KiB, "
+                      f"peak {st[2]['heap_peak'] // 1024} of {st[2]['heap_cap'] // 1024} KiB", flush=True)
+            if last is None or st[2]["sigs"] != last[2]["sigs"]:
+                last = st
+        except Exception as e:
+            b = None
+            if down is None:
+                down = time.time()
+                print(f"{time.strftime('%T')} NO ANSWER from the device: {e}", flush=True)
+        time.sleep(2)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("-n", type=int, default=5)
@@ -147,7 +188,10 @@ def main():
     ap.add_argument("--gap", type=float, default=1.5, help="idle seconds between signatures")
     ap.add_argument("--stop-on-hang", action="store_true")
     ap.add_argument("--approve-only", action="store_true", help="don't sign: approve what others send")
+    ap.add_argument("--monitor", action="store_true", help="watch only: log signatures and stalls, press nothing")
     a = ap.parse_args()
+    if a.monitor:
+        return monitor(a)
     b = Bridge(a.port)
     if a.approve_only:
         return approver(b, a)

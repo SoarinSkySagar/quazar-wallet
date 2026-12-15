@@ -181,10 +181,11 @@ rotating to the next key starts a fresh allowance.
   padding stay in software). On its own it is slightly slower than the CPU (81 µs against
   70 µs per permutation). The gain comes from running it *alongside* the CPU: the signer
   hashes two independent inputs at a time, one on each (about 42 µs effective per permutation): a leanSPHINCS
-  signature (~77,000 permutations) takes about **6 s** on the board. Building an account's top tree (565,000
-  permutations, on the CPU) takes about 40 s, once per account per restart: the device shows a KEY screen while it
-  builds, and the first signature after a restart waits for it. `benchmarking/` runs the CPU, the engine and four BIO cores
-  together at 14.3 µs per permutation.
+  signature (~77,000 permutations) takes about **3.5 s** on the board with the CPU, the engine and three BIO cores
+  together. Building an account's top tree (565,000 permutations) takes about 15 s, once per account per restart, and
+  happens ahead: on the boot screen for the current account, on a KEY screen when the app switches to another, so no
+  first signature waits for it. `benchmarking/` runs the CPU, the engine and four BIO cores together at 14.3 µs per
+  permutation.
 - **TRNG:** the seed's entropy.
 - **One-way counters:** hardware counters that can only go up. The PIN-attempt counter
   advances before each PIN check, so cutting the power can't hide a wrong guess.
@@ -284,7 +285,7 @@ of the Baochip's. The app code is the same as on the board. The differences:
 
 - **No Baochip hardware.** No combohash engine, BIO cores, TRNG or one-way counters. The
   signer falls back to software Keccak on your CPU (well under a second per signature on a laptop
-  instead of about 6 s on the board).
+  instead of about 3.5 s on the board).
 - **Plain file state.** The seed and counters live in a plain file,
   `firmware/dabao-app-quazar/target/quazar-state.bin`. It is not secret and not one-way.
 - **TCP instead of USB.** The device listens on TCP 127.0.0.1:7610.
@@ -459,7 +460,7 @@ just like the on-screen Approve. It does nothing at other times.
 ## 6. Using the wallet
 
 Everything here works the same on the emulator and the board. The only differences are
-speed (the board takes about 6 s per signature and about 40 s to build an account's key after each restart) and that the board's state is in real
+speed (the board takes about 3.5 s per signature and about 15 s, while booting or switching account, to build an account's key after each restart) and that the board's state is in real
 hardware.
 
 ### 6.1 First start: "Connect your Quazar", the PIN, "Create wallet"
@@ -722,7 +723,7 @@ make test       # unit tests, no devnet: leanSPHINCS signer, firmware, contracts
 make test-emu   # the whole wallet end to end on a fresh emulator (needs the devnet)
 make e2e        # contracts end to end with software leanSPHINCS keys (needs the devnet)
 make screens    # every device screen as a PNG in screens/, no device needed
-make bio-test   # board: the BIO display and button engines against two BIO test cores
+make bio-test   # board: the BIO display and button engines against two BIO test cores (firmware with --features bio-selftest)
 ```
 
 What each one covers:
