@@ -561,7 +561,8 @@ to the next), then one approval and the PIN. A batch can be sponsored like a sin
    own review page before the approval, so nothing can hide behind the first one. Contract calls it knows are
    shown in full: ERC-20 `transfer` / `approve` / `transferFrom`, ERC-721 and ERC-1155
    transfers, `setApprovalForAll` (with an *EVERY NFT* warning), WETH wrap / unwrap,
-   multisig actions, key switches. Calls with an ERC-7730 descriptor in the signed release (tuples, arrays, enums, dates, amounts and inner calls are read on the device; typed data is not yet) are read in the descriptor's words (every descriptor is proven by a Merkle proof to a root the firmware's release key signed; the contract address is always shown). Anything else it can't decode gets an amber **BLIND** heading.
+   multisig actions, key switches. Calls with an ERC-7730 descriptor in the signed release (tuples, arrays, enums, dates, amounts and inner calls are read on the device; typed data is not yet) are read in the descriptor's words: the page names the
+   contract and the function (*Contract: DemoBoard*, *Function: post(string)*), then the descriptor's fields (every descriptor is proven by a Merkle proof to a root the firmware's release key signed; the contract address is always shown). Anything else it can't decode gets an amber **BLIND** heading.
    **Token names:** the device doesn't know tokens, so the wallet reads `symbol()` and
    `decimals()` from the token contract and sends them along; the device then shows
    *1.5 USDC\** and notes that the name and decimals come from the app. The token's address

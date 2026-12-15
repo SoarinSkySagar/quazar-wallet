@@ -267,6 +267,9 @@ function compileFields(fields, argsTy, elementTy, depth, budget) {
   return out;
 }
 
+/** The contract's name for the device's page: the descriptor's metadata.contractName, else its owner or $id. */
+const contractName = (j) => String(j.metadata?.contractName ?? j.metadata?.owner ?? j.context?.$id ?? "").trim();
+
 function compileFunction(j, abi, dep, address, key, fmt) {
   stats.functions++;
   try {
@@ -290,7 +293,9 @@ function compileFunction(j, abi, dep, address, key, fmt) {
       chain: dep.chainId,
       address,
       selector: bytesToHex(selector),
-      leaf: cat(u8(3), u32(dep.chainId), addr(address), selector, text(intent, 40), u8(argsTy.items.length), ...argsTy.items.map((i) => encodeType(i.ty)), u8(fields.length), ...fields),
+      // kind 4: kind 3 plus the contract's name and the function's signature, shown on the device's page
+      leaf: cat(u8(4), u32(dep.chainId), addr(address), selector, text(intent, 40), u8(argsTy.items.length), ...argsTy.items.map((i) => encodeType(i.ty)), u8(fields.length), ...fields,
+        text(contractName(j), 32), text(`${item.name}(${argsTy.items.map((i) => canonical(i.ty)).join(",")})`, 64)),
     };
   } catch (e) {
     if (!(e instanceof Unsupported)) throw e;

@@ -346,3 +346,37 @@ fn the_release_signature_binds_the_root() {
     assert!(!verify_release(&pk, &[8; 32], &sig[..]));
     assert!(!verify_release(&[0; 36], &root, &sig[..]), "no release key built in: nothing verifies");
 }
+
+#[test]
+fn named_descriptors_show_the_contract_and_the_function() {
+    // a kind 4 leaf: a kind 3 descriptor, then the contract's name and the function's signature
+    let board = [0xd0; 20];
+    let post = [0x12, 0x34, 0x56, 0x78];
+    let mut leaf = desc(CHAIN, board, post, "Post a note", &[vec![6]], vec![field("Note", &[0, 0], path(0, &[(0, 0, 0)]), raw())]);
+    leaf[0] = KIND_DESC_NAMED;
+    text(&mut leaf, "DemoBoard");
+    text(&mut leaf, "post(string)");
+    let (root, proofs) = tree(std::slice::from_ref(&leaf));
+    let b = Bundle::parse(&bundle_bytes(&[(&leaf, &proofs[0])]), &root).expect("a named descriptor proves");
+    // post("hi"): offset 32, length 2, "hi"
+    let mut data = post.to_vec();
+    let mut w = [0u8; 32];
+    w[31] = 32;
+    data.extend_from_slice(&w);
+    w[31] = 2;
+    data.extend_from_slice(&w);
+    let mut s = [0u8; 32];
+    s[..2].copy_from_slice(b"hi");
+    data.extend_from_slice(&s);
+    let r = render(&b, CHAIN as u64, SENDER, &frame(board, data, 0)).unwrap();
+    assert_eq!(r.intent, "Post a note");
+    assert_eq!(line(&r, "Contract"), "Contract: DemoBoard");
+    assert_eq!(line(&r, "Function"), "Function: post(string)");
+    assert!(r.lines.iter().any(|(_, l)| l == &format!("0x{}", "d0".repeat(20))));
+    assert_eq!(line(&r, "Note"), "Note: hi");
+    // a named leaf cut short (no signature text) is refused whole
+    let mut short = leaf.clone();
+    short.truncate(leaf.len() - 1 - "post(string)".len());
+    let (root2, proofs2) = tree(std::slice::from_ref(&short));
+    assert!(Bundle::parse(&bundle_bytes(&[(&short, &proofs2[0])]), &root2).is_none());
+}

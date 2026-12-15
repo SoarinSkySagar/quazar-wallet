@@ -19,6 +19,8 @@
 //! leaf       = descriptor | token
 //! descriptor = 0x03, chain u32, contract (20; 0x77.. = any contract), selector (4),
 //!              intent (text), argument count u8, types, field count u8, fields
+//!            | 0x04, the same, then the contract's name (text, up to 32) and the function's signature
+//!              (text, up to 64, e.g. `post(string)`), shown on the page
 //! token      = 0x02, chain u32, address (20), decimals u8, symbol (text)
 //! text       = length u8, printable ASCII
 //! type       = tag u8 + params: 0 uint n | 1 int n (bytes) | 2 address | 3 bool | 4 bytesN n | 5 bytes |
@@ -56,6 +58,8 @@ pub const ANY: [u8; 20] = [0x77; 20];
 
 const KIND_TOKEN: u8 = 2;
 const KIND_DESC: u8 = 3;
+/// A descriptor with the contract's name and the function's signature.
+const KIND_DESC_NAMED: u8 = 4;
 
 const MAX_FIELDS: usize = 40;
 const MAX_TEXT: usize = 1024;
@@ -217,6 +221,8 @@ struct Descriptor {
     intent: String,
     args: Ty,
     fields: Vec<Field>,
+    /// The contract's name and the function's signature (kind 4 leaves).
+    names: Option<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -379,14 +385,15 @@ fn parse_fields(c: &mut Cur, depth: usize, budget: &mut usize) -> Option<Vec<Fie
     Some(out)
 }
 
-fn parse_descriptor(c: &mut Cur) -> Option<Descriptor> {
+fn parse_descriptor(c: &mut Cur, named: bool) -> Option<Descriptor> {
     let (chain, contract, selector) = (c.u32()?, c.addr()?, c.take(4)?.try_into().ok()?);
     let intent = c.text(40)?;
     let n = c.u8()? as usize;
     let mut nodes = 0;
     let args = Ty::Tuple((0..n).map(|_| parse_ty(c, 1, &mut nodes)).collect::<Option<_>>()?);
     let fields = parse_fields(c, 0, &mut 96)?;
-    c.0.is_empty().then_some(Descriptor { chain, contract, selector, intent, args, fields })
+    let names = if named { Some((c.text(32)?, c.text(64)?)) } else { None };
+    c.0.is_empty().then_some(Descriptor { chain, contract, selector, intent, args, fields, names })
 }
 
 fn parse_token(c: &mut Cur) -> Option<Token> {
@@ -420,7 +427,8 @@ impl Bundle {
             }
             let mut c = Cur(leaf);
             match c.u8()? {
-                KIND_DESC => out.descs.push(parse_descriptor(&mut c)?),
+                KIND_DESC => out.descs.push(parse_descriptor(&mut c, false)?),
+                KIND_DESC_NAMED => out.descs.push(parse_descriptor(&mut c, true)?),
                 KIND_TOKEN => out.tokens.push(parse_token(&mut c)?),
                 _ => return None,
             }
@@ -671,6 +679,8 @@ fn signed_decimal(w: &[u8; 32], bytes: u8) -> String {
 pub struct Rendered {
     pub intent: String,
     pub lines: Vec<(Option<Tone>, String)>,
+    /// The contract's name and the function's signature, when the descriptor carries them.
+    pub names: Option<(String, String)>,
 }
 
 struct Ctx<'a> {
@@ -924,7 +934,7 @@ impl Ctx<'_> {
         let root = Loc { ty: &d.args, at: 4 };
         let mut lines = Vec::new();
         self.fields(data, &d.fields, root, None, &mut lines, indent)?;
-        Some(Rendered { intent: d.intent.clone(), lines })
+        Some(Rendered { intent: d.intent.clone(), lines, names: d.names.clone() })
     }
 }
 
@@ -937,9 +947,17 @@ pub fn render(bundle: &Bundle, chain: u64, sender: [u8; 20], f: &Frame) -> Optio
     }
     let ctx = Ctx { bundle, chain: u32::try_from(chain).ok()?, sender, to: Some(target), value: f.value, nested: 0 };
     let r = ctx.call(Some(target), &f.data, "")?;
-    let mut lines: Lines = vec![(Some(Tone::Good), "Words from a signed descriptor".into()), (None, format!("Contract 0x{}", hex(&target)))];
+    let mut lines: Lines = vec![(Some(Tone::Good), "Words from a signed descriptor".into())];
+    match &r.names {
+        Some((contract, function)) => {
+            lines.push((None, format!("Contract: {contract}")));
+            lines.push((None, format!("0x{}", hex(&target))));
+            lines.push((None, format!("Function: {function}")));
+        }
+        None => lines.push((None, format!("Contract 0x{}", hex(&target)))),
+    }
     lines.extend(r.lines);
-    Some(Rendered { intent: r.intent, lines })
+    Some(Rendered { intent: r.intent, lines, names: r.names })
 }
 
 #[cfg(test)]

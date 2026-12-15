@@ -163,7 +163,8 @@ addresses to `companion/packages/core/src/devnet.json`). Chain ID 3151908, endpo
   ("Words from a signed descriptor", the contract address always) and any other call the old way
   (`calls.rs` or BLIND). `make deploy` re-makes the release (leaves name the devnet's contracts).
   Supported ERC-7730 (calldata descriptors): `includes`, `$ref` and constants (resolved by the tool),
-  the function's ABI with tuples and arrays (the leaf carries the types; the device walks paths like
+  the function's ABI with tuples and arrays (leaf kind 4 also carries the contract's name, `metadata.contractName`, and
+  the function's signature, shown as "Contract: DemoBoard" / "Function: post(string)"; the leaf carries the types; the device walks paths like
   `orders.[].amount`, `[n]`, `[a:b]`, byte slices, `#.` and group fields over arrays), `@.value/@.to/@.from`,
   `visible` rules, and the formats raw, addressName, amount, tokenAmount (with threshold messages),
   date, unit, duration, enum, nftName, tokenTicker, chainId and calldata (inner calls, 2 deep). Not
