@@ -120,7 +120,7 @@ including against quantum computers, that matters as much as the signature schem
 
 The device **starts signing the moment a request arrives**, in the background, while the review pages, the approval
 screen and the PIN entry are on the screen. Reading the transaction and pressing the PIN is signing time too, so the
-signature is usually ready by the time you finish.
+signature is usually ready by the time you finish. This means that from a user perspective the signing is almost always instantaneous.
 
 - **Nothing leaves before Approve and the right PIN.** The finished signature stays on the device until both.
 - **A Reject, the 60-second timeout or a wrong PIN cancels it:** the signer stops almost at once (a cancel flag
